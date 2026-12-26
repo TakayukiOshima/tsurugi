@@ -346,6 +346,21 @@ impl i8 {
     }
     pub fn checked_neg(self) -> Option[i8] { if self == i8.MIN { None } else { Some(-self) } }
     pub fn wrapping_neg(self) -> i8 { (0 as i8).wrapping_sub(self) }
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: i8) -> i8 {
+        match self.checked_mul(other) {
+            Some(v) => v
+            None => if (self < 0) != (other < 0) { i8.MIN } else { i8.MAX }
+        }
+    }
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> i8 { if self == i8.MIN { i8.MAX } else { -self } }
+    /// 絶対値。MIN ではあふれるので None
+    pub fn checked_abs(self) -> Option[i8] { if self == i8.MIN { None } else if self < 0 { Some(-self) } else { Some(self) } }
+    /// 絶対値。MIN は MIN のまま（折り返す）
+    pub fn wrapping_abs(self) -> i8 { if self < 0 { self.wrapping_neg() } else { self } }
+    /// 絶対値。MIN は MAX に張り付く
+    pub fn saturating_abs(self) -> i8 { if self == i8.MIN { i8.MAX } else if self < 0 { -self } else { self } }
     /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {
         if self <= 0 { panic("ilog2: argument must be positive") }
@@ -729,6 +744,21 @@ impl i16 {
     }
     pub fn checked_neg(self) -> Option[i16] { if self == i16.MIN { None } else { Some(-self) } }
     pub fn wrapping_neg(self) -> i16 { (0 as i16).wrapping_sub(self) }
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: i16) -> i16 {
+        match self.checked_mul(other) {
+            Some(v) => v
+            None => if (self < 0) != (other < 0) { i16.MIN } else { i16.MAX }
+        }
+    }
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> i16 { if self == i16.MIN { i16.MAX } else { -self } }
+    /// 絶対値。MIN ではあふれるので None
+    pub fn checked_abs(self) -> Option[i16] { if self == i16.MIN { None } else if self < 0 { Some(-self) } else { Some(self) } }
+    /// 絶対値。MIN は MIN のまま（折り返す）
+    pub fn wrapping_abs(self) -> i16 { if self < 0 { self.wrapping_neg() } else { self } }
+    /// 絶対値。MIN は MAX に張り付く
+    pub fn saturating_abs(self) -> i16 { if self == i16.MIN { i16.MAX } else if self < 0 { -self } else { self } }
     /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {
         if self <= 0 { panic("ilog2: argument must be positive") }
@@ -1112,6 +1142,21 @@ impl i32 {
     }
     pub fn checked_neg(self) -> Option[i32] { if self == i32.MIN { None } else { Some(-self) } }
     pub fn wrapping_neg(self) -> i32 { (0 as i32).wrapping_sub(self) }
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: i32) -> i32 {
+        match self.checked_mul(other) {
+            Some(v) => v
+            None => if (self < 0) != (other < 0) { i32.MIN } else { i32.MAX }
+        }
+    }
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> i32 { if self == i32.MIN { i32.MAX } else { -self } }
+    /// 絶対値。MIN ではあふれるので None
+    pub fn checked_abs(self) -> Option[i32] { if self == i32.MIN { None } else if self < 0 { Some(-self) } else { Some(self) } }
+    /// 絶対値。MIN は MIN のまま（折り返す）
+    pub fn wrapping_abs(self) -> i32 { if self < 0 { self.wrapping_neg() } else { self } }
+    /// 絶対値。MIN は MAX に張り付く
+    pub fn saturating_abs(self) -> i32 { if self == i32.MIN { i32.MAX } else if self < 0 { -self } else { self } }
     /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {
         if self <= 0 { panic("ilog2: argument must be positive") }
@@ -1492,6 +1537,21 @@ impl i64 {
     }
     pub fn checked_neg(self) -> Option[i64] { if self == i64.MIN { None } else { Some(-self) } }
     pub fn wrapping_neg(self) -> i64 { (0 as i64).wrapping_sub(self) }
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: i64) -> i64 {
+        match self.checked_mul(other) {
+            Some(v) => v
+            None => if (self < 0) != (other < 0) { i64.MIN } else { i64.MAX }
+        }
+    }
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> i64 { if self == i64.MIN { i64.MAX } else { -self } }
+    /// 絶対値。MIN ではあふれるので None
+    pub fn checked_abs(self) -> Option[i64] { if self == i64.MIN { None } else if self < 0 { Some(-self) } else { Some(self) } }
+    /// 絶対値。MIN は MIN のまま（折り返す）
+    pub fn wrapping_abs(self) -> i64 { if self < 0 { self.wrapping_neg() } else { self } }
+    /// 絶対値。MIN は MAX に張り付く
+    pub fn saturating_abs(self) -> i64 { if self == i64.MIN { i64.MAX } else if self < 0 { -self } else { self } }
     /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {
         if self <= 0 { panic("ilog2: argument must be positive") }
@@ -1869,6 +1929,21 @@ impl i128 {
     }
     pub fn checked_neg(self) -> Option[i128] { if self == i128.MIN { None } else { Some(-self) } }
     pub fn wrapping_neg(self) -> i128 { (0 as i128).wrapping_sub(self) }
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: i128) -> i128 {
+        match self.checked_mul(other) {
+            Some(v) => v
+            None => if (self < 0) != (other < 0) { i128.MIN } else { i128.MAX }
+        }
+    }
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> i128 { if self == i128.MIN { i128.MAX } else { -self } }
+    /// 絶対値。MIN ではあふれるので None
+    pub fn checked_abs(self) -> Option[i128] { if self == i128.MIN { None } else if self < 0 { Some(-self) } else { Some(self) } }
+    /// 絶対値。MIN は MIN のまま（折り返す）
+    pub fn wrapping_abs(self) -> i128 { if self < 0 { self.wrapping_neg() } else { self } }
+    /// 絶対値。MIN は MAX に張り付く
+    pub fn saturating_abs(self) -> i128 { if self == i128.MIN { i128.MAX } else if self < 0 { -self } else { self } }
     /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {
         if self <= 0 { panic("ilog2: argument must be positive") }
@@ -2249,6 +2324,21 @@ impl isize {
     }
     pub fn checked_neg(self) -> Option[isize] { if self == isize.MIN { None } else { Some(-self) } }
     pub fn wrapping_neg(self) -> isize { (0 as isize).wrapping_sub(self) }
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: isize) -> isize {
+        match self.checked_mul(other) {
+            Some(v) => v
+            None => if (self < 0) != (other < 0) { isize.MIN } else { isize.MAX }
+        }
+    }
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> isize { if self == isize.MIN { isize.MAX } else { -self } }
+    /// 絶対値。MIN ではあふれるので None
+    pub fn checked_abs(self) -> Option[isize] { if self == isize.MIN { None } else if self < 0 { Some(-self) } else { Some(self) } }
+    /// 絶対値。MIN は MIN のまま（折り返す）
+    pub fn wrapping_abs(self) -> isize { if self < 0 { self.wrapping_neg() } else { self } }
+    /// 絶対値。MIN は MAX に張り付く
+    pub fn saturating_abs(self) -> isize { if self == isize.MIN { isize.MAX } else if self < 0 { -self } else { self } }
     /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {
         if self <= 0 { panic("ilog2: argument must be positive") }
@@ -2632,6 +2722,15 @@ impl u8 {
     }
     pub fn checked_neg(self) -> Option[u8] { if self == 0 { Some(0) } else { None } }
     pub fn wrapping_neg(self) -> u8 { (0 as u8).wrapping_sub(self) }
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: u8) -> u8 {
+        match self.checked_mul(other) {
+            Some(v) => v
+            None => u8.MAX
+        }
+    }
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> u8 { 0 }
     /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {
         if self <= 0 { panic("ilog2: argument must be positive") }
@@ -3026,6 +3125,15 @@ impl u16 {
     }
     pub fn checked_neg(self) -> Option[u16] { if self == 0 { Some(0) } else { None } }
     pub fn wrapping_neg(self) -> u16 { (0 as u16).wrapping_sub(self) }
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: u16) -> u16 {
+        match self.checked_mul(other) {
+            Some(v) => v
+            None => u16.MAX
+        }
+    }
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> u16 { 0 }
     /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {
         if self <= 0 { panic("ilog2: argument must be positive") }
@@ -3420,6 +3528,15 @@ impl u32 {
     }
     pub fn checked_neg(self) -> Option[u32] { if self == 0 { Some(0) } else { None } }
     pub fn wrapping_neg(self) -> u32 { (0 as u32).wrapping_sub(self) }
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: u32) -> u32 {
+        match self.checked_mul(other) {
+            Some(v) => v
+            None => u32.MAX
+        }
+    }
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> u32 { 0 }
     /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {
         if self <= 0 { panic("ilog2: argument must be positive") }
@@ -3811,6 +3928,15 @@ impl u64 {
     }
     pub fn checked_neg(self) -> Option[u64] { if self == 0 { Some(0) } else { None } }
     pub fn wrapping_neg(self) -> u64 { (0 as u64).wrapping_sub(self) }
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: u64) -> u64 {
+        match self.checked_mul(other) {
+            Some(v) => v
+            None => u64.MAX
+        }
+    }
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> u64 { 0 }
     /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {
         if self <= 0 { panic("ilog2: argument must be positive") }
@@ -4199,6 +4325,15 @@ impl u128 {
     }
     pub fn checked_neg(self) -> Option[u128] { if self == 0 { Some(0) } else { None } }
     pub fn wrapping_neg(self) -> u128 { (0 as u128).wrapping_sub(self) }
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: u128) -> u128 {
+        match self.checked_mul(other) {
+            Some(v) => v
+            None => u128.MAX
+        }
+    }
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> u128 { 0 }
     /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {
         if self <= 0 { panic("ilog2: argument must be positive") }
@@ -4590,6 +4725,15 @@ impl usize {
     }
     pub fn checked_neg(self) -> Option[usize] { if self == 0 { Some(0) } else { None } }
     pub fn wrapping_neg(self) -> usize { (0 as usize).wrapping_sub(self) }
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: usize) -> usize {
+        match self.checked_mul(other) {
+            Some(v) => v
+            None => usize.MAX
+        }
+    }
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> usize { 0 }
     /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {
         if self <= 0 { panic("ilog2: argument must be positive") }
@@ -5137,6 +5281,45 @@ impl char {
     }
     /// UTF-8 で表したときのバイト数
     pub fn len_utf8(self) -> usize { let v = self as u32; if v < 128u32 { 1 } else if v < 2048u32 { 2 } else if v < 65536u32 { 3 } else { 4 } }
+    /// UTF-16 で表したときの符号単位の数（1 か 2）
+    pub fn len_utf16(self) -> usize { if (self as u32) < 65536u32 { 1 } else { 2 } }
+    /// dst の先頭に UTF-8 で書き込み、書き込んだ部分を文字列として返す。dst が len_utf8() より短ければパニック
+    pub fn encode_utf8(self, dst: &mut []u8) -> &mut str {
+        let n = self.len_utf8()
+        if dst.len() < n { panic("encode_utf8: buffer too small") }
+        let v = self as u32
+        if n == 1 {
+            dst[0] = v as u8
+        } else if n == 2 {
+            dst[0] = (192u32 | (v >> 6u32)) as u8
+            dst[1] = (128u32 | (v & 63u32)) as u8
+        } else if n == 3 {
+            dst[0] = (224u32 | (v >> 12u32)) as u8
+            dst[1] = (128u32 | ((v >> 6u32) & 63u32)) as u8
+            dst[2] = (128u32 | (v & 63u32)) as u8
+        } else {
+            dst[0] = (240u32 | (v >> 18u32)) as u8
+            dst[1] = (128u32 | ((v >> 12u32) & 63u32)) as u8
+            dst[2] = (128u32 | ((v >> 6u32) & 63u32)) as u8
+            dst[3] = (128u32 | (v & 63u32)) as u8
+        }
+        // SAFETY: 先頭 n バイトに1文字の正しい UTF-8 を書き込んだ
+        unsafe { std.intrinsics.str_from_utf8_unchecked_mut(&mut dst[0..n]) }
+    }
+    /// dst の先頭に UTF-16 で書き込み、書き込んだ部分を返す。dst が len_utf16() より短ければパニック
+    pub fn encode_utf16(self, dst: &mut []u16) -> &mut []u16 {
+        let n = self.len_utf16()
+        if dst.len() < n { panic("encode_utf16: buffer too small") }
+        let v = self as u32
+        if n == 1 {
+            dst[0] = v as u16
+        } else {
+            let w = v - 65536u32
+            dst[0] = (55296u32 | (w >> 10u32)) as u16
+            dst[1] = (56320u32 | (w & 1023u32)) as u16
+        }
+        &mut dst[0..n]
+    }
     /// 1文字の文字列
     pub fn to_string(self) -> String { let mut s = String.new(); s.push(self); s }
 }

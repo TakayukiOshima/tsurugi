@@ -1,0 +1,6 @@
+// expect: error E2001
+// Cow[str] の Owned は String を持つ（整数は入れられない）
+use std.borrow.Cow
+fn main() {
+    let c: Cow[str] = Cow.Owned(5)
+}

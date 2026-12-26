@@ -1,0 +1,5 @@
+plain true a&lt;b true
+5 "a&lt;b"
+[1, 2, 3, 4] true
+x abc true
+[exit 0]

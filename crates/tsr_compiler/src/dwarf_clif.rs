@@ -241,8 +241,13 @@ impl<'t> Types<'t> {
                         u.get_mut(vp).set(DW_AT_discr, AttributeValue::UnitRef(m));
                         (0..adt.variants.len()).map(|v| Some(crate::debuginfo::tag_bits_value(adt.discr_value(v as u32), tag.size()))).collect()
                     }
-                    Variants::NullPtr { dataful, null_variant, ptr_offset, .. } => {
-                        let tb = self.usize_ty(u);
+                    Variants::NullPtr { dataful, null_variant, ptr_offset, ptr_size, .. } => {
+                        let tb = match ptr_size {
+                            1 => self.ty(u, &Ty::new(TyKind::Int(IntTy::U8))),
+                            2 => self.ty(u, &Ty::new(TyKind::Int(IntTy::U16))),
+                            4 => self.ty(u, &Ty::new(TyKind::Int(IntTy::U32))),
+                            _ => self.usize_ty(u),
+                        };
                         let m = u.add(vp, DW_TAG_member);
                         let e = u.get_mut(m);
                         e.set(DW_AT_type, AttributeValue::UnitRef(tb));

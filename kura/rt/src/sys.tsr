@@ -309,6 +309,18 @@ extern "C" fn tsr_argv(i: usize, len: *mut usize) -> *const u8 {
 }
 
 @export
+extern "C" fn tsr_env_at(i: usize, out_len: *mut usize) -> *const u8 {
+    // SAFETY: ENV は init_args で設定済み
+    unsafe {
+        if ENV == 0 { return 0 as *const u8 }
+        let env = &*(ENV as *const Vec[String])
+        if i >= env.len() { return 0 as *const u8 }
+        *out_len = env[i].len()
+        env[i].as_ptr()
+    }
+}
+
+@export
 extern "C" fn tsr_getenv(name: *const u8, name_len: usize, out_len: *mut usize) -> *const u8 {
     // SAFETY: ENV は init_args で設定済み、name は name_len バイト
     unsafe {

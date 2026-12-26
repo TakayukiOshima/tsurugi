@@ -1,0 +1,21 @@
+// §13.10c：Cow（借用か所有か）と ToOwned
+use std.borrow.{Cow, ToOwned}
+fn escape(s: &str) -> Cow[str] {
+    if !s.contains("<") { return Cow.Borrowed(s) }
+    let mut out = String.new()
+    for c in s.chars() { if c == '<' { out.push_str("&lt;") } else { out.push(c) } }
+    Cow.Owned(out)
+}
+fn main() {
+    let a = escape("plain")
+    let b = escape("a<b")
+    println("{} {} {} {}", a, a.is_borrowed(), b, b.is_owned())
+    println("{} {:?}", a.len(), b)
+    let arr = [1, 2, 3]
+    let mut c: Cow[[]i32] = Cow.from(&arr[..])
+    c.to_mut().push(4)
+    println("{:?} {}", c, c.is_owned())
+    let s: String = escape("x").into_owned()
+    let t = "abc".to_owned()
+    println("{} {} {}", s, t, a == Cow.from("plain"))
+}

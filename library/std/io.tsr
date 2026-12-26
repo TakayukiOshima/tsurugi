@@ -105,6 +105,17 @@ impl['a] Read for &'a []u8 {
 }
 
 /// Vec[u8] の後ろに書く
+/// 読み手への可変参照も読み手（`BufReader.new(&mut file)` のように、所有権を渡さずに包める）
+impl['a, R: Read] Read for &'a mut R {
+    fn read(&mut self, buf: &mut []u8) -> Result[usize, Error] { (**self).read(buf) }
+}
+
+/// 書き手への可変参照も書き手
+impl['a, W: Write] Write for &'a mut W {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error] { (**self).write(buf) }
+    fn flush(&mut self) -> Result[(), Error] { (**self).flush() }
+}
+
 impl Write for Vec[u8] {
     fn write(&mut self, buf: &[]u8) -> Result[usize, Error] {
         self.extend_from_slice(buf)
@@ -242,5 +253,243 @@ impl Write for Stderr {
     fn write(&mut self, buf: &[]u8) -> Result[usize, Error] {
         raw_write(2, buf)
         Ok(buf.len())
+    }
+}
+
+// ---------------- バッファつきの読み書き（§13.9.1） ----------------
+
+/// 内部にバッファを持つ読み手。行ごと・区切りのバイトごとに読める
+pub trait BufRead: Read {
+    /// バッファの中のまだ読んでいない部分（空ならバッファを満たしてから返す。空のままなら終わり）
+    fn fill_buf(&mut self) -> Result[&[]u8, Error]
+    /// fill_buf が返したうち、先頭の n バイトを読んだことにする
+    fn consume(&mut self, n: usize)
+
+    /// まだ読むものがあるか
+    fn has_data_left(&mut self) -> Result[bool, Error] {
+        let avail = self.fill_buf()?
+        Ok(!avail.is_empty())
+    }
+    /// byte（を含む）まで、または終わりまで読んで out に足す。読んだバイト数を返す（0 なら終わり）
+    fn read_until(&mut self, byte: u8, out: &mut Vec[u8]) -> Result[usize, Error] {
+        let mut total = 0usize
+        loop {
+            let (found, used) = {
+                let avail = self.fill_buf()?
+                if avail.is_empty() { return Ok(total) }
+                match avail.iter().position(|b| *b == byte) {
+                    Some(i) => {
+                        out.extend_from_slice(&avail[0..(i + 1)])
+                        (true, i + 1)
+                    }
+                    None => {
+                        out.extend_from_slice(avail)
+                        (false, avail.len())
+                    }
+                }
+            }
+            self.consume(used)
+            total += used
+            if found { return Ok(total) }
+        }
+    }
+    /// 改行（を含む）まで読んで out に足す。読んだバイト数を返す（0 なら終わり）。正しい UTF-8 でなければ InvalidData
+    fn read_line(&mut self, out: &mut String) -> Result[usize, Error] {
+        let mut bytes = Vec.new()
+        let n = self.read_until(10u8, &mut bytes)?
+        match String.from_utf8(bytes) {
+            Ok(s) => {
+                out.push_str(s.as_str())
+                Ok(n)
+            }
+            Err(_) => Err(Error.new(ErrorKind.InvalidData, "stream did not contain valid UTF-8"))
+        }
+    }
+    /// 行の反復子（末尾の改行 `\n`・`\r\n` を除く）
+    fn lines(self) -> BufLines[Self] { BufLines { inner: self, done: false } }
+    /// byte で区切った部分の反復子（区切りのバイトを除く）
+    fn split(self, byte: u8) -> Split[Self] { Split { inner: self, byte: byte, done: false } }
+}
+
+/// `BufRead.lines` の反復子。誤りがあればそれを返して終わる
+pub struct BufLines[B] {
+    inner: B
+    done: bool
+}
+
+impl[B: BufRead] Iterator for BufLines[B] {
+    type Item = Result[String, Error]
+    fn next(&mut self) -> Option[Result[String, Error]] {
+        if self.done { return None }
+        let mut s = String.new()
+        match self.inner.read_line(&mut s) {
+            Ok(0) => {
+                self.done = true
+                None
+            }
+            Ok(_) => Some(Ok(trim_newline(s)))
+            Err(e) => {
+                self.done = true
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+/// `BufRead.split` の反復子
+pub struct Split[B] {
+    inner: B
+    byte: u8
+    done: bool
+}
+
+impl[B: BufRead] Iterator for Split[B] {
+    type Item = Result[Vec[u8], Error]
+    fn next(&mut self) -> Option[Result[Vec[u8], Error]] {
+        if self.done { return None }
+        let mut v = Vec.new()
+        match self.inner.read_until(self.byte, &mut v) {
+            Ok(0) => {
+                self.done = true
+                None
+            }
+            Ok(_) => {
+                if v.last() == Some(&self.byte) { let _ = v.pop() }
+                Some(Ok(v))
+            }
+            Err(e) => {
+                self.done = true
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+impl['a, B: BufRead] BufRead for &'a mut B {
+    fn fill_buf(&mut self) -> Result[&[]u8, Error] { (**self).fill_buf() }
+    fn consume(&mut self, n: usize) { (**self).consume(n) }
+}
+
+impl['a] BufRead for &'a []u8 {
+    fn fill_buf(&mut self) -> Result[&[]u8, Error] { Ok(*self) }
+    fn consume(&mut self, n: usize) { *self = &self[n..] }
+}
+
+const DEFAULT_BUF_SIZE: usize = 8192
+
+/// 読み手 R の前にバッファを置き、小さな読込みをまとめる。`BufRead` で行ごとに読める
+pub struct BufReader[R] {
+    inner: R
+    buf: Vec[u8]
+    pos: usize
+    filled: usize
+}
+
+impl[R: Read] BufReader[R] {
+    /// 8 KiB のバッファで包む
+    pub fn new(inner: R) -> BufReader[R] { BufReader.with_capacity(DEFAULT_BUF_SIZE, inner) }
+    /// cap バイトのバッファで包む（cap が 0 なら 1）
+    pub fn with_capacity(cap: usize, inner: R) -> BufReader[R] {
+        let cap = if cap == 0 { 1 } else { cap }
+        BufReader { inner: inner, buf: Vec.repeat_value(0u8, cap), pos: 0, filled: 0 }
+    }
+    pub fn get_ref(&self) -> &R { &self.inner }
+    /// 中の読み手への可変参照（直接読むと、バッファの中身と順序が食い違う）
+    pub fn get_mut(&mut self) -> &mut R { &mut self.inner }
+    /// 中の読み手を返す（バッファに残っていたデータは捨てる）
+    pub fn into_inner(self) -> R { self.inner }
+    /// バッファの中のまだ読んでいない部分
+    pub fn buffer(&self) -> &[]u8 { &self.buf[self.pos..self.filled] }
+    pub fn capacity(&self) -> usize { self.buf.len() }
+}
+
+impl[R: Read] Read for BufReader[R] {
+    fn read(&mut self, out: &mut []u8) -> Result[usize, Error] {
+        // バッファが空で、求める量がバッファ以上なら、バッファを通さず直接読む
+        if self.pos == self.filled && out.len() >= self.buf.len() {
+            return self.inner.read(out)
+        }
+        let n = {
+            let avail = self.fill_buf()?
+            let n = if avail.len() < out.len() { avail.len() } else { out.len() }
+            out[0..n].copy_from_slice(&avail[0..n])
+            n
+        }
+        self.consume(n)
+        Ok(n)
+    }
+}
+
+impl[R: Read] BufRead for BufReader[R] {
+    fn fill_buf(&mut self) -> Result[&[]u8, Error] {
+        if self.pos >= self.filled {
+            let n = self.inner.read(self.buf.as_mut_slice())?
+            self.pos = 0
+            self.filled = n
+        }
+        Ok(&self.buf[self.pos..self.filled])
+    }
+    fn consume(&mut self, n: usize) {
+        self.pos = if self.pos + n > self.filled { self.filled } else { self.pos + n }
+    }
+}
+
+/// 書き手 W の前にバッファを置き、小さな書込みをまとめる。drop・`flush`・`into_inner` のときに残りを書く
+/// （drop のときの書込みの誤りは無視されるので、確かめるには `flush` を呼ぶ）
+pub struct BufWriter[W: Write] {
+    inner: Option[W]
+    buf: Vec[u8]
+    cap: usize
+}
+
+impl[W: Write] BufWriter[W] {
+    /// 8 KiB のバッファで包む
+    pub fn new(inner: W) -> BufWriter[W] { BufWriter.with_capacity(DEFAULT_BUF_SIZE, inner) }
+    /// cap バイトのバッファで包む
+    pub fn with_capacity(cap: usize, inner: W) -> BufWriter[W] {
+        BufWriter { inner: Some(inner), buf: Vec.with_capacity(cap), cap: cap }
+    }
+    pub fn get_ref(&self) -> &W { self.inner.as_ref().unwrap() }
+    /// 中の書き手への可変参照（直接書くと、バッファの中身と順序が食い違う）
+    pub fn get_mut(&mut self) -> &mut W { self.inner.as_mut().unwrap() }
+    /// バッファの中のまだ書いていない部分
+    pub fn buffer(&self) -> &[]u8 { self.buf.as_slice() }
+    pub fn capacity(&self) -> usize { self.cap }
+    /// 残りを書いてから中の書き手を返す
+    pub fn into_inner(mut self) -> Result[W, Error] {
+        self.flush_buf()?
+        Ok(self.inner.take().unwrap())
+    }
+
+    fn flush_buf(&mut self) -> Result[(), Error] {
+        if self.buf.is_empty() { return Ok(()) }
+        let r = match self.inner.as_mut() {
+            Some(w) => w.write_all(self.buf.as_slice())
+            None => Ok(())
+        }
+        self.buf.clear()
+        r
+    }
+}
+
+impl[W: Write] Write for BufWriter[W] {
+    fn write(&mut self, data: &[]u8) -> Result[usize, Error] {
+        if self.buf.len() + data.len() > self.cap { self.flush_buf()? }
+        if data.len() >= self.cap {
+            // バッファより大きければ直接書く
+            return self.get_mut().write(data)
+        }
+        self.buf.extend_from_slice(data)
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> Result[(), Error] {
+        self.flush_buf()?
+        self.get_mut().flush()
+    }
+}
+
+impl[W: Write] Drop for BufWriter[W] {
+    fn drop(&mut self) {
+        let _ = self.flush_buf()
     }
 }

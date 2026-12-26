@@ -313,6 +313,7 @@ impl[T] Vec[T] {
     /// 比較関数で並べ替える（安定）
     pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, cmp: F) { self.as_mut_slice().sort_by(cmp) }
     pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F) { self.as_mut_slice().sort_by_key(key) }
+    pub fn sort_by_cached_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F) { self.as_mut_slice().sort_by_cached_key(key) }
 }
 
 impl[T: std.clone.Clone] Vec[T] {

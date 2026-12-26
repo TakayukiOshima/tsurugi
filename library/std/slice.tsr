@@ -530,6 +530,28 @@ impl[T] []T {
         }
         intro_sort(self, 0, n, limit, &mut cmp)
     }
+    /// キーによる並べ替え（安定）。key は各要素について1回だけ呼ぶ（キーを作るのが高くつくとき、sort_by_key より速い）
+    pub fn sort_by_cached_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F) {
+        let n = self.len()
+        if n < 2 { return }
+        let mut keyed: Vec[(K, usize)] = Vec.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            keyed.push((key(&self[i]), i))
+            i += 1
+        }
+        // 位置を2番目のキーにするので、不安定な並べ替えでも同じキーの順序は保たれる
+        keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)))
+        // keyed[i].1 は i 番目に来るべき要素の元の位置。前から入れ替えて置いていく（入れ替え済みの位置は辿り直す）
+        let mut i = 0usize
+        while i < n {
+            let mut j = keyed[i].1
+            while j < i { j = keyed[j].1 }
+            keyed[i].1 = j
+            self.swap(i, j)
+            i += 1
+        }
+    }
     /// キーによる並べ替え（不安定）
     pub fn sort_unstable_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F) {
         self.sort_unstable_by(|a, b| key(a).cmp(&key(b)))

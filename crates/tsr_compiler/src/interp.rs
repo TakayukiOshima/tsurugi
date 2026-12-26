@@ -1098,9 +1098,9 @@ impl<'a> Interp<'a> {
                                 let dv = self.tcx.adt(*ad).discr_value(*vi);
                                 out.write(*tag_offset as usize, &Bytes::from_u128(dv as i128 as u128, tag.size() as usize));
                             }
-                            Variants::NullPtr { null_variant, ptr_offset, .. } => {
+                            Variants::NullPtr { null_variant, ptr_offset, ptr_size, .. } => {
                                 if *vi == *null_variant {
-                                    out.write(*ptr_offset as usize, &Bytes::zeroed(8));
+                                    out.write(*ptr_offset as usize, &Bytes::zeroed(*ptr_size as usize));
                                 }
                             }
                             Variants::Single => {}
@@ -1170,10 +1170,15 @@ impl<'a> Interp<'a> {
                 }
                 b.to_u128() as u32
             }
-            Variants::NullPtr { dataful, null_variant, ptr_offset, .. } => {
-                let b = self.read_scalar(Ptr { alloc: r.ptr.alloc, off: r.ptr.off + ptr_offset }, 8, span)?;
-                let p = b.ptr(0);
-                if p.alloc.is_none() && p.off == 0 {
+            Variants::NullPtr { dataful, null_variant, ptr_offset, ptr_size, .. } => {
+                let b = self.read_scalar(Ptr { alloc: r.ptr.alloc, off: r.ptr.off + ptr_offset }, *ptr_size, span)?;
+                let zero = if *ptr_size == 8 {
+                    let p = b.ptr(0);
+                    p.alloc.is_none() && p.off == 0
+                } else {
+                    b.prov.is_empty() && b.to_u128() == 0
+                };
+                if zero {
                     *null_variant
                 } else {
                     *dataful
@@ -1760,6 +1765,25 @@ impl<'a> Interp<'a> {
             "tsr_exit" => return Err(Halt::Exit(args[0].to_u128() as i32)),
             "tsr_alloc_failed" => return self.err("memory allocation failed", span),
             "tsr_argc" => Bytes::from_u128(std::env::args().count().saturating_sub(0) as u128, 8),
+            // 環境変数：値を静的な領域に写して返す（ランタイムと同じく、返した領域は解放しない）
+            "tsr_getenv" | "tsr_env_at" => {
+                let found: Option<Vec<u8>> = if name == "tsr_getenv" {
+                    let key = self.read_scalar(args[0].ptr(0), args[1].to_u128() as u64, span)?.data;
+                    std::env::var_os(String::from_utf8_lossy(&key).as_ref()).map(|v| v.to_string_lossy().into_owned().into_bytes())
+                } else {
+                    let i = args[0].to_u128() as usize;
+                    std::env::vars_os().nth(i).map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()).into_bytes())
+                };
+                let out = args[if name == "tsr_getenv" { 2 } else { 1 }].ptr(0);
+                match found {
+                    Some(v) => {
+                        let a = self.static_str(&v)?;
+                        self.write(out, &Bytes::from_u128(v.len() as u128, 8), span)?;
+                        ptr_bytes(Ptr { alloc: Some(a), off: 0 })
+                    }
+                    None => ptr_bytes(Ptr { alloc: None, off: 0 }),
+                }
+            }
             "tsr_clock_ns" => Bytes::from_u128(
                 (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u128).unwrap_or(0) + self.sleep_offset) & (u64::MAX as u128),
                 8,

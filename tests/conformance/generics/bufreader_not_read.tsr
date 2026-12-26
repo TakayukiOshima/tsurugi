@@ -1,0 +1,6 @@
+// expect: error E2020
+// BufReader は io.Read を実装する型しか包めない
+use std.io.BufReader
+fn main() {
+    let r = BufReader.new(5)
+}

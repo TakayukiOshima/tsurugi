@@ -51,6 +51,7 @@
 | §13.10a・§7.12.3 | 短い参照を dyn Any にする・Any を要求する関数に渡す・'static でない型引数 | conformance/generics/any_local_ref, conformance/generics/any_short_ref_coerce, conformance/generics/any_short_ref_bound, conformance/generics/any_param_not_static, ui/any_errors |
 | §13.10b | From から導く Into、自分自身・Box・Option への From、情報を失わない数値・文字の From | run/from_into, conformance/generics/into_from_ok |
 | §13.10b | 変換の誤り（情報を失いうる数値の into、From と Into の重なり、自分自身への From の重なり） | conformance/generics/into_lossy_int, conformance/generics/into_from_conflict, conformance/generics/from_reflexive_conflict |
+| §13.10c・§7.8 | Cow・ToOwned（Borrowed・Owned・to_mut・into_owned・From）、借用元より長く生きる Cow、トレイトのメソッドの呼出しが実装の見出しのライフタイムを守ること（From・Into） | run/cow、types/cow_owned_wrong_type、ownership/cow_borrowed_outlives、ownership/trait_impl_lifetime_link、ownership/into_impl_lifetime_link |
 | §8.10.4 | dyn Trait の固有メソッド（定義したパッケージの外では E2031） | conformance/generics/dyn_inherent_impl, run/any |
 | §13.9.1 | 標準入出力 std.io（行・バイト単位の読込みの共有バッファ、空の入力、Read・Write、UTF-8 の誤り、コンパイル時の読込み） | run/stdin_io（標準入力は stdin_io.in）, run/stdin_empty, conformance/comptime/stdin_at_comptime |
 | §13.9.2 | std.time の Duration・Instant・SystemTime（作り方・読み方・演算と検査付きの演算・書式と精度・合計・sleep・UNIX_EPOCH・負になる引き算のパニック、u32 以外を掛ける・整数を足す誤り） | run/time_duration、run/time_duration_overflow、types/duration_ok、types/duration_mul_u64、types/duration_add_int |
@@ -160,7 +161,10 @@
 | §13 | `std.mem.ManuallyDrop` | run/manually_drop、ownership/manually_drop_ok、manually_drop_into_inner_moves、manually_drop_move_out_of_deref、manually_drop_field_private、unsafe/manually_drop_drop_requires_unsafe、manually_drop_take_requires_unsafe |
 | §13.7 | 反復子（collect・rev・chain・sum・product、DoubleEndedIterator・FromIterator・Sum・Product） | run/iter_collect、run/iter_rev_chain_sum、run/collections_btree_rev、run/infer_range_item、generics/collect_needs_type、generics/sum_not_numeric、generics/rev_not_double_ended、generics/chain_item_mismatch、run/iter_adapters、ownership/peek_borrows_iter、generics/max_needs_ord、generics/flat_map_not_iterable、run/iter_rest、generics/copied_requires_copy_items、generics/cycle_requires_clone、ownership/by_ref_borrows_iter |
 | §13.9.3 | std.path（構成要素・親・ファイル名・拡張子・join/push/pop・比較とハッシュ・strip_prefix・ancestors）、AsRef[Path] を受け取る std.fs、Path.new の借用、unsized の構造体（§4.9） | run/path、run/path_fs、generics/path_asref_ok、generics/path_join_not_path、ownership/path_new_escape、types/unsized_newtype_ok |
+| §13.9.1 | BufRead・BufReader・BufWriter（バッファの境界・lines・split・read_until・&mut で包む・包んでいる間の使用）、File.create と File の Read・Write | run/bufio、run/bufio_file、generics/bufreader_not_read、ownership/bufwriter_borrows_target |
+| §13.5・§13.6.2・§13.7・§13.9 | env.vars、char.encode_utf8・encode_utf16（返す文字列の借用）、sort_by_cached_key（キーを作る回数・安定）、Ordering.then、DefaultHasher | run/misc_apis、ownership/encode_utf8_buf_borrowed、generics/misc_apis_ok |
 | §13.8a | 整数のアトミック型（各幅・符号付き・折り返し・fetch_max/min/nand/update）・AtomicBool・AtomicPtr、スレッド間での共有、不正なオーダーのパニック、compare_exchange の引数、値の型 | run/atomics、run/atomic_release_load_panic、concurrency/atomics_send_share_ok、types/compare_exchange_one_ordering、types/atomic_i32_wrong_value |
+| §13.8b・§15.1.4 | Wrapping・Saturating（折り返し・張り付き・シフト・合計）、NonZero（new・解析・ParseIntError.Zero・非公開のフィールド）と Option[NonZero] の大きさ・drop | run/num_types、types/wrapping_mixed_width、items/nonzero_private_field |
 | §14 | 診断の文面（日英） | ui/*.stderr.en・*.stderr.ja、tsr_diag の訳の欠落検出 |
 
 ## A.3 借用検査の反例集

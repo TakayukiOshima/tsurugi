@@ -1,0 +1,6 @@
+// expect: error E1020
+// NonZero の中身は直接作れない（NonZeroU32.new を使う）
+use std.num.NonZeroU32
+fn main() {
+    let z = NonZeroU32 { value: 0 }
+}

@@ -205,7 +205,7 @@ fn main() {
   - `&mut s[a..b]` などは書き換えられる部分文字列（`&mut str`）を返す（`str` と `String` の `IndexMut` の実装）。範囲の検査は `&s[a..b]` と同じで、元の文字列はその参照が生きている間は使えない（E3016）。
 - `split_inclusive(p)` は区切りを各部分の末尾に含めて区切る（末尾が空の部分は返さない）。`get(r)` はバイト位置の範囲 r の部分を、範囲外か文字の境界でなければ `None` として返す（パニックしない）。
 - `String` は `push`・`push_str`・`pop`（末尾の文字）・`insert(i, c)`・`insert_str(i, s)`・`remove(i)`（バイト位置 i の文字を取り除いて返す）・`retain(f)`・`truncate`・`split_off`・`clear`・`make_ascii_uppercase`・`make_ascii_lowercase`・`capacity`・`reserve` を持つ。`s + "…"`（`s` をムーブして付け足す、`Add[&str]`）と `s += "…"`（`AddAssign[&str]`）も使える（§8.7）。位置が文字の境界でないか範囲外ならパニックする（`@track_caller`）。
-- `char` は `is_digit`・`is_alphabetic`・`is_alphanumeric`・`is_numeric`・`is_uppercase`・`is_lowercase`・`is_whitespace`・`is_control`、`is_ascii`・`is_ascii_digit`・`is_ascii_alphabetic`・`is_ascii_alphanumeric`・`is_ascii_uppercase`・`is_ascii_lowercase`・`is_ascii_hexdigit`・`is_ascii_whitespace`・`is_ascii_punctuation`・`is_ascii_graphic`・`is_ascii_control`、`to_uppercase()`・`to_lowercase()`（`std.unicode.ToUppercase`・`ToLowercase`：1〜3文字を返す反復子で、`{}` で表示すると文字を並べる。`'ß'.to_uppercase()` は `S`・`S`）、`to_ascii_uppercase`・`to_ascii_lowercase`・`eq_ignore_ascii_case`、`to_digit()`（10進）・`to_digit_radix(r)`、`char.from_digit(d, r)`・`char.from_u32(v)`（サロゲートと範囲外は `None`）、`len_utf8`・`to_string` を持つ。
+- `char` は `is_digit`・`is_alphabetic`・`is_alphanumeric`・`is_numeric`・`is_uppercase`・`is_lowercase`・`is_whitespace`・`is_control`、`is_ascii`・`is_ascii_digit`・`is_ascii_alphabetic`・`is_ascii_alphanumeric`・`is_ascii_uppercase`・`is_ascii_lowercase`・`is_ascii_hexdigit`・`is_ascii_whitespace`・`is_ascii_punctuation`・`is_ascii_graphic`・`is_ascii_control`、`to_uppercase()`・`to_lowercase()`（`std.unicode.ToUppercase`・`ToLowercase`：1〜3文字を返す反復子で、`{}` で表示すると文字を並べる。`'ß'.to_uppercase()` は `S`・`S`）、`to_ascii_uppercase`・`to_ascii_lowercase`・`eq_ignore_ascii_case`、`to_digit()`（10進）・`to_digit_radix(r)`、`char.from_digit(d, r)`・`char.from_u32(v)`（サロゲートと範囲外は `None`）、`len_utf8`・`len_utf16`・`to_string`、`encode_utf8(&mut buf) -> &mut str`・`encode_utf16(&mut buf) -> &mut []u16`（バッファの先頭に書いて、書いた部分を返す。バッファが短ければパニック）を持つ。
 
 - 文字の性質は Unicode 15.0 の文字データベースに従う：`is_alphabetic` は Alphabetic（`é`・`漢`・`ア`・`Ｔ`）、`is_uppercase`・`is_lowercase` は Uppercase・Lowercase、`is_whitespace` は White_Space（`split_whitespace`・`trim` も同じ）、`is_numeric` は一般カテゴリ Nd・Nl・No（`٣`・`Ⅻ`・`½`）、`is_alphanumeric` はそのどちらか。`is_digit`・`is_control`・`is_ascii_*` は従来どおりである（`is_digit` は `0`〜`9`）。表は `std.unicode` にあり、`scripts/gen_unicode_tables.pl` で生成する。
 
@@ -283,6 +283,10 @@ fn main() {
 }
 ```
 
+### 13.6.2 ハッシュ（std.hash）
+
+**条項 13.6.2**：`Hash` を実装する値は `h: &mut Hasher` に書き込める（`v.hash(&mut h)`）。`std.hash.DefaultHasher` は既定のハッシュ関数 `Hasher`（SipHash-1-3）の別名で、`DefaultHasher.new()`・`Default.default()` で作り、`finish()` で `u64` を得る。鍵は固定で、同じ入力には常に同じ値を返す（`HashMap` が使うハッシュと同じ）。`write`・`write_u8`〜`write_u64`・`write_usize`・`write_i8`〜`write_isize`・`write_str`（`str` の `Hash` と同じ値）を持ち、`Clone` できる。
+
 ## 13.7 反復子
 
 ```
@@ -317,7 +321,7 @@ trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 3. 標準の実装：`Vec[T]`（要素をムーブ）、`&Vec[T]`・`&[]T`・`&[N]T`（共有参照）、`&mut Vec[T]`・`&mut []T`・`&mut [N]T`（可変参照）、整数の範囲 `a..b`・`a..=b`、文字の範囲 `'a'..='z'`（§5.6 の項 6a）、`str.chars()`・`split()`、§13.6 のコレクションなど。
 
 4. クロージャを受け取るメソッドの境界：`map[B, F: FnMut(Self.Item) -> B]`、`filter[P: FnMut(&Self.Item) -> bool]`、`fold[B, F: FnMut(B, Self.Item) -> B]`、`any`・`all`・`find`・`position`（`FnMut`）、`for_each[F: FnMut(Self.Item)]`。`map`・`filter` は適合子 `Map[I, F]`・`Filter[I, P]` を返す。
-5. クロージャを受け取るその他のメソッド：`Option.map`・`and_then`・`unwrap_or_else`・`filter`、`Result.map`・`map_err`・`and_then`・`unwrap_or_else`（`FnOnce`）、`Vec.retain`、`[]T.sort_by`・`sort_by_key`（`FnMut`。`Vec[T]` でも使える）。
+5. クロージャを受け取るその他のメソッド：`Option.map`・`and_then`・`unwrap_or_else`・`filter`、`Result.map`・`map_err`・`and_then`・`unwrap_or_else`（`FnOnce`）、`Vec.retain`、`[]T.sort_by`・`sort_by_key`・`sort_by_cached_key`（`FnMut`。`Vec[T]` でも使える。`sort_by_cached_key` は安定で、キーを各要素について1回だけ作る）。比較をつなぐには `Ordering.then(o)`・`then_with(f)`（自分が `Equal` のときだけ後ろの比較を使う）。
 6. `collect[B: FromIterator[Self.Item]](self) -> B` は要素を集めて B を作る。B は受け取る側の型（`let v: Vec[i32] = it.collect()`）か `collect[B]()` で決め、決まらなければ E2005。標準の実装は `Vec[T]`、`String`（`char`・`&str`・`String` の反復子から）、`HashMap`・`HashSet`・`BTreeMap`・`BTreeSet`・`VecDeque`・`BinaryHeap`、`Option[V]`（すべて `Some` なら `Some(集めた値)`、`None` があれば `None`）、`Result[V, E]`（すべて `Ok` なら `Ok(集めた値)`、そうでなければ最初の `Err`）。`Option`・`Result` は `None`・`Err` に出会うと、それ以降の要素を取り出さない。集める先の型から要素の型が決まる（`let v: Vec[i64] = (0..5).collect()` の範囲は `Range[i64]`）。
 7. `DoubleEndedIterator` は末尾からも取り出せる反復子で、`next` と `next_back` は同じ並びの両端から取り、出会ったら両方とも `None` を返す。`rev()` は逆順に返す適合子 `Rev[I]` を返す。実装するのは、整数の範囲 `a..b`・`a..=b`、スライスの `iter`・`iter_mut`、`Vec.into_iter`、`str.chars()`、`VecDeque` の `iter`・`iter_mut`・`into_iter`・`drain`、`BTreeMap` の `iter`・`keys`・`values`・`into_iter`、`BTreeSet` の `iter`・`into_iter`、適合子 `map`・`filter`・`rev`・`chain`（元の反復子が実装するとき）。順序のない `HashMap`・`HashSet` の反復子は実装しない。
 8. `chain(other)` は自分の要素を返し終えたら `other`（`IntoIterator[Item = Self.Item]`）の要素を返す適合子 `Chain[A, B]` を返す。要素の型が違えば E2065。
@@ -446,13 +450,34 @@ fn main() {
 5. 読み出し（`load`、`compare_exchange` の `failure`）に `Release`・`AcqRel` を、書込み（`store`）に `Acquire`・`AcqRel` を渡すとパニックする（呼出し元の位置を報告する）。
 6. `fence(o)`・`compiler_fence(o)`、`read_volatile(p)`・`write_volatile(p, v)`（unsafe）も持つ。
 
+## 13.8b 数値の補助型（std.num）
+
+```tsurugi
+use std.num.{Wrapping, Saturating, NonZeroU32}
+fn main() {
+    let w = Wrapping(250u8) + Wrapping(10u8)
+    let s = Saturating(250u8) + Saturating(10u8)
+    assert(w.0 == 4 && s.0 == 255)
+    let id = NonZeroU32.new(7).unwrap()
+    assert(id.get() == 7 && NonZeroU32.new(0).is_none())
+    assert(std.mem.size_of[Option[NonZeroU32]]() == 4)
+}
+```
+
+**条項 13.8b**：
+1. `Wrapping[T]`（`T` は各整数型）は、`+`・`-`・`*`・`/`・`%`・単項の `-` があふれると折り返す（オーバーフロー検査の設定によらない）。`<<`・`>>` は `usize` のシフト量をビット数で割った余りだけずらす。ビット演算・複合代入、`Copy`・`Eq`・`Ord`・`Hash`・`Default`・`Display`・`Debug`・`Sum`、`MIN`・`MAX`・`BITS`・`pow`・`abs`（符号付き）を持つ。中身は `.0` で読み書きする。
+2. `Saturating[T]` は `+`・`-`・`*`・`/`・単項の `-`（符号付き）があふれると最大値・最小値に張り付く。そのほかは `Wrapping` と同じ（`%`・シフトを除く）。0 で割ると、どちらもパニックする。
+3. `NonZero[T]`（別名 `NonZeroU8`〜`NonZeroU128`・`NonZeroUsize`・`NonZeroI8`〜`NonZeroI128`・`NonZeroIsize`）は 0 でない整数である。`new(v)` は v が 0 なら `None`、`unsafe fn new_unchecked(v)` は検査しない（0 を渡すのは未定義動作）。`get()`・`leading_zeros`・`trailing_zeros`・`count_ones`・`checked_mul`・`saturating_mul`・`checked_pow`、符号なしは `checked_add`・`saturating_add`・`is_power_of_two`・`ilog2`・`ilog10`、符号付きは `is_negative`・`is_positive`・`checked_abs`・`checked_neg`・`unsigned_abs` を持つ。`Copy`・`Eq`・`Ord`・`Hash`・`Display`・`Debug`、`From[NonZero[T]] for T`、`|`（0 でない値とのビット和）、`FromStr`（0 なら `ParseIntError.Zero`）を実装する。中のフィールドは非公開で、直接は作れない（E1020）。
+4. `Option[NonZero[T]]` は 0 を `None` に使い、`T` と同じ大きさになる（§15.1.4。128 ビットの型を除く）。
+5. 整数型には `saturating_mul`・`saturating_neg` と、符号付きの `checked_abs`・`wrapping_abs`・`saturating_abs` もある。
+
 ## 13.9 OS とのやり取り
 
 | モジュール | 主な機能 |
 |---|---|
-| `std.env` | `args()`（コマンドライン引数の `Vec[String]`）、`var(name)`（環境変数、`Option[String]`） |
-| `std.fs` | パスは `AsRef[Path]` を実装する値（`&str`・`String`・`&Path`・`PathBuf` とその参照、§13.9.3）で渡す。`read_to_string(path)`、`write(path, data)`、`read(path)`（バイト列）、`write_bytes`、`write_private`（所有者のみ読み書き可）、`exists`・`is_dir`・`create_dir_all`・`remove_file`・`rename`、位置を指定して読み書きする `File`（`open`・`open_rw`・`len`・`read_at`・`write_at`・`sync`、drop で閉じる）。失敗は `Result[_, IoError]` |
-| `std.io` | 標準入力の読込み（`read_line()`・`lines()`・`read_to_string()`・`stdin()`）、標準出力・標準エラー出力への書込み（`stdout()`・`stderr()`）、読み書きのトレイト `Read`・`Write`（§13.9.1）。失敗は `Result[_, std.io.Error]` |
+| `std.env` | `args()`（コマンドライン引数の `Vec[String]`）、`var(name)`（環境変数、`Option[String]`）、`vars()`（すべての環境変数の `(名前, 値)` の反復子。呼んだ時点の写しで、UTF-8 でない部分は置き換え文字にする） |
+| `std.fs` | パスは `AsRef[Path]` を実装する値（`&str`・`String`・`&Path`・`PathBuf` とその参照、§13.9.3）で渡す。`read_to_string(path)`、`write(path, data)`、`read(path)`（バイト列）、`write_bytes`、`write_private`（所有者のみ読み書き可）、`exists`・`is_dir`・`create_dir_all`・`remove_file`・`rename`、位置を指定して読み書きする `File`（`open`・`open_rw`・`create`（あれば空にする）・`len`・`read_at`・`write_at`・`sync`、drop で閉じる）。`File` は `io.Read`・`io.Write` も実装し、`stream_position()` の位置から順に読み書きする（`seek_to` で変える）。失敗は `Result[_, IoError]` |
+| `std.io` | 標準入力の読込み（`read_line()`・`lines()`・`read_to_string()`・`stdin()`）、標準出力・標準エラー出力への書込み（`stdout()`・`stderr()`）、読み書きのトレイト `Read`・`Write`・`BufRead`、`BufReader`・`BufWriter`（§13.9.1）。失敗は `Result[_, std.io.Error]` |
 | `std.path` | 借用したパス `Path`・所有するパス `PathBuf`・構成要素 `Component`（§13.9.3） |
 | `std.process` | `exit(code)`、`abort()`、`id()`、`Command`（`new`/`arg`/`spawn`）、`Child`（`try_wait`/`wait`/`kill`/`id`）、`ExitStatus`、`Supervisor`（`new`/`start`/`poll`/`stop`/`pid`/`gave_up`）、`SupervisorEvent` |
 | `std.target` | 出力の対象の性質の定数（§3.12）：`OS`（`"linux"`・`"windows"`・`"none"`・`"uefi"`）、`FAMILY`（`"unix"`・`"windows"`・`"none"`）、`ARCH`（`"x86_64"`・`"aarch64"`・`"riscv64"`）、`EXE_SUFFIX`（Windows は `".exe"`） |
@@ -485,6 +510,10 @@ fn main() {
 6. 標準出力・標準エラー出力は、`print`・`println` と同じく出力をためずにすぐ書く。`flush` は何もしない。
 7. 誤りは `std.io.Error`（`kind()` が `ErrorKind`：`Other`・`InvalidData`・`UnexpectedEof`・`WriteZero`）で表す。
 8. 標準入力を読むことは入出力なので、コンパイル時評価の中では行えない。`comptime` の中で読もうとすると評価が失敗する（E4004・§10）。
+9. `BufRead`（`Read` を前提とする）は内部のバッファを見せる読み手で、`fill_buf`・`consume` を実装すれば、既定のメソッド `read_until(byte, &mut Vec[u8])`・`read_line(&mut String)`（正しい UTF-8 でなければ `InvalidData`）・`lines()`（`BufLines`、末尾の `\n`・`\r\n` を除く）・`split(byte)`（区切りを除いた `Vec[u8]`）・`has_data_left` を使える。`&[]u8`・`BufReader[R]`・`&mut B` が実装する。
+10. `BufReader.new(r)`（`with_capacity(n, r)`、既定は 8 KiB）は読み手 `r: Read` の前にバッファを置く。バッファが空で、求める量がバッファ以上なら、バッファを通さず直接読む。`get_ref`・`get_mut`・`into_inner`（残りのデータは捨てる）・`buffer`・`capacity` を持つ。
+11. `BufWriter.new(w)`（`with_capacity(n, w)`）は書き手 `w: Write` の前にバッファを置き、バッファがあふれるとき・`flush`・`into_inner` のときにまとめて書く。バッファ以上の大きさの書込みは直接書く。drop のときも残りを書くが、その誤りは無視される（確かめるには `flush` を呼ぶ）。
+12. `&mut R`（`R: Read`）・`&mut W`（`W: Write`）も読み手・書き手なので、所有権を渡さずに包める（`BufReader.new(&mut file)`）。包んでいる間、包まれた値は使えない（E3016）。
 
 > **[v0.1 実装]** ランタイムの関数 `tsr_stdin_read(buf, len, line)` が先読みのバッファ（64 KiB）を持ち、ロックで守る。MIR インタプリタ（`tsr run --interp`）は処理系自身の標準入力を同じ約束で読む。Kura では、シリアルの入力と、子プロセスに親から渡された入力を読む。
 
@@ -621,6 +650,26 @@ fn main() {
     assert(*b == 3 && o.is_some())
 }
 ```
+
+## 13.10c 借用か所有か（std.borrow.Cow・ToOwned）
+
+```tsurugi
+use std.borrow.Cow
+fn escape['a](s: &'a str) -> Cow['a, str] {
+    if !s.contains("<") { return Cow.Borrowed(s) }
+    Cow.Owned(s.replace("<", "&lt;"))
+}
+fn main() {
+    assert(escape("plain").is_borrowed())
+    let e = escape("a<b")
+    assert(e.is_owned() && e.len() == 6)
+}
+```
+
+**条項 13.10c**：
+1. トレイト `ToOwned`（関連型 `Owned: Borrow[Self]`、`fn to_owned(&self) -> Self.Owned`）は借用した形から所有する値を作る。`str` → `String`、`[]T` → `Vec[T]`（`T: Clone`）、`Clone` を実装するすべての型 `T` → `T`。
+2. `Cow['a, B: ToOwned]` は `Borrowed(&'a B)` か `Owned(B.Owned)` である。`Deref[Target = B]` で中身を読め、`is_borrowed`・`is_owned`・`into_owned`（借用していれば写しを作る）・`to_mut`（借用していれば先に写しを作って `Owned` に切り替え、所有する値への `&mut` を返す）を持つ。`Clone`・`Eq`・`Debug`・`Display` は中身に従う。
+3. `From` の実装：`&'a str`・`String` → `Cow['a, str]`、`&'a []T`・`Vec[T]` → `Cow['a, []T]`、`Cow[str]` → `String`。`Borrowed` の参照は借用元より長く生きられない（E3003）。
 
 ## 13.11 互換性
 

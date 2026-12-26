@@ -920,6 +920,8 @@ pub enum ParseIntError {
     Empty
     InvalidDigit
     Overflow
+    /// 0 でない整数（`NonZeroU32` など、§13.8b）に 0 を解析した
+    Zero
 }
 
 impl std.fmt.Display for ParseIntError {
@@ -928,6 +930,7 @@ impl std.fmt.Display for ParseIntError {
             ParseIntError.Empty => f.write_str("cannot parse integer from empty string")
             ParseIntError.InvalidDigit => f.write_str("invalid digit found in string")
             ParseIntError.Overflow => f.write_str("number too large or too small to fit in target type")
+            ParseIntError.Zero => f.write_str("number would be zero for non-zero type")
         }
     }
 }

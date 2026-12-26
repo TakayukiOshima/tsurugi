@@ -408,6 +408,10 @@ extern "C" fn tsr_file_open(path: *const u8, path_len: usize, mode: i32) -> i32 
         if mode == 0 || !fs().dirs.contains(&parent(p.as_str())) { return -1 }
         let _ = fs().files.insert(p.clone(), Vec.new())
         if !fs().dirty.contains(&p) { fs().dirty.push(p.clone()) }
+    } else if mode == 2 {
+        // 書込み用に作る：中身を空にする
+        let _ = fs().files.insert(p.clone(), Vec.new())
+        if !fs().dirty.contains(&p) { fs().dirty.push(p.clone()) }
     }
     let fd = fs().next_fd
     fs().next_fd += 1

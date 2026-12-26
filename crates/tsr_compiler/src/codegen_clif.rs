@@ -602,11 +602,11 @@ impl<'a> ClifGen<'a> {
                             }
                             b.switch_to_block(done);
                         }
-                        Variants::NullPtr { dataful, ptr_offset, dataful_offsets, .. } => {
+                        Variants::NullPtr { dataful, ptr_offset, ptr_size, dataful_offsets, .. } => {
                             // ポインタが null でなければ、データを持つバリアントのフィールドを drop する
                             let fo: Vec<(u64, Ty)> = a.variants[*dataful as usize].fields.iter().enumerate().map(|(i, f)| (dataful_offsets[i], mono_ty(self.tcx, &f.ty, s))).collect();
                             if fo.iter().any(|(_, t)| self.tcx.may_need_drop(t)) {
-                                let pv = b.ins().load(types::I64, MemFlagsData::new(), p, *ptr_offset as i32);
+                                let pv = b.ins().load(clif_ty(Prim::niche(*ptr_size)), MemFlagsData::new(), p, *ptr_offset as i32);
                                 let some = b.create_block();
                                 let done = b.create_block();
                                 b.ins().brif(pv, some, &[], done, &[]);
@@ -1379,8 +1379,8 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                     self.b.ins().uextend(types::I32, v)
                 }
             }
-            Variants::NullPtr { dataful, null_variant, ptr_offset, .. } => {
-                let v = self.load(Prim::Ptr, r.ptr, *ptr_offset as i32);
+            Variants::NullPtr { dataful, null_variant, ptr_offset, ptr_size, .. } => {
+                let v = self.load(Prim::niche(*ptr_size), r.ptr, *ptr_offset as i32);
                 let c = self.b.ins().icmp_imm(IntCC::Equal, v, 0);
                 let a = self.b.ins().iconst(types::I32, *null_variant as i64);
                 let d = self.b.ins().iconst(types::I32, *dataful as i64);
@@ -1575,9 +1575,9 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                             let tv = self.iconst(*tag, dv as i128 as u128);
                             self.store(tv, dst.ptr, *tag_offset as i32);
                         }
-                        Variants::NullPtr { null_variant, ptr_offset, .. } => {
+                        Variants::NullPtr { null_variant, ptr_offset, ptr_size, .. } => {
                             if *vi == *null_variant {
-                                let z = self.b.ins().iconst(types::I64, 0);
+                                let z = self.b.ins().iconst(clif_ty(Prim::niche(*ptr_size)), 0);
                                 self.store(z, dst.ptr, *ptr_offset as i32);
                             }
                         }
