@@ -1,0 +1,16 @@
+// expect: ok
+// §7.12.6・§7.12.7：Barrier・Condvar は Arc で共有してスレッドに渡せる。wait_timeout はガードと結果の組を返す
+use std.sync.{Arc, Mutex, Condvar, Barrier, WaitTimeoutResult}
+use std.time.Duration
+use std.thread
+fn main() {
+    let b = Arc.new(Barrier.new(2))
+    let b2 = b.clone()
+    let h = thread.spawn(move || b2.wait().is_leader())
+    let me = b.wait().is_leader()
+    let other = h.join()
+    let m = Mutex.new(0)
+    let cv = Condvar.new()
+    let (g, r): (std.sync.MutexGuard[i32], WaitTimeoutResult) = cv.wait_timeout(m.lock(), Duration.from_millis(1))
+    println("{} {} {}", me != other, *g, r.timed_out())
+}

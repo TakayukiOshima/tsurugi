@@ -1551,8 +1551,10 @@ impl<'a> Interp<'a> {
                 let expected = args[1].to_u128() as u32;
                 let cur = self.read_scalar(p, 4, span)?.to_u128() as u32;
                 if cur == expected {
-                    if let Some(i) = self.threads.iter().position(|t| t.is_some()) {
-                        self.run_thread(i, span)?;
+                    match self.threads.iter().position(|t| t.is_some()) {
+                        Some(i) => self.run_thread(i, span)?,
+                        // 起こせるスレッドがない：時間切れまで眠ったものとして単調時計を進める
+                        None => self.sleep_offset = self.sleep_offset.saturating_add(args[2].to_u128()),
                     }
                 }
                 Bytes::default()

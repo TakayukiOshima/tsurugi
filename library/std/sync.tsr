@@ -8,6 +8,7 @@
 
 use std.atomic.{AtomicU32, AtomicU64, Ordering, fence}
 use std.cell.UnsafeCell
+use std.time.{Duration, Instant}
 
 // ---- Arc ----
 
@@ -367,6 +368,46 @@ impl Condvar {
         g
     }
 
+    /// ガードのロックを外して、通知か時間切れ（dur）を待ち、ロックを取り直して返す。
+    /// 戻ったときに dur が過ぎていれば `timed_out()` が true（通知がなくても戻ることがあるので、条件はループで確かめる）
+    pub fn wait_timeout['a, T](&self, guard: MutexGuard['a, T], dur: Duration) -> (MutexGuard['a, T], WaitTimeoutResult) {
+        self.wait_deadline(guard, Instant.now().checked_add(dur))
+    }
+
+    /// cond が true の間、時間切れ（dur）まで待ち続ける。時間切れのときにまだ cond が true なら `timed_out()` が true
+    pub fn wait_timeout_while['a, T, F: FnMut(&mut T) -> bool](&self, guard: MutexGuard['a, T], dur: Duration, mut cond: F) -> (MutexGuard['a, T], WaitTimeoutResult) {
+        let deadline = Instant.now().checked_add(dur)
+        let mut g = guard
+        loop {
+            if !cond(&mut *g) { return (g, WaitTimeoutResult { timed_out: false }) }
+            let (g2, r) = self.wait_deadline(g, deadline)
+            g = g2
+            if r.timed_out {
+                let still = cond(&mut *g)
+                return (g, WaitTimeoutResult { timed_out: still })
+            }
+        }
+    }
+
+    /// 期限 deadline（None なら期限なし）まで待つ
+    fn wait_deadline['a, T](&self, guard: MutexGuard['a, T], deadline: Option[Instant]) -> (MutexGuard['a, T], WaitTimeoutResult) {
+        let d = match deadline {
+            Some(d) => d
+            None => return (self.wait(guard), WaitTimeoutResult { timed_out: false })
+        }
+        let s = self.seq.load(Ordering.Relaxed)
+        let now = Instant.now()
+        if now >= d { return (guard, WaitTimeoutResult { timed_out: true }) }
+        let ns = d.saturating_duration_since(now).as_nanos()
+        let ns = if ns > u64.MAX as u128 { u64.MAX } else { ns as u64 }
+        let m = guard.m
+        std.mem.drop(guard)
+        // SAFETY: seq は self が生きている間有効な u32
+        unsafe { std.sys.tsr_futex_wait_ns(self.seq.as_ptr(), s, ns) }
+        let g = m.lock()
+        (g, WaitTimeoutResult { timed_out: Instant.now() >= d })
+    }
+
     /// 待っているスレッドを1つ起こす
     pub fn notify_one(&self) {
         self.seq.fetch_add(1, Ordering.Release)
@@ -384,6 +425,65 @@ impl Condvar {
 
 impl Default for Condvar {
     fn default() -> Condvar { Condvar.new() }
+}
+
+/// `Condvar.wait_timeout` の結果：時間切れで戻ったか
+@derive(Debug, Clone, Copy, Eq)
+pub struct WaitTimeoutResult {
+    timed_out: bool
+}
+impl WaitTimeoutResult {
+    pub fn timed_out(&self) -> bool { self.timed_out }
+}
+
+// ---- Barrier ----
+
+struct BarrierState {
+    /// 今の回で wait に来たスレッドの数
+    count: usize
+    /// 全員がそろうたびに増える回の番号
+    generation: u64
+}
+
+/// n 個のスレッドが `wait` にそろうまで待ち合わせる。そろうと全員が進み、次の回に使える
+pub struct Barrier {
+    state: Mutex[BarrierState]
+    cvar: Condvar
+    n: usize
+}
+
+/// `Barrier.wait` の結果。各回でちょうど1つのスレッドが leader になる
+@derive(Debug, Clone, Copy, Eq)
+pub struct BarrierWaitResult {
+    leader: bool
+}
+impl BarrierWaitResult {
+    pub fn is_leader(&self) -> bool { self.leader }
+}
+
+impl Barrier {
+    /// n 個のスレッドで待ち合わせる（n が 0 か 1 なら wait は待たない）
+    pub fn new(n: usize) -> Barrier {
+        Barrier { state: Mutex.new(BarrierState { count: 0, generation: 0 }), cvar: Condvar.new(), n: n }
+    }
+    /// ほかのスレッドがそろうまで待つ。最後に来たスレッドが leader
+    pub fn wait(&self) -> BarrierWaitResult {
+        let mut g = self.state.lock()
+        let gen = g.generation
+        g.count += 1
+        if g.count < self.n {
+            while g.generation == gen {
+                g = self.cvar.wait(g)
+            }
+            BarrierWaitResult { leader: false }
+        } else {
+            g.count = 0
+            g.generation = gen + 1
+            std.mem.drop(g)
+            self.cvar.notify_all()
+            BarrierWaitResult { leader: true }
+        }
+    }
 }
 
 // ---- RwLock ----
@@ -611,6 +711,23 @@ pub struct SendError[T] {
 @derive(Debug, Clone, Copy, Eq)
 pub struct RecvError {}
 
+/// `recv_timeout` が値を返せなかった理由
+@derive(Debug, Clone, Copy, Eq)
+pub enum RecvTimeoutError {
+    /// 時間内に値が来なかった
+    Timeout
+    /// すべての送り手が drop されていて、もう値が来ない
+    Disconnected
+}
+impl std.fmt.Display for RecvTimeoutError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self {
+            RecvTimeoutError.Timeout => f.write_str("timed out waiting on channel")
+            RecvTimeoutError.Disconnected => f.write_str("channel is empty and sending half is closed")
+        }
+    }
+}
+
 /// `try_recv` が値を返せなかった理由
 @derive(Debug, Clone, Copy, Eq)
 pub enum TryRecvError {
@@ -761,6 +878,50 @@ impl[T] Receiver[T] {
                 if q.cap == 0 { self.chan.space.notify_all() }
             }
             q = self.chan.ready.wait(q)
+        }
+    }
+    /// 値が来るまで、最長 dur 待って受け取る
+    pub fn recv_timeout(&self, dur: Duration) -> Result[T, RecvTimeoutError] {
+        self.recv_until(Instant.now().checked_add(dur))
+    }
+    /// 値が来るまで、期限 deadline まで待って受け取る
+    pub fn recv_deadline(&self, deadline: Instant) -> Result[T, RecvTimeoutError] {
+        self.recv_until(Some(deadline))
+    }
+    fn recv_until(&self, deadline: Option[Instant]) -> Result[T, RecvTimeoutError] {
+        let mut q = self.chan.q.lock()
+        let bounded = q.cap != usize.MAX
+        let mut waiting = false
+        loop {
+            if let Some(v) = q.pop() {
+                if waiting { q.recv_waiting -= 1 }
+                std.mem.drop(q)
+                if bounded { self.chan.space.notify_all() }
+                return Ok(v)
+            }
+            if q.senders == 0 {
+                if waiting { q.recv_waiting -= 1 }
+                return Err(RecvTimeoutError.Disconnected)
+            }
+            if !waiting && bounded {
+                waiting = true
+                q.recv_waiting += 1
+                if q.cap == 0 { self.chan.space.notify_all() }
+            }
+            let (q2, r) = self.chan.ready.wait_deadline(q, deadline)
+            q = q2
+            if r.timed_out {
+                // 期限が来た：最後にもう一度だけ確かめる
+                if let Some(v) = q.pop() {
+                    if waiting { q.recv_waiting -= 1 }
+                    std.mem.drop(q)
+                    if bounded { self.chan.space.notify_all() }
+                    return Ok(v)
+                }
+                if waiting { q.recv_waiting -= 1 }
+                if q.senders == 0 { return Err(RecvTimeoutError.Disconnected) }
+                return Err(RecvTimeoutError.Timeout)
+            }
         }
     }
     /// 待たずに受け取る

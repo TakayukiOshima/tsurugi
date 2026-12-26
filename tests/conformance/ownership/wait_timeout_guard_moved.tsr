@@ -1,0 +1,11 @@
+// expect: error E3001
+// §7.12.6・§7.12.7：wait_timeout はガードを受け取る（ムーブ）。返されたガードを使う
+use std.sync.{Mutex, Condvar}
+use std.time.Duration
+fn main() {
+    let m = Mutex.new(0)
+    let cv = Condvar.new()
+    let g = m.lock()
+    let _r = cv.wait_timeout(g, Duration.from_millis(1))
+    println("{}", *g)
+}

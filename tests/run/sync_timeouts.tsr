@@ -1,0 +1,75 @@
+// §7.12.6・§7.12.7：recv_timeout・recv_deadline・Condvar.wait_timeout・wait_timeout_while・Barrier
+use std.sync.{Arc, Mutex, Condvar, Barrier, RecvTimeoutError}
+use std.time.{Duration, Instant}
+use std.thread
+
+fn main() {
+    // recv_timeout：値が来ない → Timeout。来る → Ok。送り手がいない → Disconnected
+    let (tx, rx) = std.sync.channel[u32]()
+    let t0 = Instant.now()
+    println("{:?}", rx.recv_timeout(Duration.from_millis(30)))
+    println("waited >= 30ms: {}", t0.elapsed() >= Duration.from_millis(30))
+    let tx2 = tx.clone()
+    let h = thread.spawn(move || {
+        thread.sleep(Duration.from_millis(10))
+        tx2.send(7).unwrap()
+    })
+    println("{:?}", rx.recv_timeout(Duration.from_secs(5)))
+    h.join()
+    tx.send(8).unwrap()
+    println("{:?}", rx.recv_deadline(Instant.now() + Duration.from_millis(5)))
+    std.mem.drop(tx)
+    println("{:?}", rx.recv_timeout(Duration.from_millis(5)))
+    println("{}", RecvTimeoutError.Timeout)
+
+    // sync_channel(0) でも時間切れになる
+    let (stx, srx) = std.sync.sync_channel[u32](0)
+    println("{:?}", srx.recv_timeout(Duration.from_millis(5)))
+    println("{:?}", stx.try_send(1).is_err())
+
+    // Condvar.wait_timeout：通知がなければ時間切れ
+    let pair = Arc.new((Mutex.new(false), Condvar.new()))
+    let (m, cv) = &*pair
+    let (g, r) = cv.wait_timeout(m.lock(), Duration.from_millis(20))
+    println("timed_out={} flag={}", r.timed_out(), *g)
+    std.mem.drop(g)
+    let p2 = pair.clone()
+    let h = thread.spawn(move || {
+        thread.sleep(Duration.from_millis(10))
+        let (m, cv) = &*p2
+        *m.lock() = true
+        cv.notify_all()
+    })
+    let (g, r) = cv.wait_timeout_while(m.lock(), Duration.from_secs(5), |ready| !*ready)
+    println("timed_out={} flag={}", r.timed_out(), *g)
+    std.mem.drop(g)
+    h.join()
+    let (g, r) = cv.wait_timeout_while(m.lock(), Duration.from_millis(5), |ready| *ready)
+    println("timed_out={} flag={}", r.timed_out(), *g)
+    std.mem.drop(g)
+
+    // Barrier：4 スレッドが1回そろう。leader はちょうど1つで、全員が wait の前の書込みを見る
+    let b = Arc.new(Barrier.new(4))
+    let arrived = Arc.new(Mutex.new(0u32))
+    let mut hs = Vec.new()
+    for _ in 0..3 {
+        let b = b.clone()
+        let arrived = arrived.clone()
+        hs.push(thread.spawn(move || {
+            *arrived.lock() += 1
+            let leader = b.wait().is_leader()
+            (leader, *arrived.lock())
+        }))
+    }
+    *arrived.lock() += 1
+    let mut leaders = if b.wait().is_leader() { 1 } else { 0 }
+    let mut seen = Vec.new()
+    seen.push(*arrived.lock())
+    for h in hs {
+        let (l, n) = h.join()
+        if l { leaders += 1 }
+        seen.push(n)
+    }
+    println("leaders={} seen={:?}", leaders, seen)
+    println("{}", Barrier.new(1).wait().is_leader())
+}
