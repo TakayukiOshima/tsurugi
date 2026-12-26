@@ -2033,8 +2033,15 @@ impl<'a> Parser<'a> {
             if self.at(K::RBrace) {
                 break;
             }
-            if self.eat(K::DotDot) {
-                base = Some(Box::new(self.expr()?));
+            if self.at(K::DotDot) {
+                let dd = self.bump().span;
+                while self.eat(K::Newline) {}
+                // 式を伴わない `S { x, .. }` は分割代入の左辺（§6.8）。残りのフィールドを無視する
+                base = Some(Box::new(if self.at(K::RBrace) {
+                    Expr { kind: ExprKind::Range { lo: None, hi: None, inclusive: false }, span: dd }
+                } else {
+                    self.expr()?
+                }));
                 while self.eat(K::Newline) {}
                 break;
             }
@@ -2072,6 +2079,11 @@ impl<'a> Parser<'a> {
             return Ok(Expr { kind: c.kind, span: lo.to(self.prev_span()) });
         }
         let kind = match t.kind {
+            // `_` は分割代入の左辺でだけ意味を持つ（それ以外の位置は名前解決でエラー。§6.8）
+            K::Underscore => {
+                self.bump();
+                ExprKind::Name(Ident { name: "_".to_string(), span: t.span })
+            }
             K::Int => {
                 self.bump();
                 match lexer::parse_int(self.text_of(t)) {

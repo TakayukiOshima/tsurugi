@@ -1,0 +1,64 @@
+// §6.8：分割代入（交換、関数の返す組、ムーブする値、ネスト・_・..、配列、構造体・タプル構造体・唯一のバリアント、フィールド・参照先・添字、式としての代入）
+@derive(Debug)
+struct P { x: i32, y: i32 }
+@derive(Debug)
+struct W(String, i32)
+@derive(Debug)
+enum One { Only(i32, i32) }
+fn pair() -> (i32, String) { (7, String.from("seven")) }
+fn fib(n: u32) -> u64 {
+    let mut a = 0u64
+    let mut b = 1u64
+    for _ in 0..n { (a, b) = (b, a + b) }
+    a
+}
+fn main() {
+    // 交換と、関数の返す組の受け取り
+    let mut a = 1
+    let mut b = 2
+    (a, b) = (b, a)
+    println("{} {}", a, b)
+    let mut n = 0
+    let mut s = String.new()
+    (n, s) = pair()
+    println("{} {}", n, s)
+    // ムーブする値の交換
+    let mut p = String.from("left")
+    let mut q = String.from("right")
+    (p, q) = (q, p)
+    println("{} {}", p, q)
+    // ネスト・`_`・`..`
+    let mut c = 0
+    let mut d = 0
+    (a, (c, _), ..) = (10, (20, 30), 40, 50)
+    (.., d) = (1, 2, 3)
+    println("{} {} {}", a, c, d)
+    _ = pair()
+    // 配列
+    let mut arr = [0; 3]
+    [arr[2], arr[0], _] = [1, 2, 3]
+    [a, .., b] = [5, 6, 7, 8]
+    println("{:?} {} {}", arr, a, b)
+    // 構造体・タプル構造体・唯一のバリアント
+    let mut x = 0
+    let mut y = 0
+    P { x, y } = P { x: 3, y: 4 }
+    println("{} {}", x, y)
+    P { y: x, .. } = P { x: 9, y: 8 }
+    println("{}", x)
+    W(s, n) = W(String.from("w"), 5)
+    One.Only(a, b) = One.Only(11, 12)
+    println("{} {} {} {}", s, n, a, b)
+    // フィールド・参照先・添字への代入
+    let mut pt = P { x: 0, y: 0 }
+    let mut v = Vec.new()
+    v.push(0)
+    v.push(0)
+    let r = &mut c
+    (pt.x, pt.y, *r, v[1]) = (1, 2, 3, 4)
+    println("{:?} {} {:?}", pt, c, v)
+    // 式としての代入（match の腕）
+    let mut t = (0, 0)
+    match a { 11 => (t.0, t.1) = (t.1 + 1, t.0 + 2), _ => {} }
+    println("{:?} {}", t, fib(10))
+}

@@ -711,13 +711,7 @@ impl<'t> Lowerer<'t> {
                     stmts.push(Stmt::Expr { expr: e, semi: *semi });
                 }
                 ast::Stmt::Assign { lhs, op, rhs, span } => {
-                    let r = self.lower_expr(rhs);
-                    let l = self.lower_expr(lhs);
-                    let k = match op {
-                        None => ExprKind::Assign(l, r),
-                        Some(o) => ExprKind::AssignOp(*o, l, r),
-                    };
-                    let e = self.add(k, *span);
+                    let e = self.lower_assign(lhs, op, rhs, *span);
                     stmts.push(Stmt::Expr { expr: e, semi: true });
                 }
                 // 項目は名前解決でブロックのモジュールに置いた（§3.1）
@@ -773,6 +767,11 @@ impl<'t> Lowerer<'t> {
         let span = e.span;
         let kind = match &e.kind {
             A::Lit(l) => ExprKind::Lit(l.clone()),
+            // `_` は代入の左辺（分割代入）にだけ書ける（§6.8）
+            A::Name(id) if id.name == "_" => {
+                self.err(Diagnostic::error("E0010", "syntax-expected").arg("expected", "expression").arg("found", "`_`").span(span));
+                ExprKind::Error
+            }
             A::Name(id) => {
                 let const_param = match self.scope.params.iter().rev().find(|(n, _)| n == &id.name) {
                     Some((_, GenericArg::Const(Const::Param(i, _)))) => Some(*i),
@@ -1089,8 +1088,12 @@ impl<'t> Lowerer<'t> {
                         (Res::Err, None)
                     }
                 };
+                // 式を伴わない `..`（`S { x, .. }`）は分割代入の左辺でだけ書ける（§6.8）
+                if let Some(b) = base.as_ref().filter(|b| is_bare_rest(b)) {
+                    self.err(Diagnostic::error("E0010", "syntax-expected").arg("expected", "expression").arg("found", "`}`").span(b.span));
+                }
                 let fs = fields.iter().map(|(n, v)| (n.clone(), self.lower_expr(v))).collect();
-                let b = base.as_ref().map(|x| self.lower_expr(x));
+                let b = base.as_ref().map(|x| if is_bare_rest(x) { self.add(ExprKind::Error, x.span) } else { self.lower_expr(x) });
                 ExprKind::StructLit { res, ty, fields: fs, base: b }
             }
             A::Tuple(v) => ExprKind::Tuple(v.iter().map(|x| self.lower_expr(x)).collect()),
@@ -1148,17 +1151,139 @@ impl<'t> Lowerer<'t> {
                 self.err(Diagnostic::error("E2019", "typeck-await-outside-async").span(span));
                 ExprKind::Error
             }
-            A::Assign { lhs, op, rhs } => {
-                let r = self.lower_expr(rhs);
-                let l = self.lower_expr(lhs);
-                match op {
-                    None => ExprKind::Assign(l, r),
-                    Some(o) => ExprKind::AssignOp(*o, l, r),
-                }
-            }
+            A::Assign { lhs, op, rhs } => return self.lower_assign(lhs, op, rhs, span),
             A::TypeExpr(_) | A::Error => ExprKind::Error,
         };
         self.add(kind, span)
+    }
+
+    /// 代入。左辺がタプル・配列・構造体・タプル構造体の式か `_` なら分割代入（§6.8）で、
+    ///   `(a, b.f) = e`  →  `{ let ({assign}0, {assign}1) = e; a = {assign}0; b.f = {assign}1 }`
+    /// と書き換える。右辺を先に評価し、その後で左から順に各場所へ代入する
+    fn lower_assign(&mut self, lhs: &ast::Expr, op: &Option<ast::BinOp>, rhs: &ast::Expr, span: Span) -> ExprId {
+        if op.is_none() && self.is_destructure_target(lhs) {
+            let r = self.lower_expr(rhs);
+            self.scopes.push(vec![]);
+            let mut leaves = vec![];
+            let pat = self.assign_target_pat(lhs, &mut leaves);
+            let mut stmts = vec![Stmt::Let { pat, ty: None, init: Some(r), span }];
+            for (tmp, place) in leaves {
+                let l = self.lower_expr(place);
+                let v = self.add(ExprKind::Local(tmp), place.span);
+                let a = self.add(ExprKind::Assign(l, v), place.span);
+                stmts.push(Stmt::Expr { expr: a, semi: true });
+            }
+            self.scopes.pop();
+            return self.add(ExprKind::Block { stmts, tail: None, unsafe_: false }, span);
+        }
+        let r = self.lower_expr(rhs);
+        let l = self.lower_expr(lhs);
+        let k = match op {
+            None => ExprKind::Assign(l, r),
+            Some(o) => ExprKind::AssignOp(*o, l, r),
+        };
+        self.add(k, span)
+    }
+
+    /// 分割代入の左辺の形か（タプル・配列・構造体の式、構造体・バリアントのコンストラクタの呼出し、`_`）
+    fn is_destructure_target(&self, e: &ast::Expr) -> bool {
+        match &e.kind {
+            ast::ExprKind::Tuple(_) | ast::ExprKind::Array(_) => true,
+            ast::ExprKind::Name(id) => id.name == "_",
+            ast::ExprKind::StructLit { base, .. } => base.as_ref().map_or(true, |b| is_bare_rest(b)),
+            ast::ExprKind::Call(callee, _) => self.ctor_res(callee).is_some(),
+            ast::ExprKind::MethodCall { recv, name, generics: None, .. } => self.variant_ctor_res(recv, name).is_some(),
+            _ => false,
+        }
+    }
+
+    /// コンストラクタとして呼べる構造体・バリアント
+    fn ctor_res(&self, callee: &ast::Expr) -> Option<Res> {
+        match self.classify(callee)? {
+            Target::Value(r @ Res::Def(d), _) if matches!(self.tcx.def(d).kind, DefKind::Variant | DefKind::Struct) => Some(r),
+            Target::Type(t) => match t.kind() {
+                TyKind::Adt(d, _) => Some(Res::Def(*d)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `E.V(…)`（構文上はメソッド呼出し）の E.V がバリアントなら、そのバリアント
+    fn variant_ctor_res(&self, recv: &ast::Expr, name: &ast::Ident) -> Option<Res> {
+        let callee = ast::Expr { kind: ast::ExprKind::Field(Box::new(recv.clone()), name.clone()), span: recv.span.to(name.span) };
+        match self.classify(&callee)? {
+            Target::Value(r @ Res::Def(d), _) if self.tcx.def(d).kind == DefKind::Variant => Some(r),
+            _ => None,
+        }
+    }
+
+    /// 分割代入の左辺を、代入先ごとに隠れた変数を束縛するパターンにする。代入先は leaves に集める
+    fn assign_target_pat<'e>(&mut self, e: &'e ast::Expr, leaves: &mut Vec<(LocalId, &'e ast::Expr)>) -> PatId {
+        let elems = |this: &mut Self, xs: &'e [ast::Expr], leaves: &mut Vec<(LocalId, &'e ast::Expr)>| {
+            let mut rest = None;
+            let mut v = vec![];
+            for (i, x) in xs.iter().enumerate() {
+                if is_bare_rest(x) {
+                    if rest.is_some() {
+                        this.err(Diagnostic::error("E0015", "syntax-rest-pattern-here").span(x.span));
+                    }
+                    rest = Some(i);
+                } else {
+                    v.push(this.assign_target_pat(x, leaves));
+                }
+            }
+            (v, rest)
+        };
+        let kind = match &e.kind {
+            ast::ExprKind::Name(id) if id.name == "_" => PatKind::Wild,
+            ast::ExprKind::Tuple(xs) => {
+                let (v, rest) = elems(self, xs, leaves);
+                PatKind::Tuple(v, rest)
+            }
+            ast::ExprKind::Array(xs) => {
+                let (v, rest) = elems(self, xs, leaves);
+                match rest {
+                    Some(i) => {
+                        let suffix = v[i..].to_vec();
+                        PatKind::Slice { prefix: v[..i].to_vec(), rest: Some(None), suffix }
+                    }
+                    None => PatKind::Slice { prefix: v, rest: None, suffix: vec![] },
+                }
+            }
+            ast::ExprKind::Call(callee, xs) if self.ctor_res(callee).is_some() => {
+                let res = self.ctor_res(callee).unwrap();
+                let (v, rest) = elems(self, xs, leaves);
+                PatKind::TupleStruct { res, elems: v, rest }
+            }
+            ast::ExprKind::MethodCall { recv, name, generics: None, args } if self.variant_ctor_res(recv, name).is_some() => {
+                let res = self.variant_ctor_res(recv, name).unwrap();
+                let (v, rest) = elems(self, args, leaves);
+                PatKind::TupleStruct { res, elems: v, rest }
+            }
+            ast::ExprKind::StructLit { path, fields, base } if base.as_ref().map_or(true, |b| is_bare_rest(b)) => {
+                let res = match self.classify(path) {
+                    Some(Target::Type(t)) => match t.kind() {
+                        TyKind::Adt(d, _) => Res::Def(*d),
+                        _ => Res::Err,
+                    },
+                    Some(Target::Value(r @ Res::Def(d), _)) if self.tcx.def(d).kind == DefKind::Variant => r,
+                    _ => {
+                        self.err(Diagnostic::error("E1015", "resolve-not-a-struct").span(path.span));
+                        Res::Err
+                    }
+                };
+                let fs = fields.iter().map(|(n, v)| (n.clone(), self.assign_target_pat(v, leaves))).collect();
+                PatKind::Struct { res, fields: fs, rest: base.is_some() }
+            }
+            // それ以外は代入先の場所（場所でなければ、生成した代入で E2023 になる）
+            _ => {
+                let tmp = self.new_local("{assign}", false, Span::DUMMY);
+                leaves.push((tmp, e));
+                PatKind::Binding { local: tmp, sub: None }
+            }
+        };
+        self.add_pat(kind, e.span)
     }
 
     /// 型が（型引数を持たない）単位構造体なら、その定義
@@ -1249,6 +1374,11 @@ fn is_let_chain(e: &ast::Expr) -> bool {
         ast::ExprKind::Let { .. } => true,
         _ => false,
     }
+}
+
+/// 式を伴わない `..`（分割代入の左辺の残りの要素）
+fn is_bare_rest(e: &ast::Expr) -> bool {
+    matches!(&e.kind, ast::ExprKind::Range { lo: None, hi: None, inclusive: false })
 }
 
 /// 呼出しの引数に書かれた `名前 = 式`（構文解析が引数の位置でだけ作る）

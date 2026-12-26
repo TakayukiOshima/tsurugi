@@ -1,0 +1,23 @@
+// expect: ok
+// 分割代入：交換、ネスト、_ と ..、配列、構造体（省略形・..）、タプル構造体、唯一のバリアント、フィールド・参照先・添字
+struct P { x: i32, y: i32 }
+struct W(i32, i32)
+enum One { Only(i32) }
+fn main() {
+    let mut a = 1
+    let mut b = 2
+    (a, b) = (b, a)
+    (a, (b, _), ..) = (1, (2, 3), 4)
+    [a, .., b] = [1, 2, 3]
+    let mut x = 0
+    let mut y = 0
+    P { x, y } = P { x: 1, y: 2 }
+    P { x: a, .. } = P { x: 3, y: 4 }
+    W(x, y) = W(5, 6)
+    One.Only(b) = One.Only(7)
+    let mut p = P { x: 0, y: 0 }
+    let mut v = [0; 2]
+    let r = &mut y
+    (p.x, v[1], *r) = (a, b, x)
+    _ = (p.y, v[0])
+}

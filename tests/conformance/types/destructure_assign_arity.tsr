@@ -1,0 +1,3 @@
+// expect: error E2044
+// 分割代入の左辺と右辺の要素の数が違う
+fn main() { let mut a = 0; let mut b = 0; (a, b) = (1, 2, 3); println("{} {}", a, b) }

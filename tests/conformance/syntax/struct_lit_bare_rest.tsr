@@ -1,0 +1,4 @@
+// expect: error E0010
+// 式を伴わない .. は分割代入の左辺の構造体でだけ書ける
+struct S { x: i32, y: i32 }
+fn main() { let s = S { x: 1, .. }; println("{}", s.x) }

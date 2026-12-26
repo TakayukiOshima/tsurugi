@@ -1,0 +1,6 @@
+// expect: error E3001
+// 構造体のフィールドで同じ値を2度ムーブできない
+struct P { a: String, b: String }
+fn f(a: String, b: String) {}
+fn vec2(a: String, b: String) -> i32 { 0 }
+fn main() { let s = String.from("a"); let t = P { a: s, b: s }; }

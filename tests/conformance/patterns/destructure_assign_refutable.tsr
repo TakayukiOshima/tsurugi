@@ -1,0 +1,4 @@
+// expect: error E2042
+// 分割代入のパターンは反駁不能でなければならない（他のバリアントがある列挙型）
+enum E { A(i32), B }
+fn main() { let mut x = 0; E.A(x) = E.A(1); println("{}", x) }
