@@ -14,6 +14,11 @@ impl String {
         // SAFETY: String は常に有効な UTF-8 を保持する（push_str / push だけが内容を変更する）
         unsafe { std.intrinsics.str_from_utf8_unchecked(self.vec.as_slice()) }
     }
+    /// 書き換えられる &mut str として見る（`s.as_mut_str().make_ascii_uppercase()`）
+    pub fn as_mut_str(&mut self) -> &mut str {
+        // SAFETY: String の中身は常に有効な UTF-8 である
+        unsafe { std.intrinsics.str_from_utf8_unchecked_mut(self.vec.as_mut_slice()) }
+    }
     pub fn as_bytes(&self) -> &[]u8 { self.vec.as_slice() }
     pub fn push_str(&mut self, s: &str) {
         self.vec.extend_from_slice(s.as_bytes())
@@ -140,6 +145,9 @@ impl std.ops.Deref for String {
     type Target = str
     fn deref(&self) -> &str { self.as_str() }
 }
+impl std.ops.DerefMut for String {
+    fn deref_mut(&mut self) -> &mut str { self.as_mut_str() }
+}
 
 impl['a] std.convert.From[&'a str] for String {
     fn from(s: &str) -> String {
@@ -209,6 +217,25 @@ impl std.ops.Index[std.ops.RangeToInclusive[usize]] for String {
 impl std.ops.Index[std.ops.RangeFull] for String {
     type Output = str
     fn index(&self, r: std.ops.RangeFull) -> &str { &self.as_str()[r] }
+}
+
+impl std.ops.IndexMut[std.ops.Range[usize]] for String {
+    fn index_mut(&mut self, r: std.ops.Range[usize]) -> &mut str { &mut self.as_mut_str()[r] }
+}
+impl std.ops.IndexMut[std.ops.RangeFrom[usize]] for String {
+    fn index_mut(&mut self, r: std.ops.RangeFrom[usize]) -> &mut str { &mut self.as_mut_str()[r] }
+}
+impl std.ops.IndexMut[std.ops.RangeTo[usize]] for String {
+    fn index_mut(&mut self, r: std.ops.RangeTo[usize]) -> &mut str { &mut self.as_mut_str()[r] }
+}
+impl std.ops.IndexMut[std.ops.RangeInclusive[usize]] for String {
+    fn index_mut(&mut self, r: std.ops.RangeInclusive[usize]) -> &mut str { &mut self.as_mut_str()[r] }
+}
+impl std.ops.IndexMut[std.ops.RangeToInclusive[usize]] for String {
+    fn index_mut(&mut self, r: std.ops.RangeToInclusive[usize]) -> &mut str { &mut self.as_mut_str()[r] }
+}
+impl std.ops.IndexMut[std.ops.RangeFull] for String {
+    fn index_mut(&mut self, r: std.ops.RangeFull) -> &mut str { &mut self.as_mut_str()[r] }
 }
 
 impl std.clone.Clone for String {

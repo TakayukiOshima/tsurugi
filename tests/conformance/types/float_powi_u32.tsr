@@ -1,0 +1,5 @@
+// expect: error E2001
+// §13.5：powi の指数は i32
+fn main() {
+    let _x = 2.0f64.powi(2u32)
+}

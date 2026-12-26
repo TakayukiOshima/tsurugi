@@ -2237,7 +2237,7 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 let v = if name == "slice_len" { self.load(Prim::I64, fat, 8) } else { self.load(Prim::Ptr, fat, 0) };
                 self.store(v, dst.ptr, 0);
             }
-            "str_from_utf8_unchecked" | "str_as_bytes" | "transmute" | "black_box" => {
+            "str_from_utf8_unchecked" | "str_as_bytes" | "str_from_utf8_unchecked_mut" | "str_as_bytes_mut" | "transmute" | "black_box" => {
                 let at = self.operand_ty(&args[0]);
                 let v = self.operand(&args[0]);
                 match v {

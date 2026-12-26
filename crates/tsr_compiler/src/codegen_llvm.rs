@@ -2268,7 +2268,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     self.store(Prim::Ptr, &p, &dst.ptr);
                 }
             }
-            "str_from_utf8_unchecked" | "str_as_bytes" | "transmute" | "black_box" => {
+            "str_from_utf8_unchecked" | "str_as_bytes" | "str_from_utf8_unchecked_mut" | "str_as_bytes_mut" | "transmute" | "black_box" => {
                 let at = self.operand_ty(&args[0]);
                 let v = self.operand(&args[0]);
                 match (&v, dl.scalar) {

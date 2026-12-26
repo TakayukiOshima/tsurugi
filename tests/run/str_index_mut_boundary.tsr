@@ -1,0 +1,8 @@
+// §13.5：&mut s[a..b] も文字の境界でなければパニックする
+fn main() {
+    let mut w = String.from("é!")
+    let r = &mut w[2..]
+    r.make_ascii_uppercase()
+    println("{}", w)
+    let _x = &mut w[0..1]
+}

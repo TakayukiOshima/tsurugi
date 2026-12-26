@@ -1,0 +1,8 @@
+// expect: error E3016
+// §13.5：&mut s[a..b] が生きている間は元の String を読めない
+fn main() {
+    let mut s = String.from("abc")
+    let r = &mut s[0..1]
+    println("{}", s)
+    r.make_ascii_uppercase()
+}

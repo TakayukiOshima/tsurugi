@@ -482,6 +482,18 @@ impl {t} {{
     pub fn tanh(self) -> {t} {{ std.math.tanh(self as f64) as {t} }}
     /// self の e 乗
     pub fn powf(self, e: {t}) -> {t} {{ std.math.pow(self as f64, e as f64) as {t} }}
+    /// 整数乗（繰り返し二乗法。n が負なら逆数）
+    pub fn powi(self, n: i32) -> {t} {{
+        let mut base = self
+        let mut e: i64 = if n < 0 {{ -(n as i64) }} else {{ n as i64 }}
+        let mut acc: {t} = 1.0
+        while e > 0 {{
+            if e & 1 == 1 {{ acc = acc * base }}
+            base = base * base
+            e = e >> 1
+        }}
+        if n < 0 {{ 1.0 / acc }} else {{ acc }}
+    }}
     pub fn is_nan(self) -> bool {{ self != self }}
     /// IEEE 754 のビット列
     pub fn to_bits(self) -> {u} {{ std.math.{t}_to_bits(self) }}

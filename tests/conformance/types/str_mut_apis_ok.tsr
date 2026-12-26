@@ -1,0 +1,10 @@
+// expect: ok
+// §13.5：&mut str を受け取る関数に &mut String・&mut s[a..b] を渡せる
+fn up(s: &mut str) { s.make_ascii_uppercase() }
+fn main() {
+    let mut s = String.from("abc def")
+    up(&mut s[4..])
+    up(s.as_mut_str())
+    up(&mut s)
+    assert(s == "ABC DEF" && 2.0f64.powi(-1) == 0.5)
+}

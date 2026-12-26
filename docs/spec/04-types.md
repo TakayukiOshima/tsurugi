@@ -55,6 +55,7 @@ Tsurugi は静的型付けの言語である。すべての式の型はコンパ
    - `partial_cmp(&other) -> Option[Ordering]`：数として比べ、どちらかが NaN なら `None`。
 5. `min`・`max` は片方が NaN ならもう片方を返す。`clamp(lo, hi)` は範囲に収める（`lo > hi` ならパニック、NaN は NaN のまま）。
 6. 関連定数 `NAN`（符号ビットの立っていない静かな NaN）・`INFINITY`・`NEG_INFINITY`・`MAX`・`MIN`・`EPSILON` と、`is_finite`・`is_infinite`・`is_sign_negative`・`is_sign_positive`・`signum`・`ceil`・`trunc`・`round`（ちょうど中間なら 0 から遠いほう）を持つ。
+7. `powf(e)` は浮動小数点の指数のべき乗、`powi(n)`（`n: i32`）は整数の指数のべき乗で、`n` が負なら逆数を返す（`2.0.powi(-2) == 0.25`、`x.powi(0) == 1.0`）。`powi` は掛け算をくり返して求めるので、`powf` と最後の桁が違うことがある。
 
 ```tsurugi
 fn main() {

@@ -23,6 +23,8 @@
 @intrinsic pub fn slice_ptr_mut[T](s: &mut []T) -> *mut T
 @intrinsic pub unsafe fn str_from_utf8_unchecked['a](b: &'a []u8) -> &'a str
 @intrinsic pub fn str_as_bytes['a](s: &'a str) -> &'a []u8
+@intrinsic pub unsafe fn str_from_utf8_unchecked_mut['a](b: &'a mut []u8) -> &'a mut str
+@intrinsic pub unsafe fn str_as_bytes_mut['a](s: &'a mut str) -> &'a mut []u8
 @intrinsic pub fn forget[T](v: T)
 /// 中身を書いていない T の値（配列を要素ごとに作るときに使う）。読む前にすべてのバイトを書かなければならず、書く前に drop してはならない
 @intrinsic pub unsafe fn uninit[T]() -> T
