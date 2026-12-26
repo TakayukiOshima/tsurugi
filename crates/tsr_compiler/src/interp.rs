@@ -24,6 +24,32 @@ pub struct ConstAlloc {
     /// (オフセット, 指す先, 指す先でのオフセット)
     pub relocs: Vec<(u64, Rc<ConstAlloc>, u64)>,
     pub align: u64,
+    /// (オフセット, 関数)：関数ポインタ。コード生成は関数のアドレスを書き込む
+    #[serde(default)]
+    pub fn_relocs: Vec<(u64, crate::mono::Instance)>,
+}
+
+impl ConstAlloc {
+    pub fn plain(bytes: Vec<u8>, relocs: Vec<(u64, Rc<ConstAlloc>, u64)>, align: u64) -> ConstAlloc {
+        ConstAlloc { bytes, relocs, align, fn_relocs: vec![] }
+    }
+    /// この値（とそこから指す定数）が指す関数をすべて集める
+    pub fn collect_fns(&self, out: &mut Vec<crate::mono::Instance>) {
+        let mut seen: Vec<*const ConstAlloc> = vec![];
+        fn walk(a: &ConstAlloc, out: &mut Vec<crate::mono::Instance>, seen: &mut Vec<*const ConstAlloc>) {
+            if seen.contains(&(a as *const ConstAlloc)) {
+                return;
+            }
+            seen.push(a as *const ConstAlloc);
+            for (_, i) in &a.fn_relocs {
+                out.push(i.clone());
+            }
+            for (_, t, _) in &a.relocs {
+                walk(t, out, seen);
+            }
+        }
+        walk(self, out, &mut seen);
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
@@ -1823,7 +1849,22 @@ impl<'a> Interp<'a> {
         for (off, _) in &b.prov {
             data[*off..*off + 8].copy_from_slice(&[0; 8]);
         }
-        Ok(Rc::new(ConstAlloc { bytes: data, relocs, align }))
+        // 関数ポインタ（来歴を持たない、この評価で作った関数の番号の値）：関数への再配置にする
+        let mut fn_relocs = vec![];
+        if !self.fn_ptrs.is_empty() {
+            let mut off = 0usize;
+            while off + 8 <= data.len() {
+                if !b.prov.iter().any(|(o, _)| *o == off) && b.init.get(off..off + 8).map(|x| x.iter().all(|y| *y)).unwrap_or(false) {
+                    let v = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
+                    if v >= FN_PTR_BASE && (v - FN_PTR_BASE) % 16 == 0 && (((v - FN_PTR_BASE) / 16) as usize) < self.fn_ptrs.len() {
+                        fn_relocs.push((off as u64, self.fn_ptrs[((v - FN_PTR_BASE) / 16) as usize].clone()));
+                        data[off..off + 8].copy_from_slice(&[0; 8]);
+                    }
+                }
+                off += 8;
+            }
+        }
+        Ok(Rc::new(ConstAlloc { bytes: data, relocs, align, fn_relocs }))
     }
 }
 
@@ -1971,7 +2012,7 @@ pub fn type_info_value(tcx: &Tcx, lcx: &LayoutCx, t: &Ty) -> Option<ConstValue> 
     let ti_l = lcx.of(tcx, &ti_ty);
     let fi_l = lcx.of(tcx, &fi_ty);
     let l = lcx.of(tcx, t);
-    let str_alloc = |s: &str| Rc::new(ConstAlloc { bytes: s.as_bytes().to_vec(), relocs: vec![], align: 1 });
+    let str_alloc = |s: &str| Rc::new(ConstAlloc::plain(s.as_bytes().to_vec(), vec![], 1));
     let kind_name = match t.kind() {
         TyKind::Int(_) => "Int",
         TyKind::Float(_) => "Float",
@@ -2032,14 +2073,14 @@ pub fn type_info_value(tcx: &Tcx, lcx: &LayoutCx, t: &Ty) -> Option<ConstValue> 
         let fs = lcx.of(tcx, ft).size;
         farr[base + o_sz..base + o_sz + 8].copy_from_slice(&fs.to_le_bytes());
     }
-    let fields_alloc = Rc::new(ConstAlloc { bytes: farr, relocs: frel, align: 8 });
+    let fields_alloc = Rc::new(ConstAlloc::plain(farr, frel, 8));
     let mut varr = vec![0u8; 16 * variants.len()];
     let mut vrel = vec![];
     for (k, v) in variants.iter().enumerate() {
         vrel.push(((k * 16) as u64, str_alloc(v), 0));
         varr[k * 16 + 8..k * 16 + 16].copy_from_slice(&(v.len() as u64).to_le_bytes());
     }
-    let variants_alloc = Rc::new(ConstAlloc { bytes: varr, relocs: vrel, align: 8 });
+    let variants_alloc = Rc::new(ConstAlloc::plain(varr, vrel, 8));
     let ta = tcx.adt(ti);
     let tidx = |n: &str| ta.variants[0].fields.iter().position(|f| f.name == n).unwrap();
     let mut bytes = vec![0u8; ti_l.size as usize];
@@ -2061,7 +2102,7 @@ pub fn type_info_value(tcx: &Tcx, lcx: &LayoutCx, t: &Ty) -> Option<ConstValue> 
     let o = ti_l.fields[tidx("variants")] as usize;
     rel.push((o as u64, variants_alloc, 0));
     bytes[o + 8..o + 16].copy_from_slice(&(variants.len() as u64).to_le_bytes());
-    Some(ConstValue { alloc: Rc::new(ConstAlloc { bytes, relocs: rel, align: ti_l.align }) })
+    Some(ConstValue { alloc: Rc::new(ConstAlloc::plain(bytes, rel, ti_l.align)) })
 }
 
 /// runtime/tsr_rt.c の tsr_fmt_f64_spec と同じ書式化

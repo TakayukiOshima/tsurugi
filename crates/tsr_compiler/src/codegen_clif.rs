@@ -429,6 +429,11 @@ impl<'a> ClifGen<'a> {
             let gv = self.module.declare_data_in_data(tid, &mut desc);
             desc.write_data_addr(*off as u32, gv, *toff as i64);
         }
+        for (off, inst) in &a.fn_relocs {
+            let f = self.inst_func(inst);
+            let fr = self.module.declare_func_in_data(f, &mut desc);
+            desc.write_function_addr(*off as u32, fr);
+        }
         self.module.define_data(id, &desc).unwrap();
         id
     }
@@ -481,7 +486,7 @@ impl<'a> ClifGen<'a> {
         self.static_datas.insert(d, id);
         let a = match crate::interp::eval_const_item(self.tcx, d, &empty_substs()) {
             Ok(cv) => cv.alloc.clone(),
-            Err(()) => Rc::new(ConstAlloc { bytes: vec![0], relocs: vec![], align: 1 }),
+            Err(()) => Rc::new(ConstAlloc::plain(vec![0], vec![], 1)),
         };
         let mut desc = DataDescription::new();
         let mut bytes = a.bytes.clone();
@@ -494,6 +499,11 @@ impl<'a> ClifGen<'a> {
             let tid = self.const_data(target);
             let gv = self.module.declare_data_in_data(tid, &mut desc);
             desc.write_data_addr(*off as u32, gv, *toff as i64);
+        }
+        for (off, inst) in &a.fn_relocs {
+            let f = self.inst_func(inst);
+            let fr = self.module.declare_func_in_data(f, &mut desc);
+            desc.write_function_addr(*off as u32, fr);
         }
         self.module.define_data(id, &desc).unwrap();
         id

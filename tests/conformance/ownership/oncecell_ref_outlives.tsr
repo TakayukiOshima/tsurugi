@@ -1,0 +1,11 @@
+// expect: error E3003
+// OnceCell の中身への参照はセルより長く生きられない
+use std.cell.OnceCell
+fn main() {
+    let r: &i32
+    {
+        let c: OnceCell[i32] = OnceCell.new()
+        r = c.get_or_init(|| 1)
+    }
+    println("{}", r)
+}

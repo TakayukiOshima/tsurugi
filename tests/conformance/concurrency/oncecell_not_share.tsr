@@ -1,0 +1,11 @@
+// expect: error E2020
+// OnceCell は Share でないので、Arc で別のスレッドに渡せない（スレッド間では OnceLock を使う）
+use std.cell.OnceCell
+use std.sync.Arc
+use std.thread
+fn main() {
+    let c: Arc[OnceCell[i32]] = Arc.new(OnceCell.new())
+    let c2 = c.clone()
+    let h = thread.spawn(move || *c2.get_or_init(|| 1))
+    println("{}", h.join())
+}

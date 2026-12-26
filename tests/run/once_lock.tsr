@@ -1,0 +1,84 @@
+use std.sync.{Arc, OnceLock, LazyLock, Once, Mutex}
+use std.atomic.{AtomicUsize, Ordering}
+use std.cell.{OnceCell, LazyCell, Cell}
+use std.collections.HashMap
+use std.thread
+
+static CONFIG: OnceLock[String] = OnceLock.new()
+static CALLS: AtomicUsize = AtomicUsize.new(0)
+static SQUARES: LazyLock[Vec[u64]] = LazyLock.new(|| {
+    CALLS.fetch_add(1, Ordering.SeqCst)
+    let mut v = Vec.new()
+    for i in 0..10u64 { v.push(i * i) }
+    v
+})
+fn build_names() -> HashMap[u32, &'static str] {
+    let mut m = HashMap.new()
+    m.insert(1, "one")
+    m.insert(2, "two")
+    m
+}
+static NAMES: LazyLock[HashMap[u32, &'static str]] = LazyLock.new(build_names)
+static INIT: Once = Once.new()
+static INIT_RUNS: AtomicUsize = AtomicUsize.new(0)
+
+fn config() -> &'static str { CONFIG.get_or_init(|| String.from("default")).as_str() }
+
+fn main() {
+    // OnceLock：最初の書込みだけが残る
+    println("{:?} {:?}", CONFIG.get(), CONFIG.set(String.from("prod")))
+    println("{} {:?}", config(), CONFIG.set(String.from("again")))
+    println("{:?}", CONFIG)
+
+    // LazyLock：8 スレッドが同時に触っても初期化は1回
+    let mut hs = Vec.new()
+    for i in 0..8usize {
+        hs.push(thread.spawn(move || SQUARES[i] + (NAMES.len() as u64)))
+    }
+    let mut got = Vec.new()
+    for h in hs { got.push(h.join()) }
+    println("{:?} calls={} {:?}", got, CALLS.load(Ordering.SeqCst), NAMES.get(&2))
+    println("{} {:?}", SQUARES.len(), LazyLock.force(&SQUARES).last())
+
+    // OnceLock を Arc で共有：どれか1つのスレッドの値が残り、全員が同じ値を見る
+    let shared = Arc.new(OnceLock[usize].new())
+    let mut hs = Vec.new()
+    for i in 0..4usize {
+        let s = shared.clone()
+        hs.push(thread.spawn(move || *s.get_or_init(|| i + 100)))
+    }
+    let mut seen = Vec.new()
+    for h in hs { seen.push(h.join()) }
+    let first = seen[0]
+    println("all same: {} in range: {}", seen.iter().all(|x| *x == first), first >= 100 && first < 104)
+
+    // get_or_try_init：Err なら空のまま
+    let t: OnceLock[i32] = OnceLock.new()
+    let e: Result[&i32, String] = t.get_or_try_init(|| Err(String.from("no")))
+    println("{:?} {:?}", e, t.get())
+    let ok: Result[&i32, String] = t.get_or_try_init(|| Ok(5))
+    println("{:?} {:?}", ok, t.wait())
+    let mut owned = OnceLock.from(9)
+    let taken = owned.take()
+    println("{:?} {:?}", taken, owned.get())
+    println("{:?}", owned.into_inner())
+
+    // Once
+    for _ in 0..3 { INIT.call_once(|| { INIT_RUNS.fetch_add(1, Ordering.SeqCst) }) }
+    println("runs={} done={}", INIT_RUNS.load(Ordering.SeqCst), INIT.is_completed())
+
+    // OnceCell・LazyCell（1スレッド）
+    let c: OnceCell[Vec[i32]] = OnceCell.new()
+    println("{:?}", c)
+    let v = c.get_or_init(|| { let mut v = Vec.new(); v.push(1); v })
+    println("{:?} {:?} {:?}", v, c.set(Vec.new()), c)
+    let n = Cell.new(0)
+    let lz = LazyCell.new(|| { n.set(n.get() + 1); String.from("lazy") })
+    println("{:?}", lz)
+    println("{} {} {} n={}", *lz, lz.len(), lz.to_uppercase(), n.get())
+    println("{:?}", LazyCell.into_inner(lz).ok())
+    let unused: LazyLock[i32] = LazyLock.new(|| 1)
+    println("{}", LazyLock.into_inner(unused).is_err())
+    let cc = OnceCell.from(3)
+    println("{} {:?}", cc == cc.clone(), cc.into_inner())
+}

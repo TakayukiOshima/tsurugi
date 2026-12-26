@@ -351,6 +351,12 @@ fn main() {
 }
 ```
 
+**条項 7.11.6（OnceCell・LazyCell）**：
+1. `std.cell.OnceCell[T]` は1回だけ書き込める入れ物である。`get(&self) -> Option[&T]`、`set(&self, v) -> Result[(), T]`（既に書き込まれていれば `Err(v)`）、`get_or_init(&self, f) -> &T`、`get_or_try_init(&self, f) -> Result[&T, E]`（`f` が `Err` を返せば空のまま）、`get_mut`・`take`・`into_inner` を持つ。書き込んだ後の中身は変わらないので、`&self` から得た `&T` はセルが生きている間有効である（セルより長くは生きられない、E3003）。
+2. `get_or_init` の `f` の中で同じセルを初期化すると、パニックする。
+3. `std.cell.LazyCell[T, F = fn() -> T]` は、初めて参照外しされたとき（`Deref`、または `LazyCell.force(&c)`）に `f` を1回だけ呼んで値を作る。`LazyCell.into_inner(c)` は作った値を `Ok` で、まだ作っていなければ `f` を `Err` で返す。
+4. どちらも `Share` でない（スレッド間では `std.sync.OnceLock`・`LazyLock` を使う、§7.12.10）。
+
 `Cell`・`RefCell`・`Rc` はスレッドをまたいで使えない（`Share`・`Send` でない、§7.12）。スレッド間で共有するには `std.sync` の `Arc`・`Mutex` などを使う。
 
 ## 7.12 スレッドと共有
@@ -500,7 +506,31 @@ fn main() {
 }
 ```
 
-> **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。同じスレッドが `Barrier` で何回も待ち合わせる処理も同じである（1回だけの待ち合わせは動く）。時間切れつきの待機（`wait_timeout`・`recv_timeout`）で起こせるスレッドがなければ、待つ時間だけ単調時計を進めて時間切れにする。コンパイル時実行（§10）ではスレッドを作れない。容量に上限のあるチャネルで、送り手がいっぱいのチャネルを待つ処理もインタプリタではデッドロックとして報告される。
+**条項 7.12.10（OnceLock・LazyLock・Once）**：
+1. `std.sync.OnceLock[T]` は、スレッド間で共有できる、1回だけ書き込める入れ物である。`T: Send + Share` なら `Share`、`T: Send` なら `Send` で、`static` に置ける（`static CONFIG: OnceLock[String] = OnceLock.new()`）。操作は `OnceCell`（§7.11.6）と同じ（`get`・`set`・`get_or_init`・`get_or_try_init`・`get_mut`・`take`・`into_inner`）に加え、初期化が終わるまで待つ `wait(&self) -> &T` を持つ。
+2. 初期化は1つのスレッドだけが行う。ほかのスレッドが初期化中なら、`get_or_init`・`set`・`get_or_try_init` は終わるまで待つ。`get_or_try_init` の `f` が `Err` を返せば空に戻り、待っていたスレッドのどれかがもう一度初期化を試みる。初期化の書込みは、その後に `get` で中身を見たスレッドから見える（Release・Acquire、§13.8a）。`f` の中で同じ `OnceLock` を初期化しようとするとデッドロックする。
+3. `std.sync.LazyLock[T, F = fn() -> T]` は、初めて参照外しされたとき（`Deref`、または `LazyLock.force(&x)`）に `f` を1回だけ呼んで値を作る。何スレッドが同時に触っても `f` は1回だけ呼ばれ、ほかのスレッドは値ができるまで待つ。`T: Send + Share` かつ `F: Send` なら `Share` で、`static` に置ける。`static TABLE: LazyLock[Vec[u32]] = LazyLock.new(|| …)` のように、実行時でないと作れない値（ヒープを使う値など、§3.5a）を `static` に置くのに使う。`LazyLock[Rc[T]]` のように `Share` でない型は `static` に置けない（E2068）。
+4. `std.sync.Once` は処理を1回だけ実行する：`call_once(&self, f)` は、まだ実行していなければ `f` を実行し、ほかのスレッドが実行中なら終わるまで待つ。`is_completed()` は実行が終わったかを返す。
+
+```tsurugi
+use std.sync.{OnceLock, LazyLock}
+use std.thread
+static SQUARES: LazyLock[Vec[u64]] = LazyLock.new(|| {
+    let mut v = Vec.new()
+    for i in 0..10u64 { v.push(i * i) }
+    v
+})
+static NAME: OnceLock[String] = OnceLock.new()
+fn main() {
+    let h = thread.spawn(|| SQUARES[3])
+    assert(h.join() == 9 && SQUARES.len() == 10)
+    assert(NAME.set(String.from("a")).is_ok())
+    assert(NAME.set(String.from("b")).is_err())
+    assert(NAME.get().unwrap() == "a")
+}
+```
+
+> **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。同じスレッドが `Barrier` で何回も待ち合わせる処理も同じである（1回だけの待ち合わせは動く）。`OnceLock`・`LazyLock` の初期化の途中で `sleep` などによりほかのスレッドへ切り替わり、そのスレッドが同じ値を待つ場合も同じである。時間切れつきの待機（`wait_timeout`・`recv_timeout`）で起こせるスレッドがなければ、待つ時間だけ単調時計を進めて時間切れにする。コンパイル時実行（§10）ではスレッドを作れない。容量に上限のあるチャネルで、送り手がいっぱいのチャネルを待つ処理もインタプリタではデッドロックとして報告される。
 
 ## 7.13 非同期処理と構造化並行性
 

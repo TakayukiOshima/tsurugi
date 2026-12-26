@@ -147,13 +147,13 @@ impl<'a> LlvmGen<'a> {
             Ok(cv) => cv.alloc.clone(),
             Err(()) => {
                 self.errors.push(format!("failed to evaluate the initializer of static `{}`", def.name));
-                Rc::new(ConstAlloc { bytes: vec![0], relocs: vec![], align: 1 })
+                Rc::new(ConstAlloc::plain(vec![0], vec![], 1))
             }
         };
         let align = a.align.max(def.attr_int("align").unwrap_or(1) as u64).max(1);
         let linkage = if def.has_attr("export") { "dso_local global" } else { "internal global" };
         let section = def.attr_str("section").map(|s| format!(", section \"{}\"", s)).unwrap_or_default();
-        if a.relocs.is_empty() && a.bytes.iter().all(|b| *b == 0) {
+        if a.relocs.is_empty() && a.fn_relocs.is_empty() && a.bytes.iter().all(|b| *b == 0) {
             let _ = writeln!(self.globals, "{} = {} [{} x i8] zeroinitializer{}, align {}", name, linkage, a.bytes.len().max(1), section, align);
         } else {
             let (tys, parts) = self.const_parts(&a);
@@ -215,20 +215,32 @@ impl<'a> LlvmGen<'a> {
         let mut parts: Vec<String> = vec![];
         let mut tys: Vec<String> = vec![];
         let mut pos = 0usize;
-        let mut relocs = a.relocs.clone();
+        // データへの再配置と関数への再配置を、位置の順に出す
+        let mut relocs: Vec<(u64, Option<(Rc<ConstAlloc>, u64)>, Option<crate::mono::Instance>)> =
+            a.relocs.iter().map(|(o, t, x)| (*o, Some((t.clone(), *x)), None)).collect();
+        relocs.extend(a.fn_relocs.iter().map(|(o, i)| (*o, None, Some(i.clone()))));
         relocs.sort_by_key(|r| r.0);
-        for (off, target, toff) in relocs {
+        for (off, data, func) in relocs {
             let off = off as usize;
             if off > pos {
                 tys.push(format!("[{} x i8]", off - pos));
                 parts.push(format!("[{} x i8] {}", off - pos, llvm_bytes(&a.bytes[pos..off])));
             }
-            let tg = self.const_global(&target);
             tys.push("ptr".into());
-            if toff == 0 {
-                parts.push(format!("ptr {}", tg));
-            } else {
-                parts.push(format!("ptr getelementptr (i8, ptr {}, i64 {})", tg, toff));
+            match (data, func) {
+                (Some((target, toff)), _) => {
+                    let tg = self.const_global(&target);
+                    if toff == 0 {
+                        parts.push(format!("ptr {}", tg));
+                    } else {
+                        parts.push(format!("ptr getelementptr (i8, ptr {}, i64 {})", tg, toff));
+                    }
+                }
+                (None, Some(inst)) => {
+                    let sym = self.fn_sym(&inst);
+                    parts.push(format!("ptr {}", sym));
+                }
+                (None, None) => parts.push("ptr null".into()),
             }
             pos = off + 8;
         }

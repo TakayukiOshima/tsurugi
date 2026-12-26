@@ -1,0 +1,7 @@
+// expect: error E2001
+// OnceLock[String] に整数は書き込めない
+use std.sync.OnceLock
+static NAME: OnceLock[String] = OnceLock.new()
+fn main() {
+    let _ = NAME.set(42)
+}

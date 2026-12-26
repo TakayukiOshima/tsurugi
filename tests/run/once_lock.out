@@ -1,0 +1,19 @@
+None Ok(())
+prod Err("again")
+OnceLock("prod")
+[2, 3, 6, 11, 18, 27, 38, 51] calls=1 Some("two")
+10 Some(81)
+all same: true in range: true
+Err("no") None
+Ok(5) 5
+Some(9) None
+None
+runs=1 done=true
+OnceCell(<uninit>)
+[1] Err([]) OnceCell([1])
+LazyCell(<uninit>)
+lazy 4 LAZY n=1
+Some("lazy")
+true
+true Some(3)
+[exit 0]
