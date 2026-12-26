@@ -1,0 +1,12 @@
+a=0 b=21 c=31 
+[0, 21, 31] ["a", "b", "c"]
+[("a", 0), ("b", 21), ("c", 31)] 0 true
+{"z": 26}
+2
+2 {1: "one", 2: "two"} {'a', 'b', 'c'} [1, 2, 3] Some(9)
+abcdefghij-k
+Ver { major: 1, minor: 10 } Ver { major: 1, minor: 2 }
+Ver { major: 1, minor: 10 }
+9 x 5
+q a
+[exit 0]

@@ -109,6 +109,7 @@
 | §8.1 | 型引数の既定値（宣言・省略・置き換え）と、書けない位置・順序の誤り | conformance/generics/param_default_ok, conformance/generics/param_default_fn, conformance/generics/param_default_order |
 | §8.7 | 演算子のトレイト（右辺の型 Rhs、左辺がプリミティブ型の組、複合代入のトレイト、ビット・シフト・Not、プリミティブ型の実装を使うジェネリックなコード） | run/operator_traits |
 | §8.7 | 複合代入の Op への後退（Output が左辺の型でなければ誤り）、実装のない右辺の型の案内 | conformance/generics/op_assign_fallback, conformance/generics/op_assign_output_mismatch, ui/binop_rhs_type |
+| §8.7 | `Ord` の既定メソッド `max`・`min`・`clamp`（利用者の型・型引数、Ord を実装しない型の誤り） | generics/ord_max_min_ok、generics/ord_max_without_ord、run/collection_apis |
 | §8.4.1 | 関連定数の定義の不足・型の違い・トレイトにない定数・値のない定数・トレイトオブジェクトの禁止 | conformance/generics/trait_const_missing, conformance/generics/trait_const_ty_mismatch, conformance/generics/trait_const_not_member, conformance/items/const_without_value, conformance/generics/trait_const_not_object_safe |
 | §8.4.1 | 配列の長さの関連定数（T.N・Self.N・A.N、固有の関連定数、長さの式の中、構造体のフィールド、トレイトの既定値、型引数を持つトレイト、関数で初期化した定数、[v; T.N]） | run/assoc_const_len, conformance/generics/assoc_const_len_ok |
 | §8.4.1 | 配列の長さの関連定数の誤り（実装の長さの違い、別の型引数の定数、見つからない定数、境界のない型引数、値の違う具体的な型） | conformance/generics/assoc_const_len_impl_mismatch, conformance/generics/assoc_const_len_other_param, conformance/generics/assoc_const_len_unknown, conformance/generics/assoc_const_len_unbounded, conformance/generics/assoc_const_len_value_mismatch, ui/assoc_const_len_errors |
@@ -150,6 +151,7 @@
 | §13.6 | 配列の値の反復子 `std.array.IntoIter` | run/array_into_iter、ownership/array_into_iter_refs_dangle_ok |
 | §13.6.1 | 借用した形のキーで引く（HashMap・HashSet・BTreeMap・BTreeSet、String を &str で・Vec を &[]T で、Box のキー、利用者の型の Borrow） | run/borrow_lookup、generics/borrow_lookup_ok |
 | §13.6.1 | キーの型が Borrow[Q] を実装しない Q では引けない | generics/borrow_lookup_wrong_key |
+| §13.6 | `HashMap.from`（配列）・`iter_mut`・`values_mut`・`into_keys`・`into_values`・`drain`・`m[&k]`、配列からのコレクション、`String.extend`、反復中の表の使用の誤り | run/collection_apis、types/collection_apis_ok、types/hashmap_from_mixed_types、ownership/hashmap_iter_mut_conflict |
 | §13 | `std.mem.ManuallyDrop` | run/manually_drop、ownership/manually_drop_ok、manually_drop_into_inner_moves、manually_drop_move_out_of_deref、manually_drop_field_private、unsafe/manually_drop_drop_requires_unsafe、manually_drop_take_requires_unsafe |
 | §13.7 | 反復子（collect・rev・chain・sum・product、DoubleEndedIterator・FromIterator・Sum・Product） | run/iter_collect、run/iter_rev_chain_sum、run/collections_btree_rev、run/infer_range_item、generics/collect_needs_type、generics/sum_not_numeric、generics/rev_not_double_ended、generics/chain_item_mismatch、run/iter_adapters、ownership/peek_borrows_iter、generics/max_needs_ord、generics/flat_map_not_iterable、run/iter_rest、generics/copied_requires_copy_items、generics/cycle_requires_clone、ownership/by_ref_borrows_iter |
 | §14 | 診断の文面（日英） | ui/*.stderr.en・*.stderr.ja、tsr_diag の訳の欠落検出 |

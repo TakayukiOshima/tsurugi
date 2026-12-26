@@ -209,6 +209,29 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
     pub fn values(&self) -> Values[K, V] {
         Values { it: self.iter() }
     }
+    /// (キー, 値の可変参照) を返す反復子。値だけを書き換えられる（順序は定めない）
+    pub fn iter_mut['a](&'a mut self) -> IterMut['a, K, V] {
+        IterMut { it: self.slots.iter_mut() }
+    }
+    /// 値の可変参照を返す反復子
+    pub fn values_mut['a](&'a mut self) -> ValuesMut['a, K, V] {
+        ValuesMut { it: self.iter_mut() }
+    }
+    /// キーを値で返す反復子（表を消費する）
+    pub fn into_keys(self) -> IntoKeys[K, V] {
+        IntoKeys { it: std.iter.IntoIterator.into_iter(self) }
+    }
+    /// 値を値で返す反復子（表を消費する）
+    pub fn into_values(self) -> IntoValues[K, V] {
+        IntoValues { it: std.iter.IntoIterator.into_iter(self) }
+    }
+    /// すべての要素を取り除き、(キー, 値) で返す反復子。反復子を最後まで使わなくても表は空になる
+    pub fn drain(&mut self) -> IntoIter[K, V] {
+        let slots = std.mem.replace(&mut self.slots, Vec.new())
+        self.len = 0
+        self.deleted = 0
+        IntoIter { it: slots.into_iter() }
+    }
     /// すべての要素を取り除く
     pub fn clear(&mut self) {
         self.slots = Vec.new()
@@ -544,6 +567,69 @@ impl['a, K, V] std.iter.Iterator for Values['a, K, V] {
     }
 }
 
+/// HashMap の (キー, 値の可変参照) を返す反復子
+pub struct IterMut['a, K, V] {
+    it: std.slice.IterMut['a, Slot[K, V]]
+}
+
+impl['a, K, V] std.iter.Iterator for IterMut['a, K, V] {
+    type Item = (&'a K, &'a mut V)
+    fn next(&mut self) -> Option[(&'a K, &'a mut V)] {
+        loop {
+            match self.it.next() {
+                Some(Slot.Full(k, v)) => return Some((k, v))
+                Some(_) => {}
+                None => return None
+            }
+        }
+    }
+}
+
+/// HashMap の値の可変参照を返す反復子
+pub struct ValuesMut['a, K, V] {
+    it: IterMut['a, K, V]
+}
+
+impl['a, K, V] std.iter.Iterator for ValuesMut['a, K, V] {
+    type Item = &'a mut V
+    fn next(&mut self) -> Option[&'a mut V] {
+        match self.it.next() {
+            Some((_, v)) => Some(v)
+            None => None
+        }
+    }
+}
+
+/// HashMap のキーを値で返す反復子
+pub struct IntoKeys[K, V] {
+    it: IntoIter[K, V]
+}
+
+impl[K, V] std.iter.Iterator for IntoKeys[K, V] {
+    type Item = K
+    fn next(&mut self) -> Option[K] {
+        match self.it.next() {
+            Some((k, _)) => Some(k)
+            None => None
+        }
+    }
+}
+
+/// HashMap の値を値で返す反復子
+pub struct IntoValues[K, V] {
+    it: IntoIter[K, V]
+}
+
+impl[K, V] std.iter.Iterator for IntoValues[K, V] {
+    type Item = V
+    fn next(&mut self) -> Option[V] {
+        match self.it.next() {
+            Some((_, v)) => Some(v)
+            None => None
+        }
+    }
+}
+
 /// HashMap の要素を値で返す反復子
 pub struct IntoIter[K, V] {
     it: std.vec.IntoIter[Slot[K, V]]
@@ -572,6 +658,39 @@ impl['a, K: Hash + Eq, V] std.iter.IntoIterator for &'a HashMap[K, V] {
     type Item = (&'a K, &'a V)
     type IntoIter = Iter['a, K, V]
     fn into_iter(self) -> Iter['a, K, V] { self.iter() }
+}
+
+impl['a, K: Hash + Eq, V] std.iter.IntoIterator for &'a mut HashMap[K, V] {
+    type Item = (&'a K, &'a mut V)
+    type IntoIter = IterMut['a, K, V]
+    fn into_iter(self) -> IterMut['a, K, V] { self.iter_mut() }
+}
+
+/// `m[&k]`：キー k の値への参照。なければパニックする（あるかわからなければ get を使う）
+impl['b, K: Hash + Eq, Q: Hash + Eq, V] std.ops.Index[&'b Q] for HashMap[K, V] where K: Borrow[Q] {
+    type Output = V
+    fn index(&self, k: &'b Q) -> &V {
+        match self.get(k) {
+            Some(v) => v
+            None => panic("HashMap: key not found")
+        }
+    }
+}
+
+impl[K: Hash + Eq, V] std.convert.From[Vec[(K, V)]] for HashMap[K, V] {
+    fn from(v: Vec[(K, V)]) -> HashMap[K, V] {
+        let mut m = HashMap.new()
+        m.extend(v)
+        m
+    }
+}
+
+impl[K: Hash + Eq, V, comptime N: usize] std.convert.From[[N](K, V)] for HashMap[K, V] {
+    fn from(a: [N](K, V)) -> HashMap[K, V] {
+        let mut m = HashMap.new()
+        m.extend(a)
+        m
+    }
 }
 
 impl[K: Hash + Eq + std.clone.Clone, V: std.clone.Clone] std.clone.Clone for HashMap[K, V] {
@@ -713,6 +832,10 @@ impl[T: Hash + Eq + std.clone.Clone] std.clone.Clone for HashSet[T] {
 
 impl[T: Hash + Eq + std.fmt.Debug] std.fmt.Debug for HashSet[T] {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { fmt_set(self.iter(), f) }
+}
+
+impl[T: Hash + Eq, comptime N: usize] std.convert.From[[N]T] for HashSet[T] {
+    fn from(a: [N]T) -> HashSet[T] { HashSet.from_iter(a) }
 }
 
 impl[T: Hash + Eq] std.convert.From[Vec[T]] for HashSet[T] {
@@ -1327,6 +1450,10 @@ impl[T: std.fmt.Debug] std.fmt.Debug for VecDeque[T] {
         }
         f.write_str("]")
     }
+}
+
+impl[T, comptime N: usize] std.convert.From[[N]T] for VecDeque[T] {
+    fn from(a: [N]T) -> VecDeque[T] { VecDeque.from_iter(a) }
 }
 
 impl[T] std.convert.From[Vec[T]] for VecDeque[T] {
@@ -2037,6 +2164,21 @@ impl[K: Ord + std.fmt.Debug, V: std.fmt.Debug] std.fmt.Debug for BTreeMap[K, V] 
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { fmt_map(self.iter(), f) }
 }
 
+/// `m[&k]`：キー k の値への参照。なければパニックする（あるかわからなければ get を使う）
+impl['b, K: Ord, Q: Ord, V] std.ops.Index[&'b Q] for BTreeMap[K, V] where K: Borrow[Q] {
+    type Output = V
+    fn index(&self, k: &'b Q) -> &V {
+        match self.get(k) {
+            Some(v) => v
+            None => panic("BTreeMap: key not found")
+        }
+    }
+}
+
+impl[K: Ord, V, comptime N: usize] std.convert.From[[N](K, V)] for BTreeMap[K, V] {
+    fn from(a: [N](K, V)) -> BTreeMap[K, V] { BTreeMap.from_iter(a) }
+}
+
 impl[K: Ord, V] std.convert.From[Vec[(K, V)]] for BTreeMap[K, V] {
     fn from(v: Vec[(K, V)]) -> BTreeMap[K, V] { BTreeMap.from_iter(v) }
 }
@@ -2724,6 +2866,10 @@ impl[T: Ord + std.fmt.Debug] std.fmt.Debug for BTreeSet[T] {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { fmt_set(self.iter(), f) }
 }
 
+impl[T: Ord, comptime N: usize] std.convert.From[[N]T] for BTreeSet[T] {
+    fn from(a: [N]T) -> BTreeSet[T] { BTreeSet.from_iter(a) }
+}
+
 impl[T: Ord] std.convert.From[Vec[T]] for BTreeSet[T] {
     fn from(v: Vec[T]) -> BTreeSet[T] { BTreeSet.from_iter(v) }
 }
@@ -2935,6 +3081,10 @@ impl[T: Ord + std.clone.Clone] std.clone.Clone for BinaryHeap[T] {
 
 impl[T: Ord + std.fmt.Debug] std.fmt.Debug for BinaryHeap[T] {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.data, f) }
+}
+
+impl[T: Ord, comptime N: usize] std.convert.From[[N]T] for BinaryHeap[T] {
+    fn from(a: [N]T) -> BinaryHeap[T] { BinaryHeap.from(Vec.from(a)) }
 }
 
 impl[T: Ord] std.convert.From[Vec[T]] for BinaryHeap[T] {
