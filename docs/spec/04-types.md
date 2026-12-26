@@ -56,6 +56,10 @@ Tsurugi は静的型付けの言語である。すべての式の型はコンパ
 5. `min`・`max` は片方が NaN ならもう片方を返す。`clamp(lo, hi)` は範囲に収める（`lo > hi` ならパニック、NaN は NaN のまま）。
 6. 関連定数 `NAN`（符号ビットの立っていない静かな NaN）・`INFINITY`・`NEG_INFINITY`・`MAX`・`MIN`・`EPSILON` と、`is_finite`・`is_infinite`・`is_sign_negative`・`is_sign_positive`・`signum`・`ceil`・`trunc`・`round`（ちょうど中間なら 0 から遠いほう）を持つ。
 7. `powf(e)` は浮動小数点の指数のべき乗、`powi(n)`（`n: i32`）は整数の指数のべき乗で、`n` が負なら逆数を返す（`2.0.powi(-2) == 0.25`、`x.powi(0) == 1.0`）。`powi` は掛け算をくり返して求めるので、`powf` と最後の桁が違うことがある。
+8. 数学関数：`sqrt`・`exp`・`exp2`・`exp_m1`（e^x − 1）・`ln`・`log2`・`log10`・`ln_1p`（ln(1 + x)）・`log(base)`・`cbrt`・三角関数 `sin`・`cos`・`tan`・`sin_cos`（組を返す）・逆三角関数 `asin`・`acos`・`atan`・`atan2(x)`（`self` を y とする点 (x, y) の偏角、(−π, π]）・双曲線関数 `sinh`・`cosh`・`tanh`・`asinh`・`acosh`・`atanh`・`hypot(other)`（途中で桁あふれしない √(x² + y²)）・`mul_add(a, b)`（`self * a + b` を1回の丸めで）を持つ。定義域の外では NaN を、0 の対数などでは無限大を返し、パニックしない。引数は `self` と同じ型である（`f32` と `f64` を混ぜると E2001）。
+   - 結果はターゲットの C の数学ライブラリ（libm）の値で、`f32` の関数は `f64` で計算して丸める。3 つの実行方式（Cranelift・LLVM・MIR インタプリタ、§15.4）とコンパイル時の評価（§10）は同じ libm を呼び、ビット単位で一致する。`log(base)` は `ln(self) / ln(base)` として求める。
+9. 算術の補助：`fract`（`self - self.trunc()`、符号は `self` と同じ）・`recip`（`1 / self`）・`to_degrees`・`to_radians`・`copysign(sign)`・ユークリッド除算 `div_euclid(rhs)`・`rem_euclid(rhs)`（剰余は 0 以上 `|rhs|` 未満。`(-7.0).rem_euclid(3.0) == 2.0`）を持つ。
+10. 数学定数：関連定数 `PI`・`TAU`（2π）・`E`・`SQRT_2`・`LN_2`・`LN_10`（`f64.PI`・`f32.PI`）と、`std.math` の `f64` の定数 `PI`・`E`・`TAU`・`FRAC_PI_2`・`FRAC_PI_4`・`SQRT_2`・`FRAC_1_SQRT_2`・`LN_2`・`LN_10`・`LOG2_E`・`LOG10_E` を持つ。
 
 ```tsurugi
 fn main() {

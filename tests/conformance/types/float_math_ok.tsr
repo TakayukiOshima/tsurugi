@@ -1,0 +1,10 @@
+// expect: ok
+// §4.3 条項 8〜10：f64・f32 の数学関数・定数。定数式の中でも使える
+const RIGHT: f64 = f64.PI / 2.0
+const UNIT: f64 = RIGHT.sin()
+fn angle(x: f32, y: f32) -> f32 { y.atan2(x).to_degrees() }
+fn main() {
+    let d = 3.0f64.hypot(4.0) + 100.0f64.log10() + 8.0f64.log(2.0) + (-8.0f64).cbrt()
+    let (s, c) = 0.3f64.sin_cos()
+    println("{} {} {} {}", d, UNIT, angle(1.0, 1.0), (s * s + c * c).round())
+}

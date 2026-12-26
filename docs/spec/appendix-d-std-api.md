@@ -5897,6 +5897,12 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub const MAX: f64 = 1.7976931348623157e308`
 - `pub const MIN: f64 = -1.7976931348623157e308`
 - `pub const EPSILON: f64 = 2.220446049250313e-16` — 1.0 と次に大きい値の差
+- `pub const PI: f64 = 3.141592653589793` — 円周率 π
+- `pub const TAU: f64 = 6.283185307179586` — 2π
+- `pub const E: f64 = 2.718281828459045` — ネイピア数 e
+- `pub const SQRT_2: f64 = 1.4142135623730951`
+- `pub const LN_2: f64 = 0.6931471805599453`
+- `pub const LN_10: f64 = 2.302585092994046`
 - `pub fn abs(self) -> f64`
 - `pub fn min(self, other: f64) -> f64` — 小さいほう（片方が NaN ならもう片方）
 - `pub fn max(self, other: f64) -> f64` — 大きいほう（片方が NaN ならもう片方）
@@ -5919,6 +5925,33 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn cos(self) -> f64`
 - `pub fn tanh(self) -> f64`
 - `pub fn powf(self, e: f64) -> f64` — self の e 乗
+- `pub fn tan(self) -> f64` — 正接
+- `pub fn asin(self) -> f64` — 逆正弦（|self| > 1 なら NaN）
+- `pub fn acos(self) -> f64` — 逆余弦（|self| > 1 なら NaN）
+- `pub fn atan(self) -> f64` — 逆正接
+- `pub fn sinh(self) -> f64` — 双曲線正弦
+- `pub fn cosh(self) -> f64` — 双曲線余弦
+- `pub fn asinh(self) -> f64` — 逆双曲線正弦
+- `pub fn acosh(self) -> f64` — 逆双曲線余弦
+- `pub fn atanh(self) -> f64` — 逆双曲線正接
+- `pub fn log2(self) -> f64` — 2 を底とする対数
+- `pub fn log10(self) -> f64` — 10 を底とする対数
+- `pub fn cbrt(self) -> f64` — 立方根
+- `pub fn exp2(self) -> f64` — 2 の self 乗
+- `pub fn exp_m1(self) -> f64` — e の self 乗 - 1（self が 0 に近くても精度を失わない）
+- `pub fn ln_1p(self) -> f64` — ln(1 + self)（self が 0 に近くても精度を失わない）
+- `pub fn sin_cos(self) -> (f64, f64)` — (sin, cos) の組
+- `pub fn atan2(self, other: f64) -> f64` — 点 (other, self) の偏角（self が y、other が x。(-π, π]）
+- `pub fn hypot(self, other: f64) -> f64` — sqrt(self² + other²)（途中で桁あふれしない）
+- `pub fn log(self, base: f64) -> f64` — base を底とする対数
+- `pub fn mul_add(self, a: f64, b: f64) -> f64` — self * a + b を1回の丸めで計算する
+- `pub fn fract(self) -> f64` — 小数部分（self - self.trunc()。符号は self と同じ）
+- `pub fn recip(self) -> f64` — 逆数 1 / self
+- `pub fn to_degrees(self) -> f64` — ラジアンを度に変換する
+- `pub fn to_radians(self) -> f64` — 度をラジアンに変換する
+- `pub fn copysign(self, sign: f64) -> f64` — 絶対値が self、符号が sign と同じ値
+- `pub fn div_euclid(self, rhs: f64) -> f64` — ユークリッド除算の商（剰余が 0 以上になるように切り捨てる）
+- `pub fn rem_euclid(self, rhs: f64) -> f64` — ユークリッド除算の剰余（0 以上 |rhs| 未満）
 - `pub fn powi(self, n: i32) -> f64` — 整数乗（繰り返し二乗法。n が負なら逆数）
 - `pub fn is_nan(self) -> bool`
 - `pub fn to_bits(self) -> u64` — IEEE 754 のビット列
@@ -6489,6 +6522,43 @@ pub const E: f64 = 2.718281828459045
 ```
 
 ```tsurugi
+pub const TAU: f64 = 6.283185307179586
+```
+2π
+
+```tsurugi
+pub const FRAC_PI_2: f64 = 1.5707963267948966
+```
+
+```tsurugi
+pub const FRAC_PI_4: f64 = 0.7853981633974483
+```
+
+```tsurugi
+pub const SQRT_2: f64 = 1.4142135623730951
+```
+
+```tsurugi
+pub const FRAC_1_SQRT_2: f64 = 0.7071067811865476
+```
+
+```tsurugi
+pub const LN_2: f64 = 0.6931471805599453
+```
+
+```tsurugi
+pub const LN_10: f64 = 2.302585092994046
+```
+
+```tsurugi
+pub const LOG2_E: f64 = 1.4426950408889634
+```
+
+```tsurugi
+pub const LOG10_E: f64 = 0.4342944819032518
+```
+
+```tsurugi
 pub fn exp(x: f64) -> f64
 ```
 
@@ -6511,6 +6581,96 @@ pub fn tanh(x: f64) -> f64
 ```tsurugi
 pub fn pow(x: f64, y: f64) -> f64
 ```
+
+```tsurugi
+pub fn tan(x: f64) -> f64
+```
+正接
+
+```tsurugi
+pub fn asin(x: f64) -> f64
+```
+逆正弦（[-π/2, π/2]。|x| > 1 なら NaN）
+
+```tsurugi
+pub fn acos(x: f64) -> f64
+```
+逆余弦（[0, π]。|x| > 1 なら NaN）
+
+```tsurugi
+pub fn atan(x: f64) -> f64
+```
+逆正接（(-π/2, π/2)）
+
+```tsurugi
+pub fn sinh(x: f64) -> f64
+```
+双曲線正弦
+
+```tsurugi
+pub fn cosh(x: f64) -> f64
+```
+双曲線余弦
+
+```tsurugi
+pub fn asinh(x: f64) -> f64
+```
+逆双曲線正弦
+
+```tsurugi
+pub fn acosh(x: f64) -> f64
+```
+逆双曲線余弦（x < 1 なら NaN）
+
+```tsurugi
+pub fn atanh(x: f64) -> f64
+```
+逆双曲線正接（|x| > 1 なら NaN）
+
+```tsurugi
+pub fn log2(x: f64) -> f64
+```
+2 を底とする対数
+
+```tsurugi
+pub fn log10(x: f64) -> f64
+```
+10 を底とする対数
+
+```tsurugi
+pub fn cbrt(x: f64) -> f64
+```
+立方根（負の数にも定義される）
+
+```tsurugi
+pub fn exp2(x: f64) -> f64
+```
+2 の x 乗
+
+```tsurugi
+pub fn expm1(x: f64) -> f64
+```
+e の x 乗から 1 を引いた値（x が 0 に近くても精度を失わない）
+
+```tsurugi
+pub fn log1p(x: f64) -> f64
+```
+1 + x の自然対数（x が 0 に近くても精度を失わない）
+
+```tsurugi
+pub fn atan2(y: f64, x: f64) -> f64
+```
+点 (x, y) の偏角（(-π, π]。象限を考慮する）
+
+```tsurugi
+pub fn hypot(x: f64, y: f64) -> f64
+```
+sqrt(x² + y²)（途中で桁あふれしない）
+
+```tsurugi
+pub fn fma(x: f64, y: f64, z: f64) -> f64
+```
+x * y + z を1回の丸めで計算する
 
 ```tsurugi
 pub fn f64_to_bits(x: f64) -> u64

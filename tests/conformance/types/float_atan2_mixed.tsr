@@ -1,0 +1,7 @@
+// expect: error E2001
+// §4.3 条項 8：atan2・hypot・log・mul_add の引数は self と同じ型（f32 と f64 を混ぜない）
+fn main() {
+    let y: f32 = 1.0
+    let x: f64 = 2.0
+    println("{}", y.atan2(x))
+}

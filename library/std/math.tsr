@@ -3,6 +3,16 @@
 
 pub const PI: f64 = 3.141592653589793
 pub const E: f64 = 2.718281828459045
+/// 2π
+pub const TAU: f64 = 6.283185307179586
+pub const FRAC_PI_2: f64 = 1.5707963267948966
+pub const FRAC_PI_4: f64 = 0.7853981633974483
+pub const SQRT_2: f64 = 1.4142135623730951
+pub const FRAC_1_SQRT_2: f64 = 0.7071067811865476
+pub const LN_2: f64 = 0.6931471805599453
+pub const LN_10: f64 = 2.302585092994046
+pub const LOG2_E: f64 = 1.4426950408889634
+pub const LOG10_E: f64 = 0.4342944819032518
 
 // 以下の libm の関数は、どの引数に対しても未定義動作を起こさない（NaN・無限大を返す）
 
@@ -29,6 +39,96 @@ pub fn tanh(x: f64) -> f64 {
 pub fn pow(x: f64, y: f64) -> f64 {
     // SAFETY: 同上
     unsafe { std.sys.pow(x, y) }
+}
+/// 正接
+pub fn tan(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.tan(x) }
+}
+/// 逆正弦（[-π/2, π/2]。|x| > 1 なら NaN）
+pub fn asin(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.asin(x) }
+}
+/// 逆余弦（[0, π]。|x| > 1 なら NaN）
+pub fn acos(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.acos(x) }
+}
+/// 逆正接（(-π/2, π/2)）
+pub fn atan(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.atan(x) }
+}
+/// 双曲線正弦
+pub fn sinh(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.sinh(x) }
+}
+/// 双曲線余弦
+pub fn cosh(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.cosh(x) }
+}
+/// 逆双曲線正弦
+pub fn asinh(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.asinh(x) }
+}
+/// 逆双曲線余弦（x < 1 なら NaN）
+pub fn acosh(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.acosh(x) }
+}
+/// 逆双曲線正接（|x| > 1 なら NaN）
+pub fn atanh(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.atanh(x) }
+}
+/// 2 を底とする対数
+pub fn log2(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.log2(x) }
+}
+/// 10 を底とする対数
+pub fn log10(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.log10(x) }
+}
+/// 立方根（負の数にも定義される）
+pub fn cbrt(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.cbrt(x) }
+}
+/// 2 の x 乗
+pub fn exp2(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.exp2(x) }
+}
+/// e の x 乗から 1 を引いた値（x が 0 に近くても精度を失わない）
+pub fn expm1(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.expm1(x) }
+}
+/// 1 + x の自然対数（x が 0 に近くても精度を失わない）
+pub fn log1p(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.log1p(x) }
+}
+/// 点 (x, y) の偏角（(-π, π]。象限を考慮する）
+pub fn atan2(y: f64, x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.atan2(y, x) }
+}
+/// sqrt(x² + y²)（途中で桁あふれしない）
+pub fn hypot(x: f64, y: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.hypot(x, y) }
+}
+/// x * y + z を1回の丸めで計算する
+pub fn fma(x: f64, y: f64, z: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.fma(x, y, z) }
 }
 
 pub fn f64_to_bits(x: f64) -> u64 {
