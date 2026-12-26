@@ -182,6 +182,7 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
   - `bool`：`"true"`・`"false"` だけ（大文字・小文字を区別する）。誤りは `ParseBoolError`。
   - `char`：ちょうど 1 文字。誤りは `ParseCharError`（`Empty`・`TooManyChars`）。
   - これらの誤りの型は `Display` を実装し、`std.error.Error` に `From` で変換できる（`?` で使える）。
+- **書き換えられる文字列** `&mut str`：`String` は `DerefMut` を実装し、`&mut String` は `&mut str` に変換される。`s.as_mut_str()` も同じ。`&mut str` に対して `make_ascii_uppercase()`・`make_ascii_lowercase()`（ASCII の英字だけをその場で変える。長さは変わらない）と `as_mut_ptr()` が使える。`std.str.from_utf8_mut(b)` は `&mut []u8` を検査して `&mut str` にする。`unsafe fn as_bytes_mut()` はバイト列として書き換えさせるが、書いた後も有効な UTF-8 にしておくのは呼ぶ側の責任である（`unsafe` の外では E5001）。
 - `std.str.from_utf8(b)`・`String.from_utf8(v)` はバイト列を検査して文字列にする（不正なら `Utf8Error`）。`String.from_utf8_lossy(b)` は不正な部分を U+FFFD に置き換える。
 - **パターン**：検索・分割のメソッドの引数は、トレイト `std.str.Pattern` を実装する型（`&str`：部分文字列、`char`：その1文字、`FnMut(char) -> bool`：条件を満たす1文字（`char.is_whitespace` のような関数も）、`&String`、`&&str`）である。空の文字列は、すべての文字の境界に長さ 0 で一致する（`"ab".split("")` は `["", "a", "b", ""]`）。それ以外の型を渡すと E2020。
 - 検索：`find(p)`・`rfind(p)`（一致の始まりのバイト位置）、`contains(p)`・`starts_with(p)`・`ends_with(p)`、`matches(p)`（一致した部分の反復子）・`match_indices(p)`（位置との組）。
@@ -200,7 +201,7 @@ fn main() {
 ```
   - 結果は大きさの決まらない `str` なので、`&` を付けずに値として取り出せない（E3013）。
   - 整数の添字 `s[i]` は書けない（E2017。文字は `s.chars().nth(i)`、バイトは `s.as_bytes()[i]` を案内する）。
-  - `&mut s[a..b]`（可変な部分文字列）は v0.1 では提供しない。
+  - `&mut s[a..b]` などは書き換えられる部分文字列（`&mut str`）を返す（`str` と `String` の `IndexMut` の実装）。範囲の検査は `&s[a..b]` と同じで、元の文字列はその参照が生きている間は使えない（E3016）。
 - `split_inclusive(p)` は区切りを各部分の末尾に含めて区切る（末尾が空の部分は返さない）。`get(r)` はバイト位置の範囲 r の部分を、範囲外か文字の境界でなければ `None` として返す（パニックしない）。
 - `String` は `push`・`push_str`・`pop`（末尾の文字）・`insert(i, c)`・`insert_str(i, s)`・`remove(i)`（バイト位置 i の文字を取り除いて返す）・`retain(f)`・`truncate`・`split_off`・`clear`・`make_ascii_uppercase`・`make_ascii_lowercase`・`capacity`・`reserve` を持つ。`s + "…"`（`s` をムーブして付け足す、`Add[&str]`）と `s += "…"`（`AddAssign[&str]`）も使える（§8.7）。位置が文字の境界でないか範囲外ならパニックする（`@track_caller`）。
 - `char` は `is_digit`・`is_alphabetic`・`is_alphanumeric`・`is_numeric`・`is_uppercase`・`is_lowercase`・`is_whitespace`・`is_control`、`is_ascii`・`is_ascii_digit`・`is_ascii_alphabetic`・`is_ascii_alphanumeric`・`is_ascii_uppercase`・`is_ascii_lowercase`・`is_ascii_hexdigit`・`is_ascii_whitespace`・`is_ascii_punctuation`・`is_ascii_graphic`・`is_ascii_control`、`to_uppercase()`・`to_lowercase()`（`std.unicode.ToUppercase`・`ToLowercase`：1〜3文字を返す反復子で、`{}` で表示すると文字を並べる。`'ß'.to_uppercase()` は `S`・`S`）、`to_ascii_uppercase`・`to_ascii_lowercase`・`eq_ignore_ascii_case`、`to_digit()`（10進）・`to_digit_radix(r)`、`char.from_digit(d, r)`・`char.from_u32(v)`（サロゲートと範囲外は `None`）、`len_utf8`・`to_string` を持つ。

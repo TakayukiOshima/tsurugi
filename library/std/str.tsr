@@ -5,6 +5,26 @@ impl str {
     pub fn is_empty(&self) -> bool { self.len() == 0 }
     pub fn as_bytes(&self) -> &[]u8 { std.intrinsics.str_as_bytes(self) }
     pub fn as_ptr(&self) -> *const u8 { std.intrinsics.slice_ptr(std.intrinsics.str_as_bytes(self)) }
+    /// 書き換えられるバイト列として見る。書いた後も有効な UTF-8 でなければならない（呼ぶ側の責任なので unsafe）
+    pub unsafe fn as_bytes_mut(&mut self) -> &mut []u8 { std.intrinsics.str_as_bytes_mut(self) }
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        // SAFETY: ポインタを取り出すだけで、書き込まない
+        std.intrinsics.slice_ptr_mut(unsafe { std.intrinsics.str_as_bytes_mut(self) })
+    }
+    /// ASCII の小文字をその場で大文字にする（ASCII 以外の文字はそのまま）
+    pub fn make_ascii_uppercase(&mut self) {
+        // SAFETY: ASCII の英字を ASCII の英字に置き換えるだけなので、UTF-8 として有効なまま
+        for b in unsafe { self.as_bytes_mut() }.iter_mut() {
+            if *b >= 97u8 && *b <= 122u8 { *b -= 32u8 }
+        }
+    }
+    /// ASCII の大文字をその場で小文字にする（ASCII 以外の文字はそのまま）
+    pub fn make_ascii_lowercase(&mut self) {
+        // SAFETY: ASCII の英字を ASCII の英字に置き換えるだけなので、UTF-8 として有効なまま
+        for b in unsafe { self.as_bytes_mut() }.iter_mut() {
+            if *b >= 65u8 && *b <= 90u8 { *b += 32u8 }
+        }
+    }
     pub fn to_string(&self) -> String { String.from(self) }
     pub fn chars(&self) -> Chars { Chars { b: self.as_bytes(), i: 0, end: self.len() } }
     pub fn bytes(&self) -> std.slice.Iter[u8] { self.as_bytes().iter() }
@@ -318,6 +338,44 @@ impl std.ops.Index[std.ops.RangeToInclusive[usize]] for str {
 impl std.ops.Index[std.ops.RangeFull] for str {
     type Output = str
     fn index(&self, _r: std.ops.RangeFull) -> &str { self }
+}
+
+/// 書き換えられる部分文字列 `&mut s[a..b]`（範囲の検査は `&s[a..b]` と同じ）
+@track_caller
+fn index_range_mut(s: &mut str, start: usize, end: usize) -> &mut str {
+    let _ = index_range(s, start, end)
+    // SAFETY: start と end が文字の境界であることを index_range で検査済みのため、部分列も有効な UTF-8 である
+    unsafe {
+        let b = std.intrinsics.str_as_bytes_mut(s)
+        std.intrinsics.str_from_utf8_unchecked_mut(&mut b[start..end])
+    }
+}
+impl std.ops.IndexMut[std.ops.Range[usize]] for str {
+    fn index_mut(&mut self, r: std.ops.Range[usize]) -> &mut str { index_range_mut(self, r.start, r.end) }
+}
+impl std.ops.IndexMut[std.ops.RangeFrom[usize]] for str {
+    fn index_mut(&mut self, r: std.ops.RangeFrom[usize]) -> &mut str {
+        let n = self.len()
+        index_range_mut(self, r.start, n)
+    }
+}
+impl std.ops.IndexMut[std.ops.RangeTo[usize]] for str {
+    fn index_mut(&mut self, r: std.ops.RangeTo[usize]) -> &mut str { index_range_mut(self, 0, r.end) }
+}
+impl std.ops.IndexMut[std.ops.RangeInclusive[usize]] for str {
+    fn index_mut(&mut self, r: std.ops.RangeInclusive[usize]) -> &mut str {
+        if r.end == usize.MAX { panic("attempted to index str up to maximum usize") }
+        index_range_mut(self, r.start, r.end + 1)
+    }
+}
+impl std.ops.IndexMut[std.ops.RangeToInclusive[usize]] for str {
+    fn index_mut(&mut self, r: std.ops.RangeToInclusive[usize]) -> &mut str {
+        if r.end == usize.MAX { panic("attempted to index str up to maximum usize") }
+        index_range_mut(self, 0, r.end + 1)
+    }
+}
+impl std.ops.IndexMut[std.ops.RangeFull] for str {
+    fn index_mut(&mut self, _r: std.ops.RangeFull) -> &mut str { self }
 }
 
 impl std.cmp.Eq for str {
@@ -1085,6 +1143,15 @@ pub fn utf8_error_pos(b: &[]u8) -> Option[usize] {
         i += len
     }
     None
+}
+
+/// 書き換えられるバイト列を検査して &mut str にする
+pub fn from_utf8_mut(b: &mut []u8) -> Result[&mut str, Utf8Error] {
+    match utf8_error_pos(b) {
+        Some(p) => Err(Utf8Error { valid_up_to: p }),
+        // SAFETY: utf8_error_pos で全体が有効な UTF-8 であることを確認した
+        None => Ok(unsafe { std.intrinsics.str_from_utf8_unchecked_mut(b) }),
+    }
 }
 
 /// バイト列を検査して &str にする

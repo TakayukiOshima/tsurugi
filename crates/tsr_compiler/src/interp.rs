@@ -1463,7 +1463,7 @@ impl<'a> Interp<'a> {
                 b.set_ptr(0, args[0].ptr(0));
                 b
             }
-            "str_from_utf8_unchecked" | "str_as_bytes" | "black_box" => args[0].clone(),
+            "str_from_utf8_unchecked" | "str_as_bytes" | "str_from_utf8_unchecked_mut" | "str_as_bytes_mut" | "black_box" => args[0].clone(),
             "transmute" => {
                 let a = &args[0];
                 if a.data.len() != n {

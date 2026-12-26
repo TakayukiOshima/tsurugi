@@ -1,0 +1,7 @@
+// expect: error E5001
+// §13.5：str.as_bytes_mut は UTF-8 の保証を呼ぶ側に任せるので unsafe の中でしか呼べない
+fn main() {
+    let mut s = String.from("abc")
+    let b = s.as_mut_str().as_bytes_mut()
+    b[0] = 255u8
+}

@@ -2622,6 +2622,10 @@ pub struct ChunkByMut['a, T, P]
 - `pub fn is_empty(&self) -> bool`
 - `pub fn as_bytes(&self) -> &[]u8`
 - `pub fn as_ptr(&self) -> *const u8`
+- `pub unsafe fn as_bytes_mut(&mut self) -> &mut []u8` — 書き換えられるバイト列として見る。書いた後も有効な UTF-8 でなければならない（呼ぶ側の責任なので unsafe）
+- `pub fn as_mut_ptr(&mut self) -> *mut u8`
+- `pub fn make_ascii_uppercase(&mut self)` — ASCII の小文字をその場で大文字にする（ASCII 以外の文字はそのまま）
+- `pub fn make_ascii_lowercase(&mut self)` — ASCII の大文字をその場で小文字にする（ASCII 以外の文字はそのまま）
 - `pub fn to_string(&self) -> String`
 - `pub fn chars(&self) -> Chars`
 - `pub fn bytes(&self) -> std.slice.Iter[u8]`
@@ -2695,6 +2699,30 @@ pub struct ChunkByMut['a, T, P]
 
 - `type Output = str`
 - `fn index(&self, _r: std.ops.RangeFull) -> &str`
+
+**`impl std.ops.IndexMut[std.ops.Range[usize]] for str`**
+
+- `fn index_mut(&mut self, r: std.ops.Range[usize]) -> &mut str`
+
+**`impl std.ops.IndexMut[std.ops.RangeFrom[usize]] for str`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeFrom[usize]) -> &mut str`
+
+**`impl std.ops.IndexMut[std.ops.RangeTo[usize]] for str`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeTo[usize]) -> &mut str`
+
+**`impl std.ops.IndexMut[std.ops.RangeInclusive[usize]] for str`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeInclusive[usize]) -> &mut str`
+
+**`impl std.ops.IndexMut[std.ops.RangeToInclusive[usize]] for str`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeToInclusive[usize]) -> &mut str`
+
+**`impl std.ops.IndexMut[std.ops.RangeFull] for str`**
+
+- `fn index_mut(&mut self, _r: std.ops.RangeFull) -> &mut str`
 
 **`impl std.cmp.Eq for str`**
 
@@ -2970,6 +2998,11 @@ pub fn utf8_error_pos(b: &[]u8) -> Option[usize]
 バイト列が有効な UTF-8 なら最初の不正な位置を、有効なら None を返す
 
 ```tsurugi
+pub fn from_utf8_mut(b: &mut []u8) -> Result[&mut str, Utf8Error]
+```
+書き換えられるバイト列を検査して &mut str にする
+
+```tsurugi
 pub fn from_utf8(b: &[]u8) -> Result[&str, Utf8Error]
 ```
 バイト列を検査して &str にする
@@ -2989,6 +3022,7 @@ pub struct String
 - `pub fn len(&self) -> usize`
 - `pub fn is_empty(&self) -> bool`
 - `pub fn as_str(&self) -> &str`
+- `pub fn as_mut_str(&mut self) -> &mut str` — 書き換えられる &mut str として見る（`s.as_mut_str().make_ascii_uppercase()`）
 - `pub fn as_bytes(&self) -> &[]u8`
 - `pub fn push_str(&mut self, s: &str)`
 - `pub fn push(&mut self, c: char)`
@@ -3012,6 +3046,10 @@ pub struct String
 
 - `type Target = str`
 - `fn deref(&self) -> &str`
+
+**`impl std.ops.DerefMut for String`**
+
+- `fn deref_mut(&mut self) -> &mut str`
 
 **`impl['a] std.convert.From[&'a str] for String`**
 
@@ -3067,6 +3105,30 @@ pub struct String
 
 - `type Output = str`
 - `fn index(&self, r: std.ops.RangeFull) -> &str`
+
+**`impl std.ops.IndexMut[std.ops.Range[usize]] for String`**
+
+- `fn index_mut(&mut self, r: std.ops.Range[usize]) -> &mut str`
+
+**`impl std.ops.IndexMut[std.ops.RangeFrom[usize]] for String`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeFrom[usize]) -> &mut str`
+
+**`impl std.ops.IndexMut[std.ops.RangeTo[usize]] for String`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeTo[usize]) -> &mut str`
+
+**`impl std.ops.IndexMut[std.ops.RangeInclusive[usize]] for String`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeInclusive[usize]) -> &mut str`
+
+**`impl std.ops.IndexMut[std.ops.RangeToInclusive[usize]] for String`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeToInclusive[usize]) -> &mut str`
+
+**`impl std.ops.IndexMut[std.ops.RangeFull] for String`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeFull) -> &mut str`
 
 **`impl std.clone.Clone for String`**
 
@@ -5846,6 +5908,7 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn cos(self) -> f64`
 - `pub fn tanh(self) -> f64`
 - `pub fn powf(self, e: f64) -> f64` — self の e 乗
+- `pub fn powi(self, n: i32) -> f64` — 整数乗（繰り返し二乗法。n が負なら逆数）
 - `pub fn is_nan(self) -> bool`
 - `pub fn to_bits(self) -> u64` — IEEE 754 のビット列
 - `pub fn from_bits(b: u64) -> f64`

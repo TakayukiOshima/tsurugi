@@ -1,0 +1,4 @@
+é!
+panic at str_index_mut_boundary.tsr:7:19: byte index 1 is not a char boundary
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]
