@@ -1,0 +1,11 @@
+// expect: ok
+// §9.2：戻り値のエラー型が std.error.Error なら、Display を実装するエラーは From がなくても ? で変換する
+use std.fmt
+struct Timeout { ms: u32 }
+impl fmt.Display for Timeout { fn fmt(&self, f: &mut fmt.Formatter) -> fmt.Result { write(f, "timed out after {}ms", self.ms) } }
+fn wait() -> Result[(), Timeout] { Err(Timeout { ms: 50 }) }
+fn run() -> Result[(), std.error.Error] {
+    wait()?
+    Ok(())
+}
+fn main() { assert(run().unwrap_err().message() == "timed out after 50ms") }

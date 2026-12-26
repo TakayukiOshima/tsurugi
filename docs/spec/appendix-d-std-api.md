@@ -4807,6 +4807,7 @@ pub struct Error
 - `pub fn new(msg: &str) -> Error`
 - `pub fn with_context(ctx: &str, cause: String) -> Error`
 - `pub fn message(&self) -> &str`
+- `pub fn from_display[E: std.fmt.Display](e: E) -> Error` — `Display` を実装する任意のエラーを、その表示をメッセージとする Error にする。 `?` で Error を返す関数から抜けるとき、`From` の実装がなければこれで変換する（§9.2）。 `r.map_err(Error.from_display)` のようにも使える
 
 **`impl std.fmt.Debug for Error`**
 

@@ -127,6 +127,7 @@
 | §8.11 | トレイトの境界の充足、関連型の束縛からの推論 | conformance/generics/trait_bound_missing、generics/iterator_into_iterator、types/deref_pending_int、run/infer_range_item、generics/collect_needs_type、run/iter_adapters、generics/int_range_into_iter |
 | §9.2 | `?` と `From` の変換 | conformance/errors/try_conversion、run/errors_result |
 | §9.2 | `?` の時点で誤りの型が決まっていない `s.parse()?`（決まった後に From で変換する） | run/try_infer_err_type |
+| §9.2 | `?` で Display を実装するエラーを std.error.Error に変換する（列挙型・構造体・型引数 `E: Display`・クロージャ・`map_err(Error.from_display)`、From を優先、Display も From もない誤り） | run/try_display_to_error、errors/try_display_to_error_ok、errors/try_no_display_to_error |
 | §9.3 | 未使用の Result | conformance/errors/unused_result、let_underscore_ok |
 | §9.5 | パニックとフック | run/panic_hook |
 | §10.2・§10.6 | コンパイル時評価・型の情報 | run/comptime_meta |

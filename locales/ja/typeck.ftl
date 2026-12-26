@@ -46,6 +46,7 @@ typeck-field-twice = フィールド `{ $name }` が複数回指定されてい�
 typeck-missing-fields = `{ $ty }` の初期化にフィールド { $fields } がありません
 typeck-not-iterable = `{ $ty }` は反復子ではなく、`IntoIterator` も実装していません
 typeck-try-convert = `?` はエラー型 `{ $from }` を `{ $to }` に変換できません
+typeck-try-convert.note = `impl From[{ $from }] for { $to }` を書いてください。戻り値のエラー型が `std.error.Error` なら、`{ $from }` に `Display` を実装するだけでも変換できます（§9.2）
     .note = 自動変換するには `From[{ $from }] for { $to }` を実装してください
 typeck-try-wrong-return = `?` は `Result` か `Option` を返す関数の中でのみ使えます（この関数の戻り値は `{ $ty }`）
 typeck-try-on-non-result = `?` は型 `{ $ty }` に使えません

@@ -34,6 +34,17 @@ add an arm for it or use `_ => ...`.
 A type does not implement a required trait. For your own types, `@derive(...)` can implement
 Debug, Clone, Copy, Eq, Ord, Default and Hash automatically.
 
+## E2041
+`?` converts the error type `E` of the expression into the error type `F` of the function's return type with `From`
+(§9.2). Without an implementation of `F: From[E]` it cannot convert. When `F` is `std.error.Error`, an `E` that
+implements `Display` is converted without `From` by `Error.from_display` (the display becomes the message).
+Wrong:
+    struct MyErr {}
+    fn f() -> Result[i32, MyErr] { … }
+    fn g() -> Result[i32, std.error.Error] { let x = f()?; Ok(x) }
+Right:
+    impl std.fmt.Display for MyErr { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("my error") } }
+
 ## E3001
 A moved value was used. Types that are not `Copy` (String, Vec, ...) move on assignment and
 argument passing. Use `.clone()` to copy, or borrow with `&`.

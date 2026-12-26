@@ -1,6 +1,7 @@
 //! アプリケーション向けの汎用エラー型（基本設計書 7.1）
 
 @derive(Clone)
+@lang("Error")
 pub struct Error {
     message: String
 }
@@ -14,6 +15,11 @@ impl Error {
         Error { message: m }
     }
     pub fn message(&self) -> &str { self.message.as_str() }
+    /// `Display` を実装する任意のエラーを、その表示をメッセージとする Error にする。
+    /// `?` で Error を返す関数から抜けるとき、`From` の実装がなければこれで変換する（§9.2）。
+    /// `r.map_err(Error.from_display)` のようにも使える
+    @lang("error_from_display")
+    pub fn from_display[E: std.fmt.Display](e: E) -> Error { Error { message: format("{}", e) } }
 }
 
 impl std.fmt.Debug for Error {

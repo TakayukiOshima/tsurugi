@@ -3432,6 +3432,22 @@ impl<'a> FnCtxt<'a> {
         self.res.for_info.insert(e, ForInfo { into_iter, next: (next, vec![GenericArg::Ty(iter_ty.clone())].into()), iter_ty, item_ty });
     }
 
+    /// `?` の変換の規則（§9.2）：戻り値の誤りの型が `std.error.Error` で、`From` の実装がなく、元の誤りの型が
+    /// `Display` を実装するなら、`Error.from_display` で表示をメッセージとして変換する。Display の義務も登録する
+    fn display_to_error(&mut self, ret_err: &Ty, err: &Ty, span: Span) -> bool {
+        let (Some(errd), Some(disp), Some(_)) = (self.tcx.lang("Error"), self.tcx.lang("Display"), self.tcx.lang("error_from_display")) else { return false };
+        if !matches!(self.shallow(ret_err).kind(), TyKind::Adt(d, _) if *d == errd) {
+            return false;
+        }
+        let trf = TraitRef { def: disp, substs: vec![GenericArg::Ty(err.clone())].into() };
+        let mut probe = self.inf.clone();
+        if !matches!(self.tcx.select(&mut probe, &self.env, &trf), SelectResult::Ok(_)) {
+            return false;
+        }
+        self.register(trf, span);
+        true
+    }
+
     fn check_try(&mut self, e: ExprId, x: ExprId, span: Span) -> Ty {
         let t = self.check_expr(x);
         let s = self.structurally_resolve(&t, self.span(x));
@@ -3463,6 +3479,10 @@ impl<'a> FnCtxt<'a> {
                                     // 決まらなければ後で解く（解けなければ E2020）
                                     self.register(trf.clone(), span);
                                     Some((m, trf.substs))
+                                }
+                                SelectResult::NoImpl if self.display_to_error(&ret_err, &err, span) => {
+                                    let fd = self.tcx.lang_item("error_from_display");
+                                    Some((fd, vec![GenericArg::Ty(err.clone())].into()))
                                 }
                                 SelectResult::NoImpl => {
                                     self.err(
