@@ -5,6 +5,10 @@ pub trait Hash {
     fn hash(&self, h: &mut Hasher)
 }
 
+/// 既定のハッシュ関数（`Hasher` の別名）。`DefaultHasher.new()`・`Default.default()` で作り、`hash` で書き込んで `finish` で値を得る。
+/// 同じ入力には、同じプログラムの中で常に同じ値を返す（鍵は固定）
+pub type DefaultHasher = Hasher
+
 /// SipHash-1-3
 pub struct Hasher {
     v0: u64
@@ -14,6 +18,18 @@ pub struct Hasher {
     tail: u64
     ntail: u32
     length: u64
+}
+
+impl Default for Hasher {
+    fn default() -> Hasher { Hasher.new() }
+}
+impl Clone for Hasher {
+    fn clone(&self) -> Hasher {
+        Hasher { v0: self.v0, v1: self.v1, v2: self.v2, v3: self.v3, tail: self.tail, ntail: self.ntail, length: self.length }
+    }
+}
+impl std.fmt.Debug for Hasher {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("DefaultHasher") }
 }
 
 fn rotl(x: u64, b: u32) -> u64 {
@@ -104,6 +120,15 @@ impl Hasher {
         self.tail = v >> (64u32 - sh)
     }
 
+    pub fn write_u16(&mut self, v: u16) { self.write(&v.to_le_bytes()) }
+    pub fn write_u32(&mut self, v: u32) { self.write(&v.to_le_bytes()) }
+    pub fn write_usize(&mut self, v: usize) { self.write_u64(v as u64) }
+    pub fn write_i8(&mut self, v: i8) { self.write_u8(v as u8) }
+    pub fn write_i16(&mut self, v: i16) { self.write_u16(v as u16) }
+    pub fn write_i32(&mut self, v: i32) { self.write_u32(v as u32) }
+    pub fn write_i64(&mut self, v: i64) { self.write_u64(v as u64) }
+    pub fn write_isize(&mut self, v: isize) { self.write_u64(v as u64) }
+    pub fn write_str(&mut self, s: &str) { self.write(s.as_bytes()); self.write_u8(255u8) }
     pub fn finish(&self) -> u64 {
         let mut s = Hasher { v0: self.v0, v1: self.v1, v2: self.v2, v3: self.v3, tail: 0, ntail: 0, length: 0 }
         let b = ((self.length & 255) << 56) | self.tail

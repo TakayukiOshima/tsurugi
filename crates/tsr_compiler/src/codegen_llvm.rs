@@ -490,7 +490,7 @@ impl<'a> LlvmGen<'a> {
                         code.push_str(&blocks);
                         code.push_str("done:\n");
                     }
-                    Variants::NullPtr { dataful, ptr_offset, dataful_offsets, .. } => {
+                    Variants::NullPtr { dataful, ptr_offset, ptr_size, dataful_offsets, .. } => {
                         // ポインタが null でなければ、データを持つバリアントのフィールドを drop する
                         let mut body = String::new();
                         for (fi, f) in a.variants[*dataful as usize].fields.iter().enumerate() {
@@ -507,9 +507,10 @@ impl<'a> LlvmGen<'a> {
                             let pp = tmp();
                             let _ = writeln!(code, "  {} = getelementptr inbounds i8, ptr %p, i64 {}", pp, ptr_offset);
                             let pv = tmp();
-                            let _ = writeln!(code, "  {} = load ptr, ptr {}", pv, pp);
+                            let np = Prim::niche(*ptr_size);
+                            let _ = writeln!(code, "  {} = load {}, ptr {}", pv, np.llvm(), pp);
                             let c = tmp();
-                            let _ = writeln!(code, "  {} = icmp ne ptr {}, null", c, pv);
+                            let _ = writeln!(code, "  {} = icmp ne {} {}, {}", c, np.llvm(), pv, if np == Prim::Ptr { "null" } else { "0" });
                             let _ = writeln!(code, "  br i1 {}, label %some, label %done", c);
                             let _ = writeln!(code, "some:\n{}  br label %done", body);
                             code.push_str("done:\n");
@@ -1292,11 +1293,12 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     t
                 }
             }
-            Variants::NullPtr { dataful, null_variant, ptr_offset, .. } => {
+            Variants::NullPtr { dataful, null_variant, ptr_offset, ptr_size, .. } => {
                 let pp = self.gep(&r.ptr, *ptr_offset);
-                let v = self.load(Prim::Ptr, &pp);
+                let np = Prim::niche(*ptr_size);
+                let v = self.load(np, &pp);
                 let c = self.tmp();
-                self.emit(&format!("{} = icmp eq ptr {}, null", c, v));
+                self.emit(&format!("{} = icmp eq {} {}, {}", c, np.llvm(), v, if np == Prim::Ptr { "null" } else { "0" }));
                 let t = self.tmp();
                 self.emit(&format!("{} = select i1 {}, i32 {}, i32 {}", t, c, null_variant, dataful));
                 t
@@ -1769,10 +1771,11 @@ impl<'g, 'a> FnCx<'g, 'a> {
                         let tp = self.gep(&dst.ptr, *tag_offset);
                         self.store(*tag, &tag_val.to_string(), &tp);
                     }
-                    Variants::NullPtr { null_variant, ptr_offset, .. } => {
+                    Variants::NullPtr { null_variant, ptr_offset, ptr_size, .. } => {
                         if *vi == *null_variant {
                             let pp = self.gep(&dst.ptr, *ptr_offset);
-                            self.store(Prim::Ptr, "null", &pp);
+                            let np = Prim::niche(*ptr_size);
+                            self.store(np, if np == Prim::Ptr { "null" } else { "0" }, &pp);
                         }
                     }
                     Variants::Single => {}

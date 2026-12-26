@@ -1,0 +1,15 @@
+// expect: error E3003
+// into() は実装の境界 U: From[T] をたどって、From の実装が結び付けるライフタイムを守る
+struct Wrap['a] { s: &'a []i32 }
+impl['a] From[&'a []i32] for Wrap['a] {
+    fn from(s: &'a []i32) -> Wrap['a] { Wrap { s: s } }
+}
+fn main() {
+    let w2: Wrap
+    {
+        let tmp = vec_of()
+        w2 = tmp.as_slice().into()
+    }
+    println("{:?}", w2.s)
+}
+fn vec_of() -> Vec[i32] { let mut v = Vec.new(); v.push(1); v }

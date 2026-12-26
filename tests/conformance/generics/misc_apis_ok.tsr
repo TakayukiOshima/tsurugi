@@ -1,0 +1,23 @@
+// expect: ok
+// Cow を返す関数・BufRead を受け取る汎用関数・NonZero の Option・Wrapping の合計・実装の見出しが結び付けるライフタイム
+use std.borrow.Cow
+use std.io.{BufRead, BufReader}
+use std.num.{NonZeroUsize, Wrapping}
+use std.hash.{DefaultHasher, Hash}
+fn normalize['a](s: &'a str) -> Cow['a, str] {
+    if s.contains(" ") { Cow.Owned(s.replace(" ", "_")) } else { Cow.Borrowed(s) }
+}
+fn count_lines[B: BufRead](b: B) -> usize { b.lines().count() }
+fn digest[T: Hash](v: &T) -> u64 { let mut h = DefaultHasher.new(); v.hash(&mut h); h.finish() }
+fn main() {
+    let text = String.from("a b")
+    let c: Cow[str] = Cow.from(text.as_str())
+    let n = normalize(&c)
+    let _ = n.len() + count_lines(BufReader.new("x\ny".as_bytes()))
+    let cap: Option[NonZeroUsize] = NonZeroUsize.new(4)
+    let s: Wrapping[u32] = [Wrapping(1u32), Wrapping(u32.MAX)].iter().copied().sum()
+    let _ = (cap, s, digest(&"k"))
+    let mut keys = vec_of()
+    keys.sort_by_cached_key(|k| k.len())
+}
+fn vec_of() -> Vec[String] { let mut v = Vec.new(); v.push(String.from("bb")); v }

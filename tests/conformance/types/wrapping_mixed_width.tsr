@@ -1,0 +1,6 @@
+// expect: error E2001
+// Wrapping の演算は同じ幅の整数どうしに限る
+use std.num.Wrapping
+fn main() {
+    let x = Wrapping(1u8) + Wrapping(1u16)
+}

@@ -277,6 +277,33 @@ const uint8_t *tsr_argv(size_t i, size_t *len) {
 struct env_entry { struct env_entry *next; char *name; char *value; size_t len; };
 static struct env_entry *g_env;
 
+/* i 番目の環境変数 "名前=値"（なければ NULL）。i == 0 のときに環境の写しを UTF-8 で作り直す（写しは解放しない） */
+static char **g_envv;
+static size_t g_envc;
+const uint8_t *tsr_env_at(size_t i, size_t *out_len) {
+    AcquireSRWLockExclusive(&g_lock);
+    if (i == 0 || !g_envv) {
+        wchar_t *cur = GetEnvironmentStringsW();
+        size_t n = 0;
+        for (wchar_t *p = cur; p && *p; p += wcslen(p) + 1) if (*p != L'=') n++;
+        char **v = calloc(n + 1, sizeof(char *));
+        size_t k = 0;
+        for (wchar_t *p = cur; v && p && *p; p += wcslen(p) + 1) {
+            if (*p == L'=') continue; /* "=C:=C:\..." のような隠れた項目は除く */
+            size_t l = 0;
+            v[k++] = narrow(p, &l);
+        }
+        if (cur) FreeEnvironmentStringsW(cur);
+        g_envv = v;
+        g_envc = v ? k : 0;
+    }
+    const char *r = i < g_envc ? g_envv[i] : NULL;
+    ReleaseSRWLockExclusive(&g_lock);
+    if (!r) return NULL;
+    *out_len = strlen(r);
+    return (const uint8_t *)r;
+}
+
 const uint8_t *tsr_getenv(const uint8_t *name, size_t name_len, size_t *out_len) {
     wchar_t *wn = wide(name, name_len);
     if (!wn) return NULL;
@@ -444,6 +471,7 @@ static HANDLE file_of(int32_t fd) {
 /* mode 0=読込み、1=読み書き（なければ作る） */
 int32_t tsr_file_open(const uint8_t *path, size_t path_len, int32_t mode) {
     HANDLE h = mode == 0 ? open_path(path, path_len, GENERIC_READ, OPEN_EXISTING)
+             : mode == 2 ? open_path(path, path_len, GENERIC_READ | GENERIC_WRITE, CREATE_ALWAYS)
                          : open_path(path, path_len, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS);
     if (h == INVALID_HANDLE_VALUE) return -1;
     AcquireSRWLockExclusive(&g_lock);

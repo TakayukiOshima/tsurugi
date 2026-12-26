@@ -261,6 +261,14 @@ const uint8_t *tsr_getenv(const uint8_t *name, size_t name_len, size_t *out_len)
     return (const uint8_t *)v;
 }
 
+/* i 番目の環境変数 "名前=値"（なければ NULL） */
+const uint8_t *tsr_env_at(size_t i, size_t *out_len) {
+    for (size_t k = 0; environ && environ[k]; k++) {
+        if (k == i) { *out_len = strlen(environ[k]); return (const uint8_t *)environ[k]; }
+    }
+    return NULL;
+}
+
 uint8_t *tsr_read_file(const uint8_t *path, size_t path_len, size_t *out_len) {
     char p[4096];
     if (path_len >= sizeof p) return NULL;
@@ -370,6 +378,8 @@ int32_t tsr_write_file_private(const uint8_t *path, size_t path_len, const uint8
 int32_t tsr_file_open(const uint8_t *path, size_t path_len, int32_t mode) {
     char p[4096];
     if (path_cstr(p, sizeof p, path, path_len)) return -1;
+    /* 0: 読込み、1: 読み書き（なければ作る）、2: 書込み（なければ作り、あれば空にする） */
+    if (mode == 2) return open(p, O_RDWR | O_CREAT | O_TRUNC, 0644);
     return mode == 0 ? open(p, O_RDONLY) : open(p, O_RDWR | O_CREAT, 0600);
 }
 

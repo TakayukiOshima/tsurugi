@@ -1,0 +1,15 @@
+4 2147483647 -128 2
+255 -128
+12 None Some(144) 2
+4 8
+None Some(7) 7
+Err(Zero) Ok(-5) number would be zero for non-zero type
+44
+1 4 32 32
+[None, Some(1), Some(2), Some(3), Some(4)]
+id 300 1
+none
+s1 s2 s3 total=6
+-9 None
+Some(5) 5
+[exit 0]

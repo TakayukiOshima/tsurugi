@@ -147,7 +147,7 @@ impl DebugInfo {
         }
         let disc: Option<(u64, u64, Vec<(usize, u64)>)> = match vars {
             Variants::Tagged { tag, tag_offset, .. } => Some((tag.size() * 8, *tag_offset * 8, (0..vnames.len()).map(|v| (v, tag_bits_value(adt.discr_value(v as u32), tag.size()))).collect())),
-            Variants::NullPtr { null_variant, ptr_offset, .. } => Some((64, *ptr_offset * 8, vec![(*null_variant as usize, 0)])),
+            Variants::NullPtr { null_variant, ptr_offset, ptr_size, .. } => Some((*ptr_size * 8, *ptr_offset * 8, vec![(*null_variant as usize, 0)])),
             Variants::Single => None,
         };
         if let Some((dbits, doff, vals)) = disc {
@@ -301,9 +301,10 @@ impl DebugInfo {
                         ));
                         (Some(m), (0..adt.variants.len()).map(|v| Some(tag_bits_value(adt.discr_value(v as u32), tag.size()) as u128)).collect())
                     }
-                    Variants::NullPtr { dataful, null_variant, ptr_offset, .. } => {
-                        let tb = self.basic("u64", 64, "DW_ATE_unsigned");
-                        let m = self.add(format!("!DIDerivedType(tag: DW_TAG_member, scope: !{}, baseType: !{}, size: 64, offset: {}, flags: DIFlagArtificial)", id, tb, ptr_offset * 8));
+                    Variants::NullPtr { dataful, null_variant, ptr_offset, ptr_size, .. } => {
+                        let bits = ptr_size * 8;
+                        let tb = self.basic(&format!("u{}", bits), bits, "DW_ATE_unsigned");
+                        let m = self.add(format!("!DIDerivedType(tag: DW_TAG_member, scope: !{}, baseType: !{}, size: {}, offset: {}, flags: DIFlagArtificial)", id, tb, bits, ptr_offset * 8));
                         let vals = (0..adt.variants.len())
                             .map(|v| if v as u32 == *null_variant { Some(0) } else if v as u32 == *dataful { None } else { Some(u128::MAX) })
                             .collect();

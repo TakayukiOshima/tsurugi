@@ -45,3 +45,103 @@ impl[T] Borrow[T] for std.rc.Rc[T] {
 impl[T] Borrow[T] for std.sync.Arc[T] {
     fn as_borrowed(&self) -> &T { &**self }
 }
+
+// ---- ToOwned・Cow（§13.10c） ----
+
+/// 借用した形から所有する値を作る（str → String、[]T → Vec[T]、Clone な T → T）
+pub trait ToOwned {
+    type Owned: Borrow[Self]
+    fn to_owned(&self) -> Self.Owned
+}
+
+impl[T: Clone] ToOwned for T {
+    type Owned = T
+    fn to_owned(&self) -> T { self.clone() }
+}
+
+impl ToOwned for str {
+    type Owned = String
+    fn to_owned(&self) -> String { String.from(self) }
+}
+
+impl[T: Clone] ToOwned for []T {
+    type Owned = Vec[T]
+    fn to_owned(&self) -> Vec[T] { self.to_vec() }
+}
+
+/// 借用した値か所有する値のどちらか（clone-on-write）。変更が要るときだけ写しを作る。
+/// `Deref` で `&B` として読める
+pub enum Cow['a, B: ToOwned] {
+    Borrowed(&'a B)
+    Owned(B.Owned)
+}
+
+impl['a, B: ToOwned] Cow['a, B] {
+    pub fn is_borrowed(&self) -> bool { match self { Cow.Borrowed(_) => true, Cow.Owned(_) => false } }
+    pub fn is_owned(&self) -> bool { !self.is_borrowed() }
+    /// 所有する値にする（借用していれば写しを作る）
+    pub fn into_owned(self) -> B.Owned {
+        match self {
+            Cow.Borrowed(b) => b.to_owned()
+            Cow.Owned(o) => o
+        }
+    }
+    /// 所有する値への可変参照（借用していれば、先に写しを作って Owned に切り替える）
+    pub fn to_mut(&mut self) -> &mut B.Owned {
+        if let Cow.Borrowed(b) = self {
+            let b: &B = *b
+            *self = Cow.Owned(b.to_owned())
+        }
+        match self {
+            Cow.Owned(o) => o
+            Cow.Borrowed(_) => panic("unreachable")
+        }
+    }
+}
+
+impl['a, B: ToOwned] std.ops.Deref for Cow['a, B] {
+    type Target = B
+    fn deref(&self) -> &B {
+        match self {
+            Cow.Borrowed(b) => *b
+            Cow.Owned(o) => o.as_borrowed()
+        }
+    }
+}
+
+impl['a, B: ToOwned] Clone for Cow['a, B] {
+    fn clone(&self) -> Cow['a, B] {
+        match self {
+            Cow.Borrowed(b) => Cow.Borrowed(*b)
+            Cow.Owned(o) => Cow.Owned(o.as_borrowed().to_owned())
+        }
+    }
+}
+
+impl['a, B: ToOwned + Eq] Eq for Cow['a, B] {
+    fn eq(&self, other: &Cow['a, B]) -> bool { **self == **other }
+}
+
+impl['a, B: ToOwned + std.fmt.Debug] std.fmt.Debug for Cow['a, B] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { (**self).fmt(f) }
+}
+
+impl['a, B: ToOwned + std.fmt.Display] std.fmt.Display for Cow['a, B] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { (**self).fmt(f) }
+}
+
+impl['a] From[&'a str] for Cow['a, str] {
+    fn from(s: &'a str) -> Cow['a, str] { Cow.Borrowed(s) }
+}
+impl['a] From[String] for Cow['a, str] {
+    fn from(s: String) -> Cow['a, str] { Cow.Owned(s) }
+}
+impl['a, T: Clone] From[&'a []T] for Cow['a, []T] {
+    fn from(s: &'a []T) -> Cow['a, []T] { Cow.Borrowed(s) }
+}
+impl['a, T: Clone] From[Vec[T]] for Cow['a, []T] {
+    fn from(v: Vec[T]) -> Cow['a, []T] { Cow.Owned(v) }
+}
+impl['a] From[Cow['a, str]] for String {
+    fn from(c: Cow['a, str]) -> String { c.into_owned() }
+}

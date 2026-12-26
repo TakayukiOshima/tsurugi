@@ -1,0 +1,11 @@
+// expect: error E3003
+// Cow.Borrowed の参照は借用元より長く生きられない
+use std.borrow.Cow
+fn main() {
+    let c: Cow[str]
+    {
+        let s = String.from("tmp")
+        c = Cow.Borrowed(s.as_str())
+    }
+    println("{}", c)
+}

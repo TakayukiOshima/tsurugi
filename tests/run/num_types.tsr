@@ -1,0 +1,43 @@
+// §13.8b：Wrapping・Saturating・NonZero と、Option[NonZero] の 0 を使った表現（§15.1.4）
+use std.num.{Wrapping, Saturating, NonZero, NonZeroU8, NonZeroU16, NonZeroU32, NonZeroI8, NonZeroI64, NonZeroU64, NonZeroU128}
+use std.mem
+fn main() {
+    let a = Wrapping(250u8) + Wrapping(10u8)
+    let mut b = Wrapping(i32.MIN)
+    b -= Wrapping(1)
+    println("{} {} {:?} {}", a, b, -Wrapping(i8.MIN), Wrapping(1u32) << 33)
+    println("{} {}", Saturating(250u8) + Saturating(10u8), Saturating(-100i8) * Saturating(2i8))
+    let n = NonZeroU32.new(12).unwrap()
+    println("{} {:?} {:?} {}", n, NonZero[u32].new(0), n.checked_mul(n), n.trailing_zeros())
+    println("{} {}", mem.size_of[Option[NonZeroU32]](), mem.size_of[Option[NonZeroU64]]())
+    let o: Option[NonZeroU32] = None
+    let p: Option[NonZeroU32] = NonZeroU32.new(7)
+    println("{:?} {:?} {}", o, p, u32.from(p.unwrap()))
+    let parsed: Result[NonZeroI8, std.str.ParseIntError] = "0".parse()
+    let neg: Result[NonZeroI8, std.str.ParseIntError] = "-5".parse()
+    println("{:?} {:?} {}", parsed, neg, parsed.unwrap_err())
+    let total: Wrapping[u8] = [Wrapping(200u8), Wrapping(100u8)].iter().copied().sum()
+    println("{}", total)
+    niche()
+}
+struct Id { n: NonZeroU16, tag: u8 }
+fn pick(v: u32) -> Option[NonZeroU32] { NonZeroU32.new(v) }
+fn niche() {
+    println("{} {} {} {}", mem.size_of[Option[NonZeroU8]](), mem.size_of[Option[Id]](), mem.size_of[Option[(NonZeroU32, String)]](), mem.size_of[Option[NonZeroU128]]())
+    let mut v: Vec[Option[NonZeroU8]] = Vec.new()
+    for i in 0..5u8 { v.push(NonZeroU8.new(i)) }
+    println("{:?}", v)
+    let ids = [Some(Id { n: NonZeroU16.new(300).unwrap(), tag: 1 }), None]
+    for x in ids.iter() {
+        match x { Some(id) => println("id {} {}", id.n, id.tag), None => println("none") }
+    }
+    let mut owned: Vec[Option[(NonZeroU32, String)]] = Vec.new()
+    for i in 0..4u32 { owned.push(match pick(i) { Some(n) => Some((n, format("s{}", i))), None => None }) }
+    let mut total = 0u32
+    for o in owned.iter() { if let Some((n, s)) = o { total += n.get(); print("{} ", s) } }
+    println("total={}", total)
+    let mut slot: Option[NonZeroI64] = NonZeroI64.new(-9)
+    if let Some(x) = slot.take() { println("{} {:?}", x, slot) }
+    slot = NonZeroI64.new(5)
+    println("{:?} {}", slot, slot.map_or(0, |x| x.get()))
+}

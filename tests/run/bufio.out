@@ -1,0 +1,9 @@
+[alpha][beta][gamma]
+2 [97, 44] [98]
+[[98, 98], [], [99, 99, 99]]
+xyz 8192
+buffered=5 inner=0
+buffered=7 inner=5
+hello world!0123456789!
+"x\n" 4
+[exit 0]

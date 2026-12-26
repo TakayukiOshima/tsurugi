@@ -363,6 +363,8 @@ pub enum Ordering
 
 **`impl Ordering`**
 
+- `pub fn then(self, other: Ordering) -> Ordering` — 自分が Equal なら other、そうでなければ自分（辞書式の比較をつなぐ：`a.x.cmp(&b.x).then(a.y.cmp(&b.y))`）
+- `pub fn then_with[F: FnOnce() -> Ordering](self, f: F) -> Ordering` — 自分が Equal のときだけ f を呼んでその結果を返す
 - `pub fn reverse(self) -> Ordering`
 - `pub fn is_lt(self) -> bool`
 - `pub fn is_le(self) -> bool`
@@ -2057,9 +2059,26 @@ pub trait Hash
 - `fn hash(&self, h: &mut Hasher)`
 
 ```tsurugi
+pub type DefaultHasher = Hasher
+```
+既定のハッシュ関数（`Hasher` の別名）。`DefaultHasher.new()`・`Default.default()` で作り、`hash` で書き込んで `finish` で値を得る。 同じ入力には、同じプログラムの中で常に同じ値を返す（鍵は固定）
+
+```tsurugi
 pub struct Hasher
 ```
 SipHash-1-3
+
+**`impl Default for Hasher`**
+
+- `fn default() -> Hasher`
+
+**`impl Clone for Hasher`**
+
+- `fn clone(&self) -> Hasher`
+
+**`impl std.fmt.Debug for Hasher`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 **`impl Hasher`**
 
@@ -2070,6 +2089,15 @@ SipHash-1-3
 - `pub fn write_u8(&mut self, b: u8)`
 - `pub fn write(&mut self, bytes: &[]u8)`
 - `pub fn write_u64(&mut self, v: u64)` — 8 バイト（リトルエンディアン）を書く。端数があれば、それとつないだ 8 バイトを処理して残りを端数にする
+- `pub fn write_u16(&mut self, v: u16)`
+- `pub fn write_u32(&mut self, v: u32)`
+- `pub fn write_usize(&mut self, v: usize)`
+- `pub fn write_i8(&mut self, v: i8)`
+- `pub fn write_i16(&mut self, v: i16)`
+- `pub fn write_i32(&mut self, v: i32)`
+- `pub fn write_i64(&mut self, v: i64)`
+- `pub fn write_isize(&mut self, v: isize)`
+- `pub fn write_str(&mut self, s: &str)`
 - `pub fn finish(&self) -> u64`
 
 ```tsurugi
@@ -2238,6 +2266,7 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 **`impl[T] []T`**
 
 - `pub fn sort_unstable_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, mut cmp: F)` — 比較関数で並べ替える（不安定）。作業領域を確保しない内省ソート（クイックソートの再帰が深くなればヒープソート、 短い区間は挿入ソート）で、最悪でも O(n log n)。要素は交換だけで動かすので、cmp がパニックしても要素は失われない
+- `pub fn sort_by_cached_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F)` — キーによる並べ替え（安定）。key は各要素について1回だけ呼ぶ（キーを作るのが高くつくとき、sort_by_key より速い）
 - `pub fn sort_unstable_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F)` — キーによる並べ替え（不安定）
 - `@track_caller pub fn rotate_left(&mut self, mid: usize)` — 先頭の mid 個を末尾へ回す（`[a, b, c, d].rotate_left(1)` は `[b, c, d, a]`）。mid が長さを超えるとパニック
 - `@track_caller pub fn rotate_right(&mut self, k: usize)` — 末尾の k 個を先頭へ回す（`[a, b, c, d].rotate_right(1)` は `[d, a, b, c]`）。k が長さを超えるとパニック
@@ -3253,6 +3282,7 @@ pub struct Vec[T]
 - `@track_caller pub fn splice[R: std.ops.RangeBounds[usize], I: std.iter.IntoIterator[Item = T]](&mut self, r: R, replace_with: I) -> Splice[T]` — 範囲 r の要素を取り除いて replace_with の要素に置き換え、取り除いた要素を先頭から値で返す反復子 `Splice` にする。 置き換えは呼んだ時点で終わり、反復子は元の Vec を借りない。範囲が長さを超えるとパニック
 - `pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, cmp: F)` — 比較関数で並べ替える（安定）
 - `pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F)`
+- `pub fn sort_by_cached_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F)`
 
 **`impl[T: std.clone.Clone] Vec[T]`**
 
@@ -5191,6 +5221,21 @@ pub fn args() -> Vec[String]
 pub fn var(name: &str) -> Option[String]
 ```
 
+```tsurugi
+pub fn vars() -> Vars
+```
+すべての環境変数の (名前, 値) の組（呼んだ時点の写し）。名前・値が UTF-8 でない項目は置き換え文字で表す
+
+```tsurugi
+pub struct Vars
+```
+`vars()` が返す反復子
+
+**`impl Iterator for Vars`**
+
+- `type Item = (String, String)`
+- `fn next(&mut self) -> Option[(String, String)]`
+
 ## `std.fs`
 
 ファイル入出力（v0.1 は全体の読み書きと、ディレクトリ・ファイルの基本操作）。 パスは `AsRef[Path]` を実装する値（`&str`・`String`・`Path`・`PathBuf` とその参照）で渡す（§13.9.3）
@@ -5280,10 +5325,22 @@ pub struct File
 
 - `pub fn open[P: AsRef[Path]](path: P) -> Result[File, IoError]` — 読込み用に開く
 - `pub fn open_rw[P: AsRef[Path]](path: P) -> Result[File, IoError]` — 読み書き用に開く（なければ所有者だけが読み書きできる権限で作る）
+- `pub fn create[P: AsRef[Path]](path: P) -> Result[File, IoError]` — 書込み用に作る（あれば中身を空にする）。`io.Write` で先頭から順に書く
+- `pub fn stream_position(&self) -> u64` — `io.Read`・`io.Write` で次に読み書きする位置
+- `pub fn seek_to(&mut self, pos: u64)` — `io.Read`・`io.Write` で次に読み書きする位置を変える
 - `pub fn len(&self) -> Result[u64, IoError]`
 - `pub fn read_at(&self, off: u64, len: usize) -> Result[Vec[u8], IoError]` — off から最大 len バイトを読む（ファイルの終わりでは短くなる）
 - `pub fn write_at(&self, off: u64, data: &[]u8) -> Result[(), IoError]`
 - `pub fn sync(&self) -> Result[(), IoError]`
+
+**`impl std.io.Read for File`**
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, std.io.Error]`
+
+**`impl std.io.Write for File`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, std.io.Error]`
+- `fn flush(&mut self) -> Result[(), std.io.Error]`
 
 **`impl std.ops.Drop for File`**
 
@@ -6155,6 +6212,11 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn checked_rem(self, rhs: i32) -> Option[i32]`
 - `pub fn checked_neg(self) -> Option[i32]`
 - `pub fn wrapping_neg(self) -> i32`
+- `pub fn saturating_mul(self, other: i32) -> i32` — 積。あふれれば最大値・最小値に張り付く
+- `pub fn saturating_neg(self) -> i32` — 符号を反転する。あふれれば張り付く（符号なしでは 0）
+- `pub fn checked_abs(self) -> Option[i32]` — 絶対値。MIN ではあふれるので None
+- `pub fn wrapping_abs(self) -> i32` — 絶対値。MIN は MIN のまま（折り返す）
+- `pub fn saturating_abs(self) -> i32` — 絶対値。MIN は MAX に張り付く
 - `pub fn ilog2(self) -> u32` — 2 を底とする対数の整数部分（0 以下ならパニック）
 - `pub fn ilog10(self) -> u32` — 10 を底とする対数の整数部分（0 以下ならパニック）
 - `pub fn isqrt(self) -> i32` — 平方根の整数部分（負ならパニック）
@@ -7103,6 +7165,82 @@ pub trait Borrow[Q]
 
 - `fn as_borrowed(&self) -> &T`
 
+```tsurugi
+pub trait ToOwned
+```
+借用した形から所有する値を作る（str → String、[]T → Vec[T]、Clone な T → T）
+
+- `type Owned: Borrow[Self]`
+- `fn to_owned(&self) -> Self.Owned`
+
+**`impl[T: Clone] ToOwned for T`**
+
+- `type Owned = T`
+- `fn to_owned(&self) -> T`
+
+**`impl ToOwned for str`**
+
+- `type Owned = String`
+- `fn to_owned(&self) -> String`
+
+**`impl[T: Clone] ToOwned for []T`**
+
+- `type Owned = Vec[T]`
+- `fn to_owned(&self) -> Vec[T]`
+
+```tsurugi
+pub enum Cow['a, B: ToOwned]
+```
+借用した値か所有する値のどちらか（clone-on-write）。変更が要るときだけ写しを作る。 `Deref` で `&B` として読める
+
+**`impl['a, B: ToOwned] Cow['a, B]`**
+
+- `pub fn is_borrowed(&self) -> bool`
+- `pub fn is_owned(&self) -> bool`
+- `pub fn into_owned(self) -> B.Owned` — 所有する値にする（借用していれば写しを作る）
+- `pub fn to_mut(&mut self) -> &mut B.Owned` — 所有する値への可変参照（借用していれば、先に写しを作って Owned に切り替える）
+
+**`impl['a, B: ToOwned] std.ops.Deref for Cow['a, B]`**
+
+- `type Target = B`
+- `fn deref(&self) -> &B`
+
+**`impl['a, B: ToOwned] Clone for Cow['a, B]`**
+
+- `fn clone(&self) -> Cow['a, B]`
+
+**`impl['a, B: ToOwned + Eq] Eq for Cow['a, B]`**
+
+- `fn eq(&self, other: &Cow['a, B]) -> bool`
+
+**`impl['a, B: ToOwned + std.fmt.Debug] std.fmt.Debug for Cow['a, B]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['a, B: ToOwned + std.fmt.Display] std.fmt.Display for Cow['a, B]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['a] From[&'a str] for Cow['a, str]`**
+
+- `fn from(s: &'a str) -> Cow['a, str]`
+
+**`impl['a] From[String] for Cow['a, str]`**
+
+- `fn from(s: String) -> Cow['a, str]`
+
+**`impl['a, T: Clone] From[&'a []T] for Cow['a, []T]`**
+
+- `fn from(s: &'a []T) -> Cow['a, []T]`
+
+**`impl['a, T: Clone] From[Vec[T]] for Cow['a, []T]`**
+
+- `fn from(v: Vec[T]) -> Cow['a, []T]`
+
+**`impl['a] From[Cow['a, str]] for String`**
+
+- `fn from(c: Cow['a, str]) -> String`
+
 ## `std.io`
 
 標準入出力（§13.9.1）：標準入力の読込み（`stdin()`・`read_line()`・`lines()`）、 標準出力・標準エラー出力への書込み（`stdout()`・`stderr()`）、読み書きのトレイト `Read`・`Write`
@@ -7151,6 +7289,15 @@ pub trait Write
 **`impl['a] Read for &'a []u8`**
 
 - `fn read(&mut self, buf: &mut []u8) -> Result[usize, Error]`
+
+**`impl['a, R: Read] Read for &'a mut R`**
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, Error]`
+
+**`impl['a, W: Write] Write for &'a mut W`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+- `fn flush(&mut self) -> Result[(), Error]`
 
 **`impl Write for Vec[u8]`**
 
@@ -7227,6 +7374,98 @@ pub fn stderr() -> Stderr
 **`impl Write for Stderr`**
 
 - `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+
+```tsurugi
+pub trait BufRead: Read
+```
+内部にバッファを持つ読み手。行ごと・区切りのバイトごとに読める
+
+- `fn fill_buf(&mut self) -> Result[&[]u8, Error]` — バッファの中のまだ読んでいない部分（空ならバッファを満たしてから返す。空のままなら終わり）
+- `fn consume(&mut self, n: usize)` — fill_buf が返したうち、先頭の n バイトを読んだことにする
+- `fn has_data_left(&mut self) -> Result[bool, Error]` — まだ読むものがあるか
+- `fn read_until(&mut self, byte: u8, out: &mut Vec[u8]) -> Result[usize, Error]` — byte（を含む）まで、または終わりまで読んで out に足す。読んだバイト数を返す（0 なら終わり）
+- `fn read_line(&mut self, out: &mut String) -> Result[usize, Error]` — 改行（を含む）まで読んで out に足す。読んだバイト数を返す（0 なら終わり）。正しい UTF-8 でなければ InvalidData
+- `fn lines(self) -> BufLines[Self]` — 行の反復子（末尾の改行 `\n`・`\r\n` を除く）
+- `fn split(self, byte: u8) -> Split[Self]` — byte で区切った部分の反復子（区切りのバイトを除く）
+
+```tsurugi
+pub struct BufLines[B]
+```
+`BufRead.lines` の反復子。誤りがあればそれを返して終わる
+
+**`impl[B: BufRead] Iterator for BufLines[B]`**
+
+- `type Item = Result[String, Error]`
+- `fn next(&mut self) -> Option[Result[String, Error]]`
+
+```tsurugi
+pub struct Split[B]
+```
+`BufRead.split` の反復子
+
+**`impl[B: BufRead] Iterator for Split[B]`**
+
+- `type Item = Result[Vec[u8], Error]`
+- `fn next(&mut self) -> Option[Result[Vec[u8], Error]]`
+
+**`impl['a, B: BufRead] BufRead for &'a mut B`**
+
+- `fn fill_buf(&mut self) -> Result[&[]u8, Error]`
+- `fn consume(&mut self, n: usize)`
+
+**`impl['a] BufRead for &'a []u8`**
+
+- `fn fill_buf(&mut self) -> Result[&[]u8, Error]`
+- `fn consume(&mut self, n: usize)`
+
+```tsurugi
+pub struct BufReader[R]
+```
+読み手 R の前にバッファを置き、小さな読込みをまとめる。`BufRead` で行ごとに読める
+
+**`impl[R: Read] BufReader[R]`**
+
+- `pub fn new(inner: R) -> BufReader[R]` — 8 KiB のバッファで包む
+- `pub fn with_capacity(cap: usize, inner: R) -> BufReader[R]` — cap バイトのバッファで包む（cap が 0 なら 1）
+- `pub fn get_ref(&self) -> &R`
+- `pub fn get_mut(&mut self) -> &mut R` — 中の読み手への可変参照（直接読むと、バッファの中身と順序が食い違う）
+- `pub fn into_inner(self) -> R` — 中の読み手を返す（バッファに残っていたデータは捨てる）
+- `pub fn buffer(&self) -> &[]u8` — バッファの中のまだ読んでいない部分
+- `pub fn capacity(&self) -> usize`
+
+**`impl[R: Read] Read for BufReader[R]`**
+
+- `fn read(&mut self, out: &mut []u8) -> Result[usize, Error]`
+
+**`impl[R: Read] BufRead for BufReader[R]`**
+
+- `fn fill_buf(&mut self) -> Result[&[]u8, Error]`
+- `fn consume(&mut self, n: usize)`
+
+```tsurugi
+pub struct BufWriter[W: Write]
+```
+書き手 W の前にバッファを置き、小さな書込みをまとめる。drop・`flush`・`into_inner` のときに残りを書く （drop のときの書込みの誤りは無視されるので、確かめるには `flush` を呼ぶ）
+
+**`impl[W: Write] BufWriter[W]`**
+
+- `pub fn new(inner: W) -> BufWriter[W]` — 8 KiB のバッファで包む
+- `pub fn with_capacity(cap: usize, inner: W) -> BufWriter[W]` — cap バイトのバッファで包む
+- `pub fn get_ref(&self) -> &W`
+- `pub fn get_mut(&mut self) -> &mut W` — 中の書き手への可変参照（直接書くと、バッファの中身と順序が食い違う）
+- `pub fn buffer(&self) -> &[]u8` — バッファの中のまだ書いていない部分
+- `pub fn capacity(&self) -> usize`
+- `pub fn into_inner(mut self) -> Result[W, Error]` — 残りを書いてから中の書き手を返す
+- `fn flush_buf(&mut self) -> Result[(), Error]`
+
+**`impl[W: Write] Write for BufWriter[W]`**
+
+- `fn write(&mut self, data: &[]u8) -> Result[usize, Error]`
+- `fn flush(&mut self) -> Result[(), Error]`
+
+**`impl[W: Write] Drop for BufWriter[W]`**
+
+- `fn drop(&mut self)`
 
 ## `std.math`
 
@@ -7406,6 +7645,1447 @@ pub fn f32_to_bits(x: f32) -> u32
 ```tsurugi
 pub fn f32_from_bits(b: u32) -> f32
 ```
+
+## `std.num`
+
+数値の補助型（§13.8b）。このファイルは scripts/gen_num.py が生成する  - `Wrapping[T]`：演算があふれると折り返す整数（`Wrapping(250u8) + Wrapping(10u8) == Wrapping(4u8)`） - `Saturating[T]`：演算があふれると最大値・最小値に張り付く整数 - `NonZero[T]`（`NonZeroU32` など）：0 でないことが型で保証された整数。 `Option[NonZeroU32]` は 0 を `None` に使うので、`u32` と同じ大きさになる（§15.1.4）
+
+```tsurugi
+pub struct Wrapping[T](pub T)
+```
+演算があふれると折り返す整数。中身は `.0` で読み書きできる
+
+```tsurugi
+pub struct Saturating[T](pub T)
+```
+演算があふれると最大値・最小値に張り付く整数。中身は `.0` で読み書きできる
+
+```tsurugi
+pub struct NonZero[T]
+```
+0 でない整数。`NonZero[u32].new(v)`（または `NonZeroU32.new(v)`）で作り、`get()` で値を得る
+
+```tsurugi
+pub type NonZeroU8 = NonZero[u8]
+```
+
+```tsurugi
+pub type NonZeroU16 = NonZero[u16]
+```
+
+```tsurugi
+pub type NonZeroU32 = NonZero[u32]
+```
+
+```tsurugi
+pub type NonZeroU64 = NonZero[u64]
+```
+
+```tsurugi
+pub type NonZeroU128 = NonZero[u128]
+```
+
+```tsurugi
+pub type NonZeroUsize = NonZero[usize]
+```
+
+```tsurugi
+pub type NonZeroI8 = NonZero[i8]
+```
+
+```tsurugi
+pub type NonZeroI16 = NonZero[i16]
+```
+
+```tsurugi
+pub type NonZeroI32 = NonZero[i32]
+```
+
+```tsurugi
+pub type NonZeroI64 = NonZero[i64]
+```
+
+```tsurugi
+pub type NonZeroI128 = NonZero[i128]
+```
+
+```tsurugi
+pub type NonZeroIsize = NonZero[isize]
+```
+
+- `impl std.ops.Add for Wrapping[u8] { type Output = Wrapping[u8]; fn add(self, rhs: Wrapping[u8]) -> Wrapping[u8] { Wrapping(self.0.wrapping_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Wrapping[u8] { fn add_assign(&mut self, rhs: Wrapping[u8]) { self.0 = self.0.wrapping_add(rhs.0) } }`
+- `impl std.ops.Sub for Wrapping[u8] { type Output = Wrapping[u8]; fn sub(self, rhs: Wrapping[u8]) -> Wrapping[u8] { Wrapping(self.0.wrapping_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Wrapping[u8] { fn sub_assign(&mut self, rhs: Wrapping[u8]) { self.0 = self.0.wrapping_sub(rhs.0) } }`
+- `impl std.ops.Mul for Wrapping[u8] { type Output = Wrapping[u8]; fn mul(self, rhs: Wrapping[u8]) -> Wrapping[u8] { Wrapping(self.0.wrapping_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Wrapping[u8] { fn mul_assign(&mut self, rhs: Wrapping[u8]) { self.0 = self.0.wrapping_mul(rhs.0) } }`
+- `impl std.ops.Div for Wrapping[u8] { type Output = Wrapping[u8]; fn div(self, rhs: Wrapping[u8]) -> Wrapping[u8] { Wrapping(self.0 / rhs.0) } }`
+- `impl std.ops.DivAssign for Wrapping[u8] { fn div_assign(&mut self, rhs: Wrapping[u8]) { *self = *self / rhs } }`
+- `impl std.ops.Rem for Wrapping[u8] { type Output = Wrapping[u8]; fn rem(self, rhs: Wrapping[u8]) -> Wrapping[u8] { Wrapping(self.0 % rhs.0) } }`
+- `impl std.ops.RemAssign for Wrapping[u8] { fn rem_assign(&mut self, rhs: Wrapping[u8]) { *self = *self % rhs } }`
+- `impl std.ops.BitAnd for Wrapping[u8] { type Output = Wrapping[u8]; fn bitand(self, rhs: Wrapping[u8]) -> Wrapping[u8] { Wrapping(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Wrapping[u8] { fn bitand_assign(&mut self, rhs: Wrapping[u8]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Wrapping[u8] { type Output = Wrapping[u8]; fn bitor(self, rhs: Wrapping[u8]) -> Wrapping[u8] { Wrapping(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Wrapping[u8] { fn bitor_assign(&mut self, rhs: Wrapping[u8]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Wrapping[u8] { type Output = Wrapping[u8]; fn bitxor(self, rhs: Wrapping[u8]) -> Wrapping[u8] { Wrapping(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Wrapping[u8] { fn bitxor_assign(&mut self, rhs: Wrapping[u8]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Wrapping[u8] { type Output = Wrapping[u8]; fn not(self) -> Wrapping[u8] { Wrapping(!self.0) } }`
+- `impl std.ops.Neg for Wrapping[u8] { type Output = Wrapping[u8]; fn neg(self) -> Wrapping[u8] { Wrapping(self.0.wrapping_neg()) } }`
+- `impl std.ops.Shl[usize] for Wrapping[u8] { type Output = Wrapping[u8]; fn shl(self, rhs: usize) -> Wrapping[u8] { Wrapping(self.0 << ((rhs as u32) & 7u32)) } }`
+- `impl std.ops.ShlAssign[usize] for Wrapping[u8] { fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs } }`
+- `impl std.ops.Shr[usize] for Wrapping[u8] { type Output = Wrapping[u8]; fn shr(self, rhs: usize) -> Wrapping[u8] { Wrapping(self.0 >> ((rhs as u32) & 7u32)) } }`
+- `impl std.ops.ShrAssign[usize] for Wrapping[u8] { fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs } }`
+- `impl std.clone.Clone for Wrapping[u8] { fn clone(&self) -> Wrapping[u8] { Wrapping(self.0) } }`
+- `impl std.marker.Copy for Wrapping[u8] {}`
+- `impl std.cmp.Eq for Wrapping[u8] { fn eq(&self, other: &Wrapping[u8]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Wrapping[u8] { fn cmp(&self, other: &Wrapping[u8]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Wrapping[u8] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Wrapping[u8] { fn default() -> Wrapping[u8] { Wrapping(0) } }`
+- `impl std.fmt.Display for Wrapping[u8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Wrapping[u8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Wrapping[u8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Wrapping[u8]] for Wrapping[u8] { fn sum[I: Iterator[Item = Wrapping[u8]]](it: I) -> Wrapping[u8] { let mut s = Wrapping(0 as u8); for x in it { s = s + x }; s } }`
+**`impl Wrapping[u8]`**
+
+- `pub const MIN: Wrapping[u8] = Wrapping(u8.MIN)`
+- `pub const MAX: Wrapping[u8] = Wrapping(u8.MAX)`
+- `pub const BITS: u32 = 8`
+- `pub fn pow(self, exp: u32) -> Wrapping[u8]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+
+- `impl std.ops.Add for Saturating[u8] { type Output = Saturating[u8]; fn add(self, rhs: Saturating[u8]) -> Saturating[u8] { Saturating(self.0.saturating_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Saturating[u8] { fn add_assign(&mut self, rhs: Saturating[u8]) { self.0 = self.0.saturating_add(rhs.0) } }`
+- `impl std.ops.Sub for Saturating[u8] { type Output = Saturating[u8]; fn sub(self, rhs: Saturating[u8]) -> Saturating[u8] { Saturating(self.0.saturating_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Saturating[u8] { fn sub_assign(&mut self, rhs: Saturating[u8]) { self.0 = self.0.saturating_sub(rhs.0) } }`
+- `impl std.ops.Mul for Saturating[u8] { type Output = Saturating[u8]; fn mul(self, rhs: Saturating[u8]) -> Saturating[u8] { Saturating(self.0.saturating_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Saturating[u8] { fn mul_assign(&mut self, rhs: Saturating[u8]) { self.0 = self.0.saturating_mul(rhs.0) } }`
+- `impl std.ops.Div for Saturating[u8] { type Output = Saturating[u8]; fn div(self, rhs: Saturating[u8]) -> Saturating[u8] { Saturating(self.0 / rhs.0) } }`
+- `impl std.ops.DivAssign for Saturating[u8] { fn div_assign(&mut self, rhs: Saturating[u8]) { *self = *self / rhs } }`
+- `impl std.ops.BitAnd for Saturating[u8] { type Output = Saturating[u8]; fn bitand(self, rhs: Saturating[u8]) -> Saturating[u8] { Saturating(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Saturating[u8] { fn bitand_assign(&mut self, rhs: Saturating[u8]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Saturating[u8] { type Output = Saturating[u8]; fn bitor(self, rhs: Saturating[u8]) -> Saturating[u8] { Saturating(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Saturating[u8] { fn bitor_assign(&mut self, rhs: Saturating[u8]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Saturating[u8] { type Output = Saturating[u8]; fn bitxor(self, rhs: Saturating[u8]) -> Saturating[u8] { Saturating(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Saturating[u8] { fn bitxor_assign(&mut self, rhs: Saturating[u8]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Saturating[u8] { type Output = Saturating[u8]; fn not(self) -> Saturating[u8] { Saturating(!self.0) } }`
+- `impl std.clone.Clone for Saturating[u8] { fn clone(&self) -> Saturating[u8] { Saturating(self.0) } }`
+- `impl std.marker.Copy for Saturating[u8] {}`
+- `impl std.cmp.Eq for Saturating[u8] { fn eq(&self, other: &Saturating[u8]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Saturating[u8] { fn cmp(&self, other: &Saturating[u8]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Saturating[u8] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Saturating[u8] { fn default() -> Saturating[u8] { Saturating(0) } }`
+- `impl std.fmt.Display for Saturating[u8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Saturating[u8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Saturating[u8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Saturating[u8]] for Saturating[u8] { fn sum[I: Iterator[Item = Saturating[u8]]](it: I) -> Saturating[u8] { let mut s = Saturating(0 as u8); for x in it { s = s + x }; s } }`
+**`impl Saturating[u8]`**
+
+- `pub const MIN: Saturating[u8] = Saturating(u8.MIN)`
+- `pub const MAX: Saturating[u8] = Saturating(u8.MAX)`
+- `pub const BITS: u32 = 8`
+- `pub fn pow(self, exp: u32) -> Saturating[u8]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+
+**`impl NonZero[u8]`**
+
+- `pub const BITS: u32 = 8`
+- `pub const MIN: NonZero[u8] = NonZero`
+- `pub const MAX: NonZero[u8] = NonZero`
+- `pub fn new(v: u8) -> Option[NonZero[u8]]` — v が 0 なら None
+- `pub unsafe fn new_unchecked(v: u8) -> NonZero[u8]` — 0 でないことを確かめずに作る。v は 0 であってはならない（0 なら未定義動作）
+- `pub fn get(self) -> u8`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn count_ones(self) -> u32`
+- `pub fn checked_mul(self, other: NonZero[u8]) -> Option[NonZero[u8]]` — 積があふれれば None
+- `pub fn saturating_mul(self, other: NonZero[u8]) -> NonZero[u8]`
+- `pub fn checked_pow(self, exp: u32) -> Option[NonZero[u8]]`
+- `pub fn checked_add(self, other: u8) -> Option[NonZero[u8]]` — 和があふれれば None（0 にはならない）
+- `pub fn saturating_add(self, other: u8) -> NonZero[u8]`
+- `pub fn is_power_of_two(self) -> bool`
+- `pub fn ilog2(self) -> u32` — 2 を底とする対数（切り捨て）。0 でないので常に定義される
+- `pub fn ilog10(self) -> u32`
+
+- `impl std.clone.Clone for NonZero[u8] { fn clone(&self) -> NonZero[u8] { NonZero { value: self.value } } }`
+- `impl std.marker.Copy for NonZero[u8] {}`
+- `impl std.cmp.Eq for NonZero[u8] { fn eq(&self, other: &NonZero[u8]) -> bool { self.value == other.value } }`
+- `impl std.cmp.Ord for NonZero[u8] { fn cmp(&self, other: &NonZero[u8]) -> std.cmp.Ordering { self.value.cmp(&other.value) } }`
+- `impl std.hash.Hash for NonZero[u8] { fn hash(&self, h: &mut std.hash.Hasher) { self.value.hash(h) } }`
+- `impl std.fmt.Display for NonZero[u8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.value.fmt(f) } }`
+- `impl std.fmt.Debug for NonZero[u8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.value, f) } }`
+- `impl std.convert.From[NonZero[u8]] for u8 { fn from(n: NonZero[u8]) -> u8 { n.value } }`
+- `impl std.ops.BitOr for NonZero[u8] { type Output = NonZero[u8]; fn bitor(self, rhs: NonZero[u8]) -> NonZero[u8] { NonZero { value: self.value | rhs.value } } }`
+- `impl std.ops.BitOr[u8] for NonZero[u8] { type Output = NonZero[u8]; fn bitor(self, rhs: u8) -> NonZero[u8] { NonZero { value: self.value | rhs } } }`
+**`impl std.str.FromStr for NonZero[u8]`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[NonZero[u8], std.str.ParseIntError]`
+
+- `impl std.ops.Add for Wrapping[u16] { type Output = Wrapping[u16]; fn add(self, rhs: Wrapping[u16]) -> Wrapping[u16] { Wrapping(self.0.wrapping_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Wrapping[u16] { fn add_assign(&mut self, rhs: Wrapping[u16]) { self.0 = self.0.wrapping_add(rhs.0) } }`
+- `impl std.ops.Sub for Wrapping[u16] { type Output = Wrapping[u16]; fn sub(self, rhs: Wrapping[u16]) -> Wrapping[u16] { Wrapping(self.0.wrapping_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Wrapping[u16] { fn sub_assign(&mut self, rhs: Wrapping[u16]) { self.0 = self.0.wrapping_sub(rhs.0) } }`
+- `impl std.ops.Mul for Wrapping[u16] { type Output = Wrapping[u16]; fn mul(self, rhs: Wrapping[u16]) -> Wrapping[u16] { Wrapping(self.0.wrapping_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Wrapping[u16] { fn mul_assign(&mut self, rhs: Wrapping[u16]) { self.0 = self.0.wrapping_mul(rhs.0) } }`
+- `impl std.ops.Div for Wrapping[u16] { type Output = Wrapping[u16]; fn div(self, rhs: Wrapping[u16]) -> Wrapping[u16] { Wrapping(self.0 / rhs.0) } }`
+- `impl std.ops.DivAssign for Wrapping[u16] { fn div_assign(&mut self, rhs: Wrapping[u16]) { *self = *self / rhs } }`
+- `impl std.ops.Rem for Wrapping[u16] { type Output = Wrapping[u16]; fn rem(self, rhs: Wrapping[u16]) -> Wrapping[u16] { Wrapping(self.0 % rhs.0) } }`
+- `impl std.ops.RemAssign for Wrapping[u16] { fn rem_assign(&mut self, rhs: Wrapping[u16]) { *self = *self % rhs } }`
+- `impl std.ops.BitAnd for Wrapping[u16] { type Output = Wrapping[u16]; fn bitand(self, rhs: Wrapping[u16]) -> Wrapping[u16] { Wrapping(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Wrapping[u16] { fn bitand_assign(&mut self, rhs: Wrapping[u16]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Wrapping[u16] { type Output = Wrapping[u16]; fn bitor(self, rhs: Wrapping[u16]) -> Wrapping[u16] { Wrapping(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Wrapping[u16] { fn bitor_assign(&mut self, rhs: Wrapping[u16]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Wrapping[u16] { type Output = Wrapping[u16]; fn bitxor(self, rhs: Wrapping[u16]) -> Wrapping[u16] { Wrapping(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Wrapping[u16] { fn bitxor_assign(&mut self, rhs: Wrapping[u16]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Wrapping[u16] { type Output = Wrapping[u16]; fn not(self) -> Wrapping[u16] { Wrapping(!self.0) } }`
+- `impl std.ops.Neg for Wrapping[u16] { type Output = Wrapping[u16]; fn neg(self) -> Wrapping[u16] { Wrapping(self.0.wrapping_neg()) } }`
+- `impl std.ops.Shl[usize] for Wrapping[u16] { type Output = Wrapping[u16]; fn shl(self, rhs: usize) -> Wrapping[u16] { Wrapping(self.0 << ((rhs as u32) & 15u32)) } }`
+- `impl std.ops.ShlAssign[usize] for Wrapping[u16] { fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs } }`
+- `impl std.ops.Shr[usize] for Wrapping[u16] { type Output = Wrapping[u16]; fn shr(self, rhs: usize) -> Wrapping[u16] { Wrapping(self.0 >> ((rhs as u32) & 15u32)) } }`
+- `impl std.ops.ShrAssign[usize] for Wrapping[u16] { fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs } }`
+- `impl std.clone.Clone for Wrapping[u16] { fn clone(&self) -> Wrapping[u16] { Wrapping(self.0) } }`
+- `impl std.marker.Copy for Wrapping[u16] {}`
+- `impl std.cmp.Eq for Wrapping[u16] { fn eq(&self, other: &Wrapping[u16]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Wrapping[u16] { fn cmp(&self, other: &Wrapping[u16]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Wrapping[u16] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Wrapping[u16] { fn default() -> Wrapping[u16] { Wrapping(0) } }`
+- `impl std.fmt.Display for Wrapping[u16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Wrapping[u16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Wrapping[u16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Wrapping[u16]] for Wrapping[u16] { fn sum[I: Iterator[Item = Wrapping[u16]]](it: I) -> Wrapping[u16] { let mut s = Wrapping(0 as u16); for x in it { s = s + x }; s } }`
+**`impl Wrapping[u16]`**
+
+- `pub const MIN: Wrapping[u16] = Wrapping(u16.MIN)`
+- `pub const MAX: Wrapping[u16] = Wrapping(u16.MAX)`
+- `pub const BITS: u32 = 16`
+- `pub fn pow(self, exp: u32) -> Wrapping[u16]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+
+- `impl std.ops.Add for Saturating[u16] { type Output = Saturating[u16]; fn add(self, rhs: Saturating[u16]) -> Saturating[u16] { Saturating(self.0.saturating_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Saturating[u16] { fn add_assign(&mut self, rhs: Saturating[u16]) { self.0 = self.0.saturating_add(rhs.0) } }`
+- `impl std.ops.Sub for Saturating[u16] { type Output = Saturating[u16]; fn sub(self, rhs: Saturating[u16]) -> Saturating[u16] { Saturating(self.0.saturating_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Saturating[u16] { fn sub_assign(&mut self, rhs: Saturating[u16]) { self.0 = self.0.saturating_sub(rhs.0) } }`
+- `impl std.ops.Mul for Saturating[u16] { type Output = Saturating[u16]; fn mul(self, rhs: Saturating[u16]) -> Saturating[u16] { Saturating(self.0.saturating_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Saturating[u16] { fn mul_assign(&mut self, rhs: Saturating[u16]) { self.0 = self.0.saturating_mul(rhs.0) } }`
+- `impl std.ops.Div for Saturating[u16] { type Output = Saturating[u16]; fn div(self, rhs: Saturating[u16]) -> Saturating[u16] { Saturating(self.0 / rhs.0) } }`
+- `impl std.ops.DivAssign for Saturating[u16] { fn div_assign(&mut self, rhs: Saturating[u16]) { *self = *self / rhs } }`
+- `impl std.ops.BitAnd for Saturating[u16] { type Output = Saturating[u16]; fn bitand(self, rhs: Saturating[u16]) -> Saturating[u16] { Saturating(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Saturating[u16] { fn bitand_assign(&mut self, rhs: Saturating[u16]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Saturating[u16] { type Output = Saturating[u16]; fn bitor(self, rhs: Saturating[u16]) -> Saturating[u16] { Saturating(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Saturating[u16] { fn bitor_assign(&mut self, rhs: Saturating[u16]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Saturating[u16] { type Output = Saturating[u16]; fn bitxor(self, rhs: Saturating[u16]) -> Saturating[u16] { Saturating(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Saturating[u16] { fn bitxor_assign(&mut self, rhs: Saturating[u16]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Saturating[u16] { type Output = Saturating[u16]; fn not(self) -> Saturating[u16] { Saturating(!self.0) } }`
+- `impl std.clone.Clone for Saturating[u16] { fn clone(&self) -> Saturating[u16] { Saturating(self.0) } }`
+- `impl std.marker.Copy for Saturating[u16] {}`
+- `impl std.cmp.Eq for Saturating[u16] { fn eq(&self, other: &Saturating[u16]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Saturating[u16] { fn cmp(&self, other: &Saturating[u16]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Saturating[u16] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Saturating[u16] { fn default() -> Saturating[u16] { Saturating(0) } }`
+- `impl std.fmt.Display for Saturating[u16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Saturating[u16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Saturating[u16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Saturating[u16]] for Saturating[u16] { fn sum[I: Iterator[Item = Saturating[u16]]](it: I) -> Saturating[u16] { let mut s = Saturating(0 as u16); for x in it { s = s + x }; s } }`
+**`impl Saturating[u16]`**
+
+- `pub const MIN: Saturating[u16] = Saturating(u16.MIN)`
+- `pub const MAX: Saturating[u16] = Saturating(u16.MAX)`
+- `pub const BITS: u32 = 16`
+- `pub fn pow(self, exp: u32) -> Saturating[u16]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+
+**`impl NonZero[u16]`**
+
+- `pub const BITS: u32 = 16`
+- `pub const MIN: NonZero[u16] = NonZero`
+- `pub const MAX: NonZero[u16] = NonZero`
+- `pub fn new(v: u16) -> Option[NonZero[u16]]` — v が 0 なら None
+- `pub unsafe fn new_unchecked(v: u16) -> NonZero[u16]` — 0 でないことを確かめずに作る。v は 0 であってはならない（0 なら未定義動作）
+- `pub fn get(self) -> u16`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn count_ones(self) -> u32`
+- `pub fn checked_mul(self, other: NonZero[u16]) -> Option[NonZero[u16]]` — 積があふれれば None
+- `pub fn saturating_mul(self, other: NonZero[u16]) -> NonZero[u16]`
+- `pub fn checked_pow(self, exp: u32) -> Option[NonZero[u16]]`
+- `pub fn checked_add(self, other: u16) -> Option[NonZero[u16]]` — 和があふれれば None（0 にはならない）
+- `pub fn saturating_add(self, other: u16) -> NonZero[u16]`
+- `pub fn is_power_of_two(self) -> bool`
+- `pub fn ilog2(self) -> u32` — 2 を底とする対数（切り捨て）。0 でないので常に定義される
+- `pub fn ilog10(self) -> u32`
+
+- `impl std.clone.Clone for NonZero[u16] { fn clone(&self) -> NonZero[u16] { NonZero { value: self.value } } }`
+- `impl std.marker.Copy for NonZero[u16] {}`
+- `impl std.cmp.Eq for NonZero[u16] { fn eq(&self, other: &NonZero[u16]) -> bool { self.value == other.value } }`
+- `impl std.cmp.Ord for NonZero[u16] { fn cmp(&self, other: &NonZero[u16]) -> std.cmp.Ordering { self.value.cmp(&other.value) } }`
+- `impl std.hash.Hash for NonZero[u16] { fn hash(&self, h: &mut std.hash.Hasher) { self.value.hash(h) } }`
+- `impl std.fmt.Display for NonZero[u16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.value.fmt(f) } }`
+- `impl std.fmt.Debug for NonZero[u16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.value, f) } }`
+- `impl std.convert.From[NonZero[u16]] for u16 { fn from(n: NonZero[u16]) -> u16 { n.value } }`
+- `impl std.ops.BitOr for NonZero[u16] { type Output = NonZero[u16]; fn bitor(self, rhs: NonZero[u16]) -> NonZero[u16] { NonZero { value: self.value | rhs.value } } }`
+- `impl std.ops.BitOr[u16] for NonZero[u16] { type Output = NonZero[u16]; fn bitor(self, rhs: u16) -> NonZero[u16] { NonZero { value: self.value | rhs } } }`
+**`impl std.str.FromStr for NonZero[u16]`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[NonZero[u16], std.str.ParseIntError]`
+
+- `impl std.ops.Add for Wrapping[u32] { type Output = Wrapping[u32]; fn add(self, rhs: Wrapping[u32]) -> Wrapping[u32] { Wrapping(self.0.wrapping_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Wrapping[u32] { fn add_assign(&mut self, rhs: Wrapping[u32]) { self.0 = self.0.wrapping_add(rhs.0) } }`
+- `impl std.ops.Sub for Wrapping[u32] { type Output = Wrapping[u32]; fn sub(self, rhs: Wrapping[u32]) -> Wrapping[u32] { Wrapping(self.0.wrapping_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Wrapping[u32] { fn sub_assign(&mut self, rhs: Wrapping[u32]) { self.0 = self.0.wrapping_sub(rhs.0) } }`
+- `impl std.ops.Mul for Wrapping[u32] { type Output = Wrapping[u32]; fn mul(self, rhs: Wrapping[u32]) -> Wrapping[u32] { Wrapping(self.0.wrapping_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Wrapping[u32] { fn mul_assign(&mut self, rhs: Wrapping[u32]) { self.0 = self.0.wrapping_mul(rhs.0) } }`
+- `impl std.ops.Div for Wrapping[u32] { type Output = Wrapping[u32]; fn div(self, rhs: Wrapping[u32]) -> Wrapping[u32] { Wrapping(self.0 / rhs.0) } }`
+- `impl std.ops.DivAssign for Wrapping[u32] { fn div_assign(&mut self, rhs: Wrapping[u32]) { *self = *self / rhs } }`
+- `impl std.ops.Rem for Wrapping[u32] { type Output = Wrapping[u32]; fn rem(self, rhs: Wrapping[u32]) -> Wrapping[u32] { Wrapping(self.0 % rhs.0) } }`
+- `impl std.ops.RemAssign for Wrapping[u32] { fn rem_assign(&mut self, rhs: Wrapping[u32]) { *self = *self % rhs } }`
+- `impl std.ops.BitAnd for Wrapping[u32] { type Output = Wrapping[u32]; fn bitand(self, rhs: Wrapping[u32]) -> Wrapping[u32] { Wrapping(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Wrapping[u32] { fn bitand_assign(&mut self, rhs: Wrapping[u32]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Wrapping[u32] { type Output = Wrapping[u32]; fn bitor(self, rhs: Wrapping[u32]) -> Wrapping[u32] { Wrapping(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Wrapping[u32] { fn bitor_assign(&mut self, rhs: Wrapping[u32]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Wrapping[u32] { type Output = Wrapping[u32]; fn bitxor(self, rhs: Wrapping[u32]) -> Wrapping[u32] { Wrapping(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Wrapping[u32] { fn bitxor_assign(&mut self, rhs: Wrapping[u32]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Wrapping[u32] { type Output = Wrapping[u32]; fn not(self) -> Wrapping[u32] { Wrapping(!self.0) } }`
+- `impl std.ops.Neg for Wrapping[u32] { type Output = Wrapping[u32]; fn neg(self) -> Wrapping[u32] { Wrapping(self.0.wrapping_neg()) } }`
+- `impl std.ops.Shl[usize] for Wrapping[u32] { type Output = Wrapping[u32]; fn shl(self, rhs: usize) -> Wrapping[u32] { Wrapping(self.0 << ((rhs as u32) & 31u32)) } }`
+- `impl std.ops.ShlAssign[usize] for Wrapping[u32] { fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs } }`
+- `impl std.ops.Shr[usize] for Wrapping[u32] { type Output = Wrapping[u32]; fn shr(self, rhs: usize) -> Wrapping[u32] { Wrapping(self.0 >> ((rhs as u32) & 31u32)) } }`
+- `impl std.ops.ShrAssign[usize] for Wrapping[u32] { fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs } }`
+- `impl std.clone.Clone for Wrapping[u32] { fn clone(&self) -> Wrapping[u32] { Wrapping(self.0) } }`
+- `impl std.marker.Copy for Wrapping[u32] {}`
+- `impl std.cmp.Eq for Wrapping[u32] { fn eq(&self, other: &Wrapping[u32]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Wrapping[u32] { fn cmp(&self, other: &Wrapping[u32]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Wrapping[u32] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Wrapping[u32] { fn default() -> Wrapping[u32] { Wrapping(0) } }`
+- `impl std.fmt.Display for Wrapping[u32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Wrapping[u32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Wrapping[u32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Wrapping[u32]] for Wrapping[u32] { fn sum[I: Iterator[Item = Wrapping[u32]]](it: I) -> Wrapping[u32] { let mut s = Wrapping(0 as u32); for x in it { s = s + x }; s } }`
+**`impl Wrapping[u32]`**
+
+- `pub const MIN: Wrapping[u32] = Wrapping(u32.MIN)`
+- `pub const MAX: Wrapping[u32] = Wrapping(u32.MAX)`
+- `pub const BITS: u32 = 32`
+- `pub fn pow(self, exp: u32) -> Wrapping[u32]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+
+- `impl std.ops.Add for Saturating[u32] { type Output = Saturating[u32]; fn add(self, rhs: Saturating[u32]) -> Saturating[u32] { Saturating(self.0.saturating_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Saturating[u32] { fn add_assign(&mut self, rhs: Saturating[u32]) { self.0 = self.0.saturating_add(rhs.0) } }`
+- `impl std.ops.Sub for Saturating[u32] { type Output = Saturating[u32]; fn sub(self, rhs: Saturating[u32]) -> Saturating[u32] { Saturating(self.0.saturating_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Saturating[u32] { fn sub_assign(&mut self, rhs: Saturating[u32]) { self.0 = self.0.saturating_sub(rhs.0) } }`
+- `impl std.ops.Mul for Saturating[u32] { type Output = Saturating[u32]; fn mul(self, rhs: Saturating[u32]) -> Saturating[u32] { Saturating(self.0.saturating_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Saturating[u32] { fn mul_assign(&mut self, rhs: Saturating[u32]) { self.0 = self.0.saturating_mul(rhs.0) } }`
+- `impl std.ops.Div for Saturating[u32] { type Output = Saturating[u32]; fn div(self, rhs: Saturating[u32]) -> Saturating[u32] { Saturating(self.0 / rhs.0) } }`
+- `impl std.ops.DivAssign for Saturating[u32] { fn div_assign(&mut self, rhs: Saturating[u32]) { *self = *self / rhs } }`
+- `impl std.ops.BitAnd for Saturating[u32] { type Output = Saturating[u32]; fn bitand(self, rhs: Saturating[u32]) -> Saturating[u32] { Saturating(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Saturating[u32] { fn bitand_assign(&mut self, rhs: Saturating[u32]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Saturating[u32] { type Output = Saturating[u32]; fn bitor(self, rhs: Saturating[u32]) -> Saturating[u32] { Saturating(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Saturating[u32] { fn bitor_assign(&mut self, rhs: Saturating[u32]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Saturating[u32] { type Output = Saturating[u32]; fn bitxor(self, rhs: Saturating[u32]) -> Saturating[u32] { Saturating(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Saturating[u32] { fn bitxor_assign(&mut self, rhs: Saturating[u32]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Saturating[u32] { type Output = Saturating[u32]; fn not(self) -> Saturating[u32] { Saturating(!self.0) } }`
+- `impl std.clone.Clone for Saturating[u32] { fn clone(&self) -> Saturating[u32] { Saturating(self.0) } }`
+- `impl std.marker.Copy for Saturating[u32] {}`
+- `impl std.cmp.Eq for Saturating[u32] { fn eq(&self, other: &Saturating[u32]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Saturating[u32] { fn cmp(&self, other: &Saturating[u32]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Saturating[u32] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Saturating[u32] { fn default() -> Saturating[u32] { Saturating(0) } }`
+- `impl std.fmt.Display for Saturating[u32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Saturating[u32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Saturating[u32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Saturating[u32]] for Saturating[u32] { fn sum[I: Iterator[Item = Saturating[u32]]](it: I) -> Saturating[u32] { let mut s = Saturating(0 as u32); for x in it { s = s + x }; s } }`
+**`impl Saturating[u32]`**
+
+- `pub const MIN: Saturating[u32] = Saturating(u32.MIN)`
+- `pub const MAX: Saturating[u32] = Saturating(u32.MAX)`
+- `pub const BITS: u32 = 32`
+- `pub fn pow(self, exp: u32) -> Saturating[u32]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+
+**`impl NonZero[u32]`**
+
+- `pub const BITS: u32 = 32`
+- `pub const MIN: NonZero[u32] = NonZero`
+- `pub const MAX: NonZero[u32] = NonZero`
+- `pub fn new(v: u32) -> Option[NonZero[u32]]` — v が 0 なら None
+- `pub unsafe fn new_unchecked(v: u32) -> NonZero[u32]` — 0 でないことを確かめずに作る。v は 0 であってはならない（0 なら未定義動作）
+- `pub fn get(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn count_ones(self) -> u32`
+- `pub fn checked_mul(self, other: NonZero[u32]) -> Option[NonZero[u32]]` — 積があふれれば None
+- `pub fn saturating_mul(self, other: NonZero[u32]) -> NonZero[u32]`
+- `pub fn checked_pow(self, exp: u32) -> Option[NonZero[u32]]`
+- `pub fn checked_add(self, other: u32) -> Option[NonZero[u32]]` — 和があふれれば None（0 にはならない）
+- `pub fn saturating_add(self, other: u32) -> NonZero[u32]`
+- `pub fn is_power_of_two(self) -> bool`
+- `pub fn ilog2(self) -> u32` — 2 を底とする対数（切り捨て）。0 でないので常に定義される
+- `pub fn ilog10(self) -> u32`
+
+- `impl std.clone.Clone for NonZero[u32] { fn clone(&self) -> NonZero[u32] { NonZero { value: self.value } } }`
+- `impl std.marker.Copy for NonZero[u32] {}`
+- `impl std.cmp.Eq for NonZero[u32] { fn eq(&self, other: &NonZero[u32]) -> bool { self.value == other.value } }`
+- `impl std.cmp.Ord for NonZero[u32] { fn cmp(&self, other: &NonZero[u32]) -> std.cmp.Ordering { self.value.cmp(&other.value) } }`
+- `impl std.hash.Hash for NonZero[u32] { fn hash(&self, h: &mut std.hash.Hasher) { self.value.hash(h) } }`
+- `impl std.fmt.Display for NonZero[u32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.value.fmt(f) } }`
+- `impl std.fmt.Debug for NonZero[u32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.value, f) } }`
+- `impl std.convert.From[NonZero[u32]] for u32 { fn from(n: NonZero[u32]) -> u32 { n.value } }`
+- `impl std.ops.BitOr for NonZero[u32] { type Output = NonZero[u32]; fn bitor(self, rhs: NonZero[u32]) -> NonZero[u32] { NonZero { value: self.value | rhs.value } } }`
+- `impl std.ops.BitOr[u32] for NonZero[u32] { type Output = NonZero[u32]; fn bitor(self, rhs: u32) -> NonZero[u32] { NonZero { value: self.value | rhs } } }`
+**`impl std.str.FromStr for NonZero[u32]`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[NonZero[u32], std.str.ParseIntError]`
+
+- `impl std.ops.Add for Wrapping[u64] { type Output = Wrapping[u64]; fn add(self, rhs: Wrapping[u64]) -> Wrapping[u64] { Wrapping(self.0.wrapping_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Wrapping[u64] { fn add_assign(&mut self, rhs: Wrapping[u64]) { self.0 = self.0.wrapping_add(rhs.0) } }`
+- `impl std.ops.Sub for Wrapping[u64] { type Output = Wrapping[u64]; fn sub(self, rhs: Wrapping[u64]) -> Wrapping[u64] { Wrapping(self.0.wrapping_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Wrapping[u64] { fn sub_assign(&mut self, rhs: Wrapping[u64]) { self.0 = self.0.wrapping_sub(rhs.0) } }`
+- `impl std.ops.Mul for Wrapping[u64] { type Output = Wrapping[u64]; fn mul(self, rhs: Wrapping[u64]) -> Wrapping[u64] { Wrapping(self.0.wrapping_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Wrapping[u64] { fn mul_assign(&mut self, rhs: Wrapping[u64]) { self.0 = self.0.wrapping_mul(rhs.0) } }`
+- `impl std.ops.Div for Wrapping[u64] { type Output = Wrapping[u64]; fn div(self, rhs: Wrapping[u64]) -> Wrapping[u64] { Wrapping(self.0 / rhs.0) } }`
+- `impl std.ops.DivAssign for Wrapping[u64] { fn div_assign(&mut self, rhs: Wrapping[u64]) { *self = *self / rhs } }`
+- `impl std.ops.Rem for Wrapping[u64] { type Output = Wrapping[u64]; fn rem(self, rhs: Wrapping[u64]) -> Wrapping[u64] { Wrapping(self.0 % rhs.0) } }`
+- `impl std.ops.RemAssign for Wrapping[u64] { fn rem_assign(&mut self, rhs: Wrapping[u64]) { *self = *self % rhs } }`
+- `impl std.ops.BitAnd for Wrapping[u64] { type Output = Wrapping[u64]; fn bitand(self, rhs: Wrapping[u64]) -> Wrapping[u64] { Wrapping(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Wrapping[u64] { fn bitand_assign(&mut self, rhs: Wrapping[u64]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Wrapping[u64] { type Output = Wrapping[u64]; fn bitor(self, rhs: Wrapping[u64]) -> Wrapping[u64] { Wrapping(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Wrapping[u64] { fn bitor_assign(&mut self, rhs: Wrapping[u64]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Wrapping[u64] { type Output = Wrapping[u64]; fn bitxor(self, rhs: Wrapping[u64]) -> Wrapping[u64] { Wrapping(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Wrapping[u64] { fn bitxor_assign(&mut self, rhs: Wrapping[u64]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Wrapping[u64] { type Output = Wrapping[u64]; fn not(self) -> Wrapping[u64] { Wrapping(!self.0) } }`
+- `impl std.ops.Neg for Wrapping[u64] { type Output = Wrapping[u64]; fn neg(self) -> Wrapping[u64] { Wrapping(self.0.wrapping_neg()) } }`
+- `impl std.ops.Shl[usize] for Wrapping[u64] { type Output = Wrapping[u64]; fn shl(self, rhs: usize) -> Wrapping[u64] { Wrapping(self.0 << ((rhs as u32) & 63u32)) } }`
+- `impl std.ops.ShlAssign[usize] for Wrapping[u64] { fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs } }`
+- `impl std.ops.Shr[usize] for Wrapping[u64] { type Output = Wrapping[u64]; fn shr(self, rhs: usize) -> Wrapping[u64] { Wrapping(self.0 >> ((rhs as u32) & 63u32)) } }`
+- `impl std.ops.ShrAssign[usize] for Wrapping[u64] { fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs } }`
+- `impl std.clone.Clone for Wrapping[u64] { fn clone(&self) -> Wrapping[u64] { Wrapping(self.0) } }`
+- `impl std.marker.Copy for Wrapping[u64] {}`
+- `impl std.cmp.Eq for Wrapping[u64] { fn eq(&self, other: &Wrapping[u64]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Wrapping[u64] { fn cmp(&self, other: &Wrapping[u64]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Wrapping[u64] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Wrapping[u64] { fn default() -> Wrapping[u64] { Wrapping(0) } }`
+- `impl std.fmt.Display for Wrapping[u64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Wrapping[u64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Wrapping[u64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Wrapping[u64]] for Wrapping[u64] { fn sum[I: Iterator[Item = Wrapping[u64]]](it: I) -> Wrapping[u64] { let mut s = Wrapping(0 as u64); for x in it { s = s + x }; s } }`
+**`impl Wrapping[u64]`**
+
+- `pub const MIN: Wrapping[u64] = Wrapping(u64.MIN)`
+- `pub const MAX: Wrapping[u64] = Wrapping(u64.MAX)`
+- `pub const BITS: u32 = 64`
+- `pub fn pow(self, exp: u32) -> Wrapping[u64]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+
+- `impl std.ops.Add for Saturating[u64] { type Output = Saturating[u64]; fn add(self, rhs: Saturating[u64]) -> Saturating[u64] { Saturating(self.0.saturating_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Saturating[u64] { fn add_assign(&mut self, rhs: Saturating[u64]) { self.0 = self.0.saturating_add(rhs.0) } }`
+- `impl std.ops.Sub for Saturating[u64] { type Output = Saturating[u64]; fn sub(self, rhs: Saturating[u64]) -> Saturating[u64] { Saturating(self.0.saturating_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Saturating[u64] { fn sub_assign(&mut self, rhs: Saturating[u64]) { self.0 = self.0.saturating_sub(rhs.0) } }`
+- `impl std.ops.Mul for Saturating[u64] { type Output = Saturating[u64]; fn mul(self, rhs: Saturating[u64]) -> Saturating[u64] { Saturating(self.0.saturating_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Saturating[u64] { fn mul_assign(&mut self, rhs: Saturating[u64]) { self.0 = self.0.saturating_mul(rhs.0) } }`
+- `impl std.ops.Div for Saturating[u64] { type Output = Saturating[u64]; fn div(self, rhs: Saturating[u64]) -> Saturating[u64] { Saturating(self.0 / rhs.0) } }`
+- `impl std.ops.DivAssign for Saturating[u64] { fn div_assign(&mut self, rhs: Saturating[u64]) { *self = *self / rhs } }`
+- `impl std.ops.BitAnd for Saturating[u64] { type Output = Saturating[u64]; fn bitand(self, rhs: Saturating[u64]) -> Saturating[u64] { Saturating(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Saturating[u64] { fn bitand_assign(&mut self, rhs: Saturating[u64]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Saturating[u64] { type Output = Saturating[u64]; fn bitor(self, rhs: Saturating[u64]) -> Saturating[u64] { Saturating(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Saturating[u64] { fn bitor_assign(&mut self, rhs: Saturating[u64]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Saturating[u64] { type Output = Saturating[u64]; fn bitxor(self, rhs: Saturating[u64]) -> Saturating[u64] { Saturating(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Saturating[u64] { fn bitxor_assign(&mut self, rhs: Saturating[u64]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Saturating[u64] { type Output = Saturating[u64]; fn not(self) -> Saturating[u64] { Saturating(!self.0) } }`
+- `impl std.clone.Clone for Saturating[u64] { fn clone(&self) -> Saturating[u64] { Saturating(self.0) } }`
+- `impl std.marker.Copy for Saturating[u64] {}`
+- `impl std.cmp.Eq for Saturating[u64] { fn eq(&self, other: &Saturating[u64]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Saturating[u64] { fn cmp(&self, other: &Saturating[u64]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Saturating[u64] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Saturating[u64] { fn default() -> Saturating[u64] { Saturating(0) } }`
+- `impl std.fmt.Display for Saturating[u64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Saturating[u64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Saturating[u64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Saturating[u64]] for Saturating[u64] { fn sum[I: Iterator[Item = Saturating[u64]]](it: I) -> Saturating[u64] { let mut s = Saturating(0 as u64); for x in it { s = s + x }; s } }`
+**`impl Saturating[u64]`**
+
+- `pub const MIN: Saturating[u64] = Saturating(u64.MIN)`
+- `pub const MAX: Saturating[u64] = Saturating(u64.MAX)`
+- `pub const BITS: u32 = 64`
+- `pub fn pow(self, exp: u32) -> Saturating[u64]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+
+**`impl NonZero[u64]`**
+
+- `pub const BITS: u32 = 64`
+- `pub const MIN: NonZero[u64] = NonZero`
+- `pub const MAX: NonZero[u64] = NonZero`
+- `pub fn new(v: u64) -> Option[NonZero[u64]]` — v が 0 なら None
+- `pub unsafe fn new_unchecked(v: u64) -> NonZero[u64]` — 0 でないことを確かめずに作る。v は 0 であってはならない（0 なら未定義動作）
+- `pub fn get(self) -> u64`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn count_ones(self) -> u32`
+- `pub fn checked_mul(self, other: NonZero[u64]) -> Option[NonZero[u64]]` — 積があふれれば None
+- `pub fn saturating_mul(self, other: NonZero[u64]) -> NonZero[u64]`
+- `pub fn checked_pow(self, exp: u32) -> Option[NonZero[u64]]`
+- `pub fn checked_add(self, other: u64) -> Option[NonZero[u64]]` — 和があふれれば None（0 にはならない）
+- `pub fn saturating_add(self, other: u64) -> NonZero[u64]`
+- `pub fn is_power_of_two(self) -> bool`
+- `pub fn ilog2(self) -> u32` — 2 を底とする対数（切り捨て）。0 でないので常に定義される
+- `pub fn ilog10(self) -> u32`
+
+- `impl std.clone.Clone for NonZero[u64] { fn clone(&self) -> NonZero[u64] { NonZero { value: self.value } } }`
+- `impl std.marker.Copy for NonZero[u64] {}`
+- `impl std.cmp.Eq for NonZero[u64] { fn eq(&self, other: &NonZero[u64]) -> bool { self.value == other.value } }`
+- `impl std.cmp.Ord for NonZero[u64] { fn cmp(&self, other: &NonZero[u64]) -> std.cmp.Ordering { self.value.cmp(&other.value) } }`
+- `impl std.hash.Hash for NonZero[u64] { fn hash(&self, h: &mut std.hash.Hasher) { self.value.hash(h) } }`
+- `impl std.fmt.Display for NonZero[u64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.value.fmt(f) } }`
+- `impl std.fmt.Debug for NonZero[u64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.value, f) } }`
+- `impl std.convert.From[NonZero[u64]] for u64 { fn from(n: NonZero[u64]) -> u64 { n.value } }`
+- `impl std.ops.BitOr for NonZero[u64] { type Output = NonZero[u64]; fn bitor(self, rhs: NonZero[u64]) -> NonZero[u64] { NonZero { value: self.value | rhs.value } } }`
+- `impl std.ops.BitOr[u64] for NonZero[u64] { type Output = NonZero[u64]; fn bitor(self, rhs: u64) -> NonZero[u64] { NonZero { value: self.value | rhs } } }`
+**`impl std.str.FromStr for NonZero[u64]`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[NonZero[u64], std.str.ParseIntError]`
+
+- `impl std.ops.Add for Wrapping[u128] { type Output = Wrapping[u128]; fn add(self, rhs: Wrapping[u128]) -> Wrapping[u128] { Wrapping(self.0.wrapping_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Wrapping[u128] { fn add_assign(&mut self, rhs: Wrapping[u128]) { self.0 = self.0.wrapping_add(rhs.0) } }`
+- `impl std.ops.Sub for Wrapping[u128] { type Output = Wrapping[u128]; fn sub(self, rhs: Wrapping[u128]) -> Wrapping[u128] { Wrapping(self.0.wrapping_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Wrapping[u128] { fn sub_assign(&mut self, rhs: Wrapping[u128]) { self.0 = self.0.wrapping_sub(rhs.0) } }`
+- `impl std.ops.Mul for Wrapping[u128] { type Output = Wrapping[u128]; fn mul(self, rhs: Wrapping[u128]) -> Wrapping[u128] { Wrapping(self.0.wrapping_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Wrapping[u128] { fn mul_assign(&mut self, rhs: Wrapping[u128]) { self.0 = self.0.wrapping_mul(rhs.0) } }`
+- `impl std.ops.Div for Wrapping[u128] { type Output = Wrapping[u128]; fn div(self, rhs: Wrapping[u128]) -> Wrapping[u128] { Wrapping(self.0 / rhs.0) } }`
+- `impl std.ops.DivAssign for Wrapping[u128] { fn div_assign(&mut self, rhs: Wrapping[u128]) { *self = *self / rhs } }`
+- `impl std.ops.Rem for Wrapping[u128] { type Output = Wrapping[u128]; fn rem(self, rhs: Wrapping[u128]) -> Wrapping[u128] { Wrapping(self.0 % rhs.0) } }`
+- `impl std.ops.RemAssign for Wrapping[u128] { fn rem_assign(&mut self, rhs: Wrapping[u128]) { *self = *self % rhs } }`
+- `impl std.ops.BitAnd for Wrapping[u128] { type Output = Wrapping[u128]; fn bitand(self, rhs: Wrapping[u128]) -> Wrapping[u128] { Wrapping(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Wrapping[u128] { fn bitand_assign(&mut self, rhs: Wrapping[u128]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Wrapping[u128] { type Output = Wrapping[u128]; fn bitor(self, rhs: Wrapping[u128]) -> Wrapping[u128] { Wrapping(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Wrapping[u128] { fn bitor_assign(&mut self, rhs: Wrapping[u128]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Wrapping[u128] { type Output = Wrapping[u128]; fn bitxor(self, rhs: Wrapping[u128]) -> Wrapping[u128] { Wrapping(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Wrapping[u128] { fn bitxor_assign(&mut self, rhs: Wrapping[u128]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Wrapping[u128] { type Output = Wrapping[u128]; fn not(self) -> Wrapping[u128] { Wrapping(!self.0) } }`
+- `impl std.ops.Neg for Wrapping[u128] { type Output = Wrapping[u128]; fn neg(self) -> Wrapping[u128] { Wrapping(self.0.wrapping_neg()) } }`
+- `impl std.ops.Shl[usize] for Wrapping[u128] { type Output = Wrapping[u128]; fn shl(self, rhs: usize) -> Wrapping[u128] { Wrapping(self.0 << ((rhs as u32) & 127u32)) } }`
+- `impl std.ops.ShlAssign[usize] for Wrapping[u128] { fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs } }`
+- `impl std.ops.Shr[usize] for Wrapping[u128] { type Output = Wrapping[u128]; fn shr(self, rhs: usize) -> Wrapping[u128] { Wrapping(self.0 >> ((rhs as u32) & 127u32)) } }`
+- `impl std.ops.ShrAssign[usize] for Wrapping[u128] { fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs } }`
+- `impl std.clone.Clone for Wrapping[u128] { fn clone(&self) -> Wrapping[u128] { Wrapping(self.0) } }`
+- `impl std.marker.Copy for Wrapping[u128] {}`
+- `impl std.cmp.Eq for Wrapping[u128] { fn eq(&self, other: &Wrapping[u128]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Wrapping[u128] { fn cmp(&self, other: &Wrapping[u128]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Wrapping[u128] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Wrapping[u128] { fn default() -> Wrapping[u128] { Wrapping(0) } }`
+- `impl std.fmt.Display for Wrapping[u128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Wrapping[u128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Wrapping[u128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Wrapping[u128]] for Wrapping[u128] { fn sum[I: Iterator[Item = Wrapping[u128]]](it: I) -> Wrapping[u128] { let mut s = Wrapping(0 as u128); for x in it { s = s + x }; s } }`
+**`impl Wrapping[u128]`**
+
+- `pub const MIN: Wrapping[u128] = Wrapping(u128.MIN)`
+- `pub const MAX: Wrapping[u128] = Wrapping(u128.MAX)`
+- `pub const BITS: u32 = 128`
+- `pub fn pow(self, exp: u32) -> Wrapping[u128]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+
+- `impl std.ops.Add for Saturating[u128] { type Output = Saturating[u128]; fn add(self, rhs: Saturating[u128]) -> Saturating[u128] { Saturating(self.0.saturating_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Saturating[u128] { fn add_assign(&mut self, rhs: Saturating[u128]) { self.0 = self.0.saturating_add(rhs.0) } }`
+- `impl std.ops.Sub for Saturating[u128] { type Output = Saturating[u128]; fn sub(self, rhs: Saturating[u128]) -> Saturating[u128] { Saturating(self.0.saturating_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Saturating[u128] { fn sub_assign(&mut self, rhs: Saturating[u128]) { self.0 = self.0.saturating_sub(rhs.0) } }`
+- `impl std.ops.Mul for Saturating[u128] { type Output = Saturating[u128]; fn mul(self, rhs: Saturating[u128]) -> Saturating[u128] { Saturating(self.0.saturating_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Saturating[u128] { fn mul_assign(&mut self, rhs: Saturating[u128]) { self.0 = self.0.saturating_mul(rhs.0) } }`
+- `impl std.ops.Div for Saturating[u128] { type Output = Saturating[u128]; fn div(self, rhs: Saturating[u128]) -> Saturating[u128] { Saturating(self.0 / rhs.0) } }`
+- `impl std.ops.DivAssign for Saturating[u128] { fn div_assign(&mut self, rhs: Saturating[u128]) { *self = *self / rhs } }`
+- `impl std.ops.BitAnd for Saturating[u128] { type Output = Saturating[u128]; fn bitand(self, rhs: Saturating[u128]) -> Saturating[u128] { Saturating(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Saturating[u128] { fn bitand_assign(&mut self, rhs: Saturating[u128]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Saturating[u128] { type Output = Saturating[u128]; fn bitor(self, rhs: Saturating[u128]) -> Saturating[u128] { Saturating(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Saturating[u128] { fn bitor_assign(&mut self, rhs: Saturating[u128]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Saturating[u128] { type Output = Saturating[u128]; fn bitxor(self, rhs: Saturating[u128]) -> Saturating[u128] { Saturating(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Saturating[u128] { fn bitxor_assign(&mut self, rhs: Saturating[u128]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Saturating[u128] { type Output = Saturating[u128]; fn not(self) -> Saturating[u128] { Saturating(!self.0) } }`
+- `impl std.clone.Clone for Saturating[u128] { fn clone(&self) -> Saturating[u128] { Saturating(self.0) } }`
+- `impl std.marker.Copy for Saturating[u128] {}`
+- `impl std.cmp.Eq for Saturating[u128] { fn eq(&self, other: &Saturating[u128]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Saturating[u128] { fn cmp(&self, other: &Saturating[u128]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Saturating[u128] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Saturating[u128] { fn default() -> Saturating[u128] { Saturating(0) } }`
+- `impl std.fmt.Display for Saturating[u128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Saturating[u128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Saturating[u128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Saturating[u128]] for Saturating[u128] { fn sum[I: Iterator[Item = Saturating[u128]]](it: I) -> Saturating[u128] { let mut s = Saturating(0 as u128); for x in it { s = s + x }; s } }`
+**`impl Saturating[u128]`**
+
+- `pub const MIN: Saturating[u128] = Saturating(u128.MIN)`
+- `pub const MAX: Saturating[u128] = Saturating(u128.MAX)`
+- `pub const BITS: u32 = 128`
+- `pub fn pow(self, exp: u32) -> Saturating[u128]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+
+**`impl NonZero[u128]`**
+
+- `pub const BITS: u32 = 128`
+- `pub const MIN: NonZero[u128] = NonZero`
+- `pub const MAX: NonZero[u128] = NonZero`
+- `pub fn new(v: u128) -> Option[NonZero[u128]]` — v が 0 なら None
+- `pub unsafe fn new_unchecked(v: u128) -> NonZero[u128]` — 0 でないことを確かめずに作る。v は 0 であってはならない（0 なら未定義動作）
+- `pub fn get(self) -> u128`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn count_ones(self) -> u32`
+- `pub fn checked_mul(self, other: NonZero[u128]) -> Option[NonZero[u128]]` — 積があふれれば None
+- `pub fn saturating_mul(self, other: NonZero[u128]) -> NonZero[u128]`
+- `pub fn checked_pow(self, exp: u32) -> Option[NonZero[u128]]`
+- `pub fn checked_add(self, other: u128) -> Option[NonZero[u128]]` — 和があふれれば None（0 にはならない）
+- `pub fn saturating_add(self, other: u128) -> NonZero[u128]`
+- `pub fn is_power_of_two(self) -> bool`
+- `pub fn ilog2(self) -> u32` — 2 を底とする対数（切り捨て）。0 でないので常に定義される
+- `pub fn ilog10(self) -> u32`
+
+- `impl std.clone.Clone for NonZero[u128] { fn clone(&self) -> NonZero[u128] { NonZero { value: self.value } } }`
+- `impl std.marker.Copy for NonZero[u128] {}`
+- `impl std.cmp.Eq for NonZero[u128] { fn eq(&self, other: &NonZero[u128]) -> bool { self.value == other.value } }`
+- `impl std.cmp.Ord for NonZero[u128] { fn cmp(&self, other: &NonZero[u128]) -> std.cmp.Ordering { self.value.cmp(&other.value) } }`
+- `impl std.hash.Hash for NonZero[u128] { fn hash(&self, h: &mut std.hash.Hasher) { self.value.hash(h) } }`
+- `impl std.fmt.Display for NonZero[u128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.value.fmt(f) } }`
+- `impl std.fmt.Debug for NonZero[u128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.value, f) } }`
+- `impl std.convert.From[NonZero[u128]] for u128 { fn from(n: NonZero[u128]) -> u128 { n.value } }`
+- `impl std.ops.BitOr for NonZero[u128] { type Output = NonZero[u128]; fn bitor(self, rhs: NonZero[u128]) -> NonZero[u128] { NonZero { value: self.value | rhs.value } } }`
+- `impl std.ops.BitOr[u128] for NonZero[u128] { type Output = NonZero[u128]; fn bitor(self, rhs: u128) -> NonZero[u128] { NonZero { value: self.value | rhs } } }`
+**`impl std.str.FromStr for NonZero[u128]`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[NonZero[u128], std.str.ParseIntError]`
+
+- `impl std.ops.Add for Wrapping[usize] { type Output = Wrapping[usize]; fn add(self, rhs: Wrapping[usize]) -> Wrapping[usize] { Wrapping(self.0.wrapping_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Wrapping[usize] { fn add_assign(&mut self, rhs: Wrapping[usize]) { self.0 = self.0.wrapping_add(rhs.0) } }`
+- `impl std.ops.Sub for Wrapping[usize] { type Output = Wrapping[usize]; fn sub(self, rhs: Wrapping[usize]) -> Wrapping[usize] { Wrapping(self.0.wrapping_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Wrapping[usize] { fn sub_assign(&mut self, rhs: Wrapping[usize]) { self.0 = self.0.wrapping_sub(rhs.0) } }`
+- `impl std.ops.Mul for Wrapping[usize] { type Output = Wrapping[usize]; fn mul(self, rhs: Wrapping[usize]) -> Wrapping[usize] { Wrapping(self.0.wrapping_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Wrapping[usize] { fn mul_assign(&mut self, rhs: Wrapping[usize]) { self.0 = self.0.wrapping_mul(rhs.0) } }`
+- `impl std.ops.Div for Wrapping[usize] { type Output = Wrapping[usize]; fn div(self, rhs: Wrapping[usize]) -> Wrapping[usize] { Wrapping(self.0 / rhs.0) } }`
+- `impl std.ops.DivAssign for Wrapping[usize] { fn div_assign(&mut self, rhs: Wrapping[usize]) { *self = *self / rhs } }`
+- `impl std.ops.Rem for Wrapping[usize] { type Output = Wrapping[usize]; fn rem(self, rhs: Wrapping[usize]) -> Wrapping[usize] { Wrapping(self.0 % rhs.0) } }`
+- `impl std.ops.RemAssign for Wrapping[usize] { fn rem_assign(&mut self, rhs: Wrapping[usize]) { *self = *self % rhs } }`
+- `impl std.ops.BitAnd for Wrapping[usize] { type Output = Wrapping[usize]; fn bitand(self, rhs: Wrapping[usize]) -> Wrapping[usize] { Wrapping(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Wrapping[usize] { fn bitand_assign(&mut self, rhs: Wrapping[usize]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Wrapping[usize] { type Output = Wrapping[usize]; fn bitor(self, rhs: Wrapping[usize]) -> Wrapping[usize] { Wrapping(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Wrapping[usize] { fn bitor_assign(&mut self, rhs: Wrapping[usize]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Wrapping[usize] { type Output = Wrapping[usize]; fn bitxor(self, rhs: Wrapping[usize]) -> Wrapping[usize] { Wrapping(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Wrapping[usize] { fn bitxor_assign(&mut self, rhs: Wrapping[usize]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Wrapping[usize] { type Output = Wrapping[usize]; fn not(self) -> Wrapping[usize] { Wrapping(!self.0) } }`
+- `impl std.ops.Neg for Wrapping[usize] { type Output = Wrapping[usize]; fn neg(self) -> Wrapping[usize] { Wrapping(self.0.wrapping_neg()) } }`
+- `impl std.ops.Shl[usize] for Wrapping[usize] { type Output = Wrapping[usize]; fn shl(self, rhs: usize) -> Wrapping[usize] { Wrapping(self.0 << ((rhs as u32) & 63u32)) } }`
+- `impl std.ops.ShlAssign[usize] for Wrapping[usize] { fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs } }`
+- `impl std.ops.Shr[usize] for Wrapping[usize] { type Output = Wrapping[usize]; fn shr(self, rhs: usize) -> Wrapping[usize] { Wrapping(self.0 >> ((rhs as u32) & 63u32)) } }`
+- `impl std.ops.ShrAssign[usize] for Wrapping[usize] { fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs } }`
+- `impl std.clone.Clone for Wrapping[usize] { fn clone(&self) -> Wrapping[usize] { Wrapping(self.0) } }`
+- `impl std.marker.Copy for Wrapping[usize] {}`
+- `impl std.cmp.Eq for Wrapping[usize] { fn eq(&self, other: &Wrapping[usize]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Wrapping[usize] { fn cmp(&self, other: &Wrapping[usize]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Wrapping[usize] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Wrapping[usize] { fn default() -> Wrapping[usize] { Wrapping(0) } }`
+- `impl std.fmt.Display for Wrapping[usize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Wrapping[usize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Wrapping[usize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Wrapping[usize]] for Wrapping[usize] { fn sum[I: Iterator[Item = Wrapping[usize]]](it: I) -> Wrapping[usize] { let mut s = Wrapping(0 as usize); for x in it { s = s + x }; s } }`
+**`impl Wrapping[usize]`**
+
+- `pub const MIN: Wrapping[usize] = Wrapping(usize.MIN)`
+- `pub const MAX: Wrapping[usize] = Wrapping(usize.MAX)`
+- `pub const BITS: u32 = 64`
+- `pub fn pow(self, exp: u32) -> Wrapping[usize]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+
+- `impl std.ops.Add for Saturating[usize] { type Output = Saturating[usize]; fn add(self, rhs: Saturating[usize]) -> Saturating[usize] { Saturating(self.0.saturating_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Saturating[usize] { fn add_assign(&mut self, rhs: Saturating[usize]) { self.0 = self.0.saturating_add(rhs.0) } }`
+- `impl std.ops.Sub for Saturating[usize] { type Output = Saturating[usize]; fn sub(self, rhs: Saturating[usize]) -> Saturating[usize] { Saturating(self.0.saturating_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Saturating[usize] { fn sub_assign(&mut self, rhs: Saturating[usize]) { self.0 = self.0.saturating_sub(rhs.0) } }`
+- `impl std.ops.Mul for Saturating[usize] { type Output = Saturating[usize]; fn mul(self, rhs: Saturating[usize]) -> Saturating[usize] { Saturating(self.0.saturating_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Saturating[usize] { fn mul_assign(&mut self, rhs: Saturating[usize]) { self.0 = self.0.saturating_mul(rhs.0) } }`
+- `impl std.ops.Div for Saturating[usize] { type Output = Saturating[usize]; fn div(self, rhs: Saturating[usize]) -> Saturating[usize] { Saturating(self.0 / rhs.0) } }`
+- `impl std.ops.DivAssign for Saturating[usize] { fn div_assign(&mut self, rhs: Saturating[usize]) { *self = *self / rhs } }`
+- `impl std.ops.BitAnd for Saturating[usize] { type Output = Saturating[usize]; fn bitand(self, rhs: Saturating[usize]) -> Saturating[usize] { Saturating(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Saturating[usize] { fn bitand_assign(&mut self, rhs: Saturating[usize]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Saturating[usize] { type Output = Saturating[usize]; fn bitor(self, rhs: Saturating[usize]) -> Saturating[usize] { Saturating(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Saturating[usize] { fn bitor_assign(&mut self, rhs: Saturating[usize]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Saturating[usize] { type Output = Saturating[usize]; fn bitxor(self, rhs: Saturating[usize]) -> Saturating[usize] { Saturating(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Saturating[usize] { fn bitxor_assign(&mut self, rhs: Saturating[usize]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Saturating[usize] { type Output = Saturating[usize]; fn not(self) -> Saturating[usize] { Saturating(!self.0) } }`
+- `impl std.clone.Clone for Saturating[usize] { fn clone(&self) -> Saturating[usize] { Saturating(self.0) } }`
+- `impl std.marker.Copy for Saturating[usize] {}`
+- `impl std.cmp.Eq for Saturating[usize] { fn eq(&self, other: &Saturating[usize]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Saturating[usize] { fn cmp(&self, other: &Saturating[usize]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Saturating[usize] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Saturating[usize] { fn default() -> Saturating[usize] { Saturating(0) } }`
+- `impl std.fmt.Display for Saturating[usize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Saturating[usize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Saturating[usize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Saturating[usize]] for Saturating[usize] { fn sum[I: Iterator[Item = Saturating[usize]]](it: I) -> Saturating[usize] { let mut s = Saturating(0 as usize); for x in it { s = s + x }; s } }`
+**`impl Saturating[usize]`**
+
+- `pub const MIN: Saturating[usize] = Saturating(usize.MIN)`
+- `pub const MAX: Saturating[usize] = Saturating(usize.MAX)`
+- `pub const BITS: u32 = 64`
+- `pub fn pow(self, exp: u32) -> Saturating[usize]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+
+**`impl NonZero[usize]`**
+
+- `pub const BITS: u32 = 64`
+- `pub const MIN: NonZero[usize] = NonZero`
+- `pub const MAX: NonZero[usize] = NonZero`
+- `pub fn new(v: usize) -> Option[NonZero[usize]]` — v が 0 なら None
+- `pub unsafe fn new_unchecked(v: usize) -> NonZero[usize]` — 0 でないことを確かめずに作る。v は 0 であってはならない（0 なら未定義動作）
+- `pub fn get(self) -> usize`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn count_ones(self) -> u32`
+- `pub fn checked_mul(self, other: NonZero[usize]) -> Option[NonZero[usize]]` — 積があふれれば None
+- `pub fn saturating_mul(self, other: NonZero[usize]) -> NonZero[usize]`
+- `pub fn checked_pow(self, exp: u32) -> Option[NonZero[usize]]`
+- `pub fn checked_add(self, other: usize) -> Option[NonZero[usize]]` — 和があふれれば None（0 にはならない）
+- `pub fn saturating_add(self, other: usize) -> NonZero[usize]`
+- `pub fn is_power_of_two(self) -> bool`
+- `pub fn ilog2(self) -> u32` — 2 を底とする対数（切り捨て）。0 でないので常に定義される
+- `pub fn ilog10(self) -> u32`
+
+- `impl std.clone.Clone for NonZero[usize] { fn clone(&self) -> NonZero[usize] { NonZero { value: self.value } } }`
+- `impl std.marker.Copy for NonZero[usize] {}`
+- `impl std.cmp.Eq for NonZero[usize] { fn eq(&self, other: &NonZero[usize]) -> bool { self.value == other.value } }`
+- `impl std.cmp.Ord for NonZero[usize] { fn cmp(&self, other: &NonZero[usize]) -> std.cmp.Ordering { self.value.cmp(&other.value) } }`
+- `impl std.hash.Hash for NonZero[usize] { fn hash(&self, h: &mut std.hash.Hasher) { self.value.hash(h) } }`
+- `impl std.fmt.Display for NonZero[usize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.value.fmt(f) } }`
+- `impl std.fmt.Debug for NonZero[usize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.value, f) } }`
+- `impl std.convert.From[NonZero[usize]] for usize { fn from(n: NonZero[usize]) -> usize { n.value } }`
+- `impl std.ops.BitOr for NonZero[usize] { type Output = NonZero[usize]; fn bitor(self, rhs: NonZero[usize]) -> NonZero[usize] { NonZero { value: self.value | rhs.value } } }`
+- `impl std.ops.BitOr[usize] for NonZero[usize] { type Output = NonZero[usize]; fn bitor(self, rhs: usize) -> NonZero[usize] { NonZero { value: self.value | rhs } } }`
+**`impl std.str.FromStr for NonZero[usize]`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[NonZero[usize], std.str.ParseIntError]`
+
+- `impl std.ops.Add for Wrapping[i8] { type Output = Wrapping[i8]; fn add(self, rhs: Wrapping[i8]) -> Wrapping[i8] { Wrapping(self.0.wrapping_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Wrapping[i8] { fn add_assign(&mut self, rhs: Wrapping[i8]) { self.0 = self.0.wrapping_add(rhs.0) } }`
+- `impl std.ops.Sub for Wrapping[i8] { type Output = Wrapping[i8]; fn sub(self, rhs: Wrapping[i8]) -> Wrapping[i8] { Wrapping(self.0.wrapping_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Wrapping[i8] { fn sub_assign(&mut self, rhs: Wrapping[i8]) { self.0 = self.0.wrapping_sub(rhs.0) } }`
+- `impl std.ops.Mul for Wrapping[i8] { type Output = Wrapping[i8]; fn mul(self, rhs: Wrapping[i8]) -> Wrapping[i8] { Wrapping(self.0.wrapping_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Wrapping[i8] { fn mul_assign(&mut self, rhs: Wrapping[i8]) { self.0 = self.0.wrapping_mul(rhs.0) } }`
+- `impl std.ops.Div for Wrapping[i8] { type Output = Wrapping[i8]; fn div(self, rhs: Wrapping[i8]) -> Wrapping[i8] { if rhs.0 == -1 { Wrapping(self.0.wrapping_neg()) } else { Wrapping(self.0 / rhs.0) } } }`
+- `impl std.ops.DivAssign for Wrapping[i8] { fn div_assign(&mut self, rhs: Wrapping[i8]) { *self = *self / rhs } }`
+- `impl std.ops.Rem for Wrapping[i8] { type Output = Wrapping[i8]; fn rem(self, rhs: Wrapping[i8]) -> Wrapping[i8] { if rhs.0 == -1 { Wrapping(0) } else { Wrapping(self.0 % rhs.0) } } }`
+- `impl std.ops.RemAssign for Wrapping[i8] { fn rem_assign(&mut self, rhs: Wrapping[i8]) { *self = *self % rhs } }`
+- `impl std.ops.BitAnd for Wrapping[i8] { type Output = Wrapping[i8]; fn bitand(self, rhs: Wrapping[i8]) -> Wrapping[i8] { Wrapping(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Wrapping[i8] { fn bitand_assign(&mut self, rhs: Wrapping[i8]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Wrapping[i8] { type Output = Wrapping[i8]; fn bitor(self, rhs: Wrapping[i8]) -> Wrapping[i8] { Wrapping(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Wrapping[i8] { fn bitor_assign(&mut self, rhs: Wrapping[i8]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Wrapping[i8] { type Output = Wrapping[i8]; fn bitxor(self, rhs: Wrapping[i8]) -> Wrapping[i8] { Wrapping(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Wrapping[i8] { fn bitxor_assign(&mut self, rhs: Wrapping[i8]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Wrapping[i8] { type Output = Wrapping[i8]; fn not(self) -> Wrapping[i8] { Wrapping(!self.0) } }`
+- `impl std.ops.Neg for Wrapping[i8] { type Output = Wrapping[i8]; fn neg(self) -> Wrapping[i8] { Wrapping(self.0.wrapping_neg()) } }`
+- `impl std.ops.Shl[usize] for Wrapping[i8] { type Output = Wrapping[i8]; fn shl(self, rhs: usize) -> Wrapping[i8] { Wrapping(self.0 << ((rhs as u32) & 7u32)) } }`
+- `impl std.ops.ShlAssign[usize] for Wrapping[i8] { fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs } }`
+- `impl std.ops.Shr[usize] for Wrapping[i8] { type Output = Wrapping[i8]; fn shr(self, rhs: usize) -> Wrapping[i8] { Wrapping(self.0 >> ((rhs as u32) & 7u32)) } }`
+- `impl std.ops.ShrAssign[usize] for Wrapping[i8] { fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs } }`
+- `impl std.clone.Clone for Wrapping[i8] { fn clone(&self) -> Wrapping[i8] { Wrapping(self.0) } }`
+- `impl std.marker.Copy for Wrapping[i8] {}`
+- `impl std.cmp.Eq for Wrapping[i8] { fn eq(&self, other: &Wrapping[i8]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Wrapping[i8] { fn cmp(&self, other: &Wrapping[i8]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Wrapping[i8] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Wrapping[i8] { fn default() -> Wrapping[i8] { Wrapping(0) } }`
+- `impl std.fmt.Display for Wrapping[i8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Wrapping[i8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Wrapping[i8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Wrapping[i8]] for Wrapping[i8] { fn sum[I: Iterator[Item = Wrapping[i8]]](it: I) -> Wrapping[i8] { let mut s = Wrapping(0 as i8); for x in it { s = s + x }; s } }`
+**`impl Wrapping[i8]`**
+
+- `pub const MIN: Wrapping[i8] = Wrapping(i8.MIN)`
+- `pub const MAX: Wrapping[i8] = Wrapping(i8.MAX)`
+- `pub const BITS: u32 = 8`
+- `pub fn pow(self, exp: u32) -> Wrapping[i8]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn abs(self) -> Wrapping[i8]`
+- `pub fn is_negative(self) -> bool`
+
+- `impl std.ops.Add for Saturating[i8] { type Output = Saturating[i8]; fn add(self, rhs: Saturating[i8]) -> Saturating[i8] { Saturating(self.0.saturating_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Saturating[i8] { fn add_assign(&mut self, rhs: Saturating[i8]) { self.0 = self.0.saturating_add(rhs.0) } }`
+- `impl std.ops.Sub for Saturating[i8] { type Output = Saturating[i8]; fn sub(self, rhs: Saturating[i8]) -> Saturating[i8] { Saturating(self.0.saturating_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Saturating[i8] { fn sub_assign(&mut self, rhs: Saturating[i8]) { self.0 = self.0.saturating_sub(rhs.0) } }`
+- `impl std.ops.Mul for Saturating[i8] { type Output = Saturating[i8]; fn mul(self, rhs: Saturating[i8]) -> Saturating[i8] { Saturating(self.0.saturating_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Saturating[i8] { fn mul_assign(&mut self, rhs: Saturating[i8]) { self.0 = self.0.saturating_mul(rhs.0) } }`
+- `impl std.ops.Div for Saturating[i8] { type Output = Saturating[i8]; fn div(self, rhs: Saturating[i8]) -> Saturating[i8] { if rhs.0 == -1 { Saturating(self.0.saturating_neg()) } else { Saturating(self.0 / rhs.0) } } }`
+- `impl std.ops.DivAssign for Saturating[i8] { fn div_assign(&mut self, rhs: Saturating[i8]) { *self = *self / rhs } }`
+- `impl std.ops.BitAnd for Saturating[i8] { type Output = Saturating[i8]; fn bitand(self, rhs: Saturating[i8]) -> Saturating[i8] { Saturating(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Saturating[i8] { fn bitand_assign(&mut self, rhs: Saturating[i8]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Saturating[i8] { type Output = Saturating[i8]; fn bitor(self, rhs: Saturating[i8]) -> Saturating[i8] { Saturating(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Saturating[i8] { fn bitor_assign(&mut self, rhs: Saturating[i8]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Saturating[i8] { type Output = Saturating[i8]; fn bitxor(self, rhs: Saturating[i8]) -> Saturating[i8] { Saturating(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Saturating[i8] { fn bitxor_assign(&mut self, rhs: Saturating[i8]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Saturating[i8] { type Output = Saturating[i8]; fn not(self) -> Saturating[i8] { Saturating(!self.0) } }`
+- `impl std.ops.Neg for Saturating[i8] { type Output = Saturating[i8]; fn neg(self) -> Saturating[i8] { Saturating(self.0.saturating_neg()) } }`
+- `impl std.clone.Clone for Saturating[i8] { fn clone(&self) -> Saturating[i8] { Saturating(self.0) } }`
+- `impl std.marker.Copy for Saturating[i8] {}`
+- `impl std.cmp.Eq for Saturating[i8] { fn eq(&self, other: &Saturating[i8]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Saturating[i8] { fn cmp(&self, other: &Saturating[i8]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Saturating[i8] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Saturating[i8] { fn default() -> Saturating[i8] { Saturating(0) } }`
+- `impl std.fmt.Display for Saturating[i8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Saturating[i8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Saturating[i8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Saturating[i8]] for Saturating[i8] { fn sum[I: Iterator[Item = Saturating[i8]]](it: I) -> Saturating[i8] { let mut s = Saturating(0 as i8); for x in it { s = s + x }; s } }`
+**`impl Saturating[i8]`**
+
+- `pub const MIN: Saturating[i8] = Saturating(i8.MIN)`
+- `pub const MAX: Saturating[i8] = Saturating(i8.MAX)`
+- `pub const BITS: u32 = 8`
+- `pub fn pow(self, exp: u32) -> Saturating[i8]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn abs(self) -> Saturating[i8]`
+- `pub fn is_negative(self) -> bool`
+
+**`impl NonZero[i8]`**
+
+- `pub const BITS: u32 = 8`
+- `pub const MIN: NonZero[i8] = NonZero`
+- `pub const MAX: NonZero[i8] = NonZero`
+- `pub fn new(v: i8) -> Option[NonZero[i8]]` — v が 0 なら None
+- `pub unsafe fn new_unchecked(v: i8) -> NonZero[i8]` — 0 でないことを確かめずに作る。v は 0 であってはならない（0 なら未定義動作）
+- `pub fn get(self) -> i8`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn count_ones(self) -> u32`
+- `pub fn checked_mul(self, other: NonZero[i8]) -> Option[NonZero[i8]]` — 積があふれれば None
+- `pub fn saturating_mul(self, other: NonZero[i8]) -> NonZero[i8]`
+- `pub fn checked_pow(self, exp: u32) -> Option[NonZero[i8]]`
+- `pub fn is_negative(self) -> bool`
+- `pub fn is_positive(self) -> bool`
+- `pub fn checked_abs(self) -> Option[NonZero[i8]]` — 絶対値。MIN ではあふれるので None
+- `pub fn checked_neg(self) -> Option[NonZero[i8]]`
+- `pub fn unsigned_abs(self) -> NonZero[u8]`
+
+- `impl std.clone.Clone for NonZero[i8] { fn clone(&self) -> NonZero[i8] { NonZero { value: self.value } } }`
+- `impl std.marker.Copy for NonZero[i8] {}`
+- `impl std.cmp.Eq for NonZero[i8] { fn eq(&self, other: &NonZero[i8]) -> bool { self.value == other.value } }`
+- `impl std.cmp.Ord for NonZero[i8] { fn cmp(&self, other: &NonZero[i8]) -> std.cmp.Ordering { self.value.cmp(&other.value) } }`
+- `impl std.hash.Hash for NonZero[i8] { fn hash(&self, h: &mut std.hash.Hasher) { self.value.hash(h) } }`
+- `impl std.fmt.Display for NonZero[i8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.value.fmt(f) } }`
+- `impl std.fmt.Debug for NonZero[i8] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.value, f) } }`
+- `impl std.convert.From[NonZero[i8]] for i8 { fn from(n: NonZero[i8]) -> i8 { n.value } }`
+- `impl std.ops.BitOr for NonZero[i8] { type Output = NonZero[i8]; fn bitor(self, rhs: NonZero[i8]) -> NonZero[i8] { NonZero { value: self.value | rhs.value } } }`
+- `impl std.ops.BitOr[i8] for NonZero[i8] { type Output = NonZero[i8]; fn bitor(self, rhs: i8) -> NonZero[i8] { NonZero { value: self.value | rhs } } }`
+**`impl std.str.FromStr for NonZero[i8]`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[NonZero[i8], std.str.ParseIntError]`
+
+- `impl std.ops.Add for Wrapping[i16] { type Output = Wrapping[i16]; fn add(self, rhs: Wrapping[i16]) -> Wrapping[i16] { Wrapping(self.0.wrapping_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Wrapping[i16] { fn add_assign(&mut self, rhs: Wrapping[i16]) { self.0 = self.0.wrapping_add(rhs.0) } }`
+- `impl std.ops.Sub for Wrapping[i16] { type Output = Wrapping[i16]; fn sub(self, rhs: Wrapping[i16]) -> Wrapping[i16] { Wrapping(self.0.wrapping_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Wrapping[i16] { fn sub_assign(&mut self, rhs: Wrapping[i16]) { self.0 = self.0.wrapping_sub(rhs.0) } }`
+- `impl std.ops.Mul for Wrapping[i16] { type Output = Wrapping[i16]; fn mul(self, rhs: Wrapping[i16]) -> Wrapping[i16] { Wrapping(self.0.wrapping_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Wrapping[i16] { fn mul_assign(&mut self, rhs: Wrapping[i16]) { self.0 = self.0.wrapping_mul(rhs.0) } }`
+- `impl std.ops.Div for Wrapping[i16] { type Output = Wrapping[i16]; fn div(self, rhs: Wrapping[i16]) -> Wrapping[i16] { if rhs.0 == -1 { Wrapping(self.0.wrapping_neg()) } else { Wrapping(self.0 / rhs.0) } } }`
+- `impl std.ops.DivAssign for Wrapping[i16] { fn div_assign(&mut self, rhs: Wrapping[i16]) { *self = *self / rhs } }`
+- `impl std.ops.Rem for Wrapping[i16] { type Output = Wrapping[i16]; fn rem(self, rhs: Wrapping[i16]) -> Wrapping[i16] { if rhs.0 == -1 { Wrapping(0) } else { Wrapping(self.0 % rhs.0) } } }`
+- `impl std.ops.RemAssign for Wrapping[i16] { fn rem_assign(&mut self, rhs: Wrapping[i16]) { *self = *self % rhs } }`
+- `impl std.ops.BitAnd for Wrapping[i16] { type Output = Wrapping[i16]; fn bitand(self, rhs: Wrapping[i16]) -> Wrapping[i16] { Wrapping(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Wrapping[i16] { fn bitand_assign(&mut self, rhs: Wrapping[i16]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Wrapping[i16] { type Output = Wrapping[i16]; fn bitor(self, rhs: Wrapping[i16]) -> Wrapping[i16] { Wrapping(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Wrapping[i16] { fn bitor_assign(&mut self, rhs: Wrapping[i16]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Wrapping[i16] { type Output = Wrapping[i16]; fn bitxor(self, rhs: Wrapping[i16]) -> Wrapping[i16] { Wrapping(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Wrapping[i16] { fn bitxor_assign(&mut self, rhs: Wrapping[i16]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Wrapping[i16] { type Output = Wrapping[i16]; fn not(self) -> Wrapping[i16] { Wrapping(!self.0) } }`
+- `impl std.ops.Neg for Wrapping[i16] { type Output = Wrapping[i16]; fn neg(self) -> Wrapping[i16] { Wrapping(self.0.wrapping_neg()) } }`
+- `impl std.ops.Shl[usize] for Wrapping[i16] { type Output = Wrapping[i16]; fn shl(self, rhs: usize) -> Wrapping[i16] { Wrapping(self.0 << ((rhs as u32) & 15u32)) } }`
+- `impl std.ops.ShlAssign[usize] for Wrapping[i16] { fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs } }`
+- `impl std.ops.Shr[usize] for Wrapping[i16] { type Output = Wrapping[i16]; fn shr(self, rhs: usize) -> Wrapping[i16] { Wrapping(self.0 >> ((rhs as u32) & 15u32)) } }`
+- `impl std.ops.ShrAssign[usize] for Wrapping[i16] { fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs } }`
+- `impl std.clone.Clone for Wrapping[i16] { fn clone(&self) -> Wrapping[i16] { Wrapping(self.0) } }`
+- `impl std.marker.Copy for Wrapping[i16] {}`
+- `impl std.cmp.Eq for Wrapping[i16] { fn eq(&self, other: &Wrapping[i16]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Wrapping[i16] { fn cmp(&self, other: &Wrapping[i16]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Wrapping[i16] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Wrapping[i16] { fn default() -> Wrapping[i16] { Wrapping(0) } }`
+- `impl std.fmt.Display for Wrapping[i16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Wrapping[i16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Wrapping[i16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Wrapping[i16]] for Wrapping[i16] { fn sum[I: Iterator[Item = Wrapping[i16]]](it: I) -> Wrapping[i16] { let mut s = Wrapping(0 as i16); for x in it { s = s + x }; s } }`
+**`impl Wrapping[i16]`**
+
+- `pub const MIN: Wrapping[i16] = Wrapping(i16.MIN)`
+- `pub const MAX: Wrapping[i16] = Wrapping(i16.MAX)`
+- `pub const BITS: u32 = 16`
+- `pub fn pow(self, exp: u32) -> Wrapping[i16]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn abs(self) -> Wrapping[i16]`
+- `pub fn is_negative(self) -> bool`
+
+- `impl std.ops.Add for Saturating[i16] { type Output = Saturating[i16]; fn add(self, rhs: Saturating[i16]) -> Saturating[i16] { Saturating(self.0.saturating_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Saturating[i16] { fn add_assign(&mut self, rhs: Saturating[i16]) { self.0 = self.0.saturating_add(rhs.0) } }`
+- `impl std.ops.Sub for Saturating[i16] { type Output = Saturating[i16]; fn sub(self, rhs: Saturating[i16]) -> Saturating[i16] { Saturating(self.0.saturating_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Saturating[i16] { fn sub_assign(&mut self, rhs: Saturating[i16]) { self.0 = self.0.saturating_sub(rhs.0) } }`
+- `impl std.ops.Mul for Saturating[i16] { type Output = Saturating[i16]; fn mul(self, rhs: Saturating[i16]) -> Saturating[i16] { Saturating(self.0.saturating_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Saturating[i16] { fn mul_assign(&mut self, rhs: Saturating[i16]) { self.0 = self.0.saturating_mul(rhs.0) } }`
+- `impl std.ops.Div for Saturating[i16] { type Output = Saturating[i16]; fn div(self, rhs: Saturating[i16]) -> Saturating[i16] { if rhs.0 == -1 { Saturating(self.0.saturating_neg()) } else { Saturating(self.0 / rhs.0) } } }`
+- `impl std.ops.DivAssign for Saturating[i16] { fn div_assign(&mut self, rhs: Saturating[i16]) { *self = *self / rhs } }`
+- `impl std.ops.BitAnd for Saturating[i16] { type Output = Saturating[i16]; fn bitand(self, rhs: Saturating[i16]) -> Saturating[i16] { Saturating(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Saturating[i16] { fn bitand_assign(&mut self, rhs: Saturating[i16]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Saturating[i16] { type Output = Saturating[i16]; fn bitor(self, rhs: Saturating[i16]) -> Saturating[i16] { Saturating(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Saturating[i16] { fn bitor_assign(&mut self, rhs: Saturating[i16]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Saturating[i16] { type Output = Saturating[i16]; fn bitxor(self, rhs: Saturating[i16]) -> Saturating[i16] { Saturating(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Saturating[i16] { fn bitxor_assign(&mut self, rhs: Saturating[i16]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Saturating[i16] { type Output = Saturating[i16]; fn not(self) -> Saturating[i16] { Saturating(!self.0) } }`
+- `impl std.ops.Neg for Saturating[i16] { type Output = Saturating[i16]; fn neg(self) -> Saturating[i16] { Saturating(self.0.saturating_neg()) } }`
+- `impl std.clone.Clone for Saturating[i16] { fn clone(&self) -> Saturating[i16] { Saturating(self.0) } }`
+- `impl std.marker.Copy for Saturating[i16] {}`
+- `impl std.cmp.Eq for Saturating[i16] { fn eq(&self, other: &Saturating[i16]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Saturating[i16] { fn cmp(&self, other: &Saturating[i16]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Saturating[i16] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Saturating[i16] { fn default() -> Saturating[i16] { Saturating(0) } }`
+- `impl std.fmt.Display for Saturating[i16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Saturating[i16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Saturating[i16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Saturating[i16]] for Saturating[i16] { fn sum[I: Iterator[Item = Saturating[i16]]](it: I) -> Saturating[i16] { let mut s = Saturating(0 as i16); for x in it { s = s + x }; s } }`
+**`impl Saturating[i16]`**
+
+- `pub const MIN: Saturating[i16] = Saturating(i16.MIN)`
+- `pub const MAX: Saturating[i16] = Saturating(i16.MAX)`
+- `pub const BITS: u32 = 16`
+- `pub fn pow(self, exp: u32) -> Saturating[i16]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn abs(self) -> Saturating[i16]`
+- `pub fn is_negative(self) -> bool`
+
+**`impl NonZero[i16]`**
+
+- `pub const BITS: u32 = 16`
+- `pub const MIN: NonZero[i16] = NonZero`
+- `pub const MAX: NonZero[i16] = NonZero`
+- `pub fn new(v: i16) -> Option[NonZero[i16]]` — v が 0 なら None
+- `pub unsafe fn new_unchecked(v: i16) -> NonZero[i16]` — 0 でないことを確かめずに作る。v は 0 であってはならない（0 なら未定義動作）
+- `pub fn get(self) -> i16`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn count_ones(self) -> u32`
+- `pub fn checked_mul(self, other: NonZero[i16]) -> Option[NonZero[i16]]` — 積があふれれば None
+- `pub fn saturating_mul(self, other: NonZero[i16]) -> NonZero[i16]`
+- `pub fn checked_pow(self, exp: u32) -> Option[NonZero[i16]]`
+- `pub fn is_negative(self) -> bool`
+- `pub fn is_positive(self) -> bool`
+- `pub fn checked_abs(self) -> Option[NonZero[i16]]` — 絶対値。MIN ではあふれるので None
+- `pub fn checked_neg(self) -> Option[NonZero[i16]]`
+- `pub fn unsigned_abs(self) -> NonZero[u16]`
+
+- `impl std.clone.Clone for NonZero[i16] { fn clone(&self) -> NonZero[i16] { NonZero { value: self.value } } }`
+- `impl std.marker.Copy for NonZero[i16] {}`
+- `impl std.cmp.Eq for NonZero[i16] { fn eq(&self, other: &NonZero[i16]) -> bool { self.value == other.value } }`
+- `impl std.cmp.Ord for NonZero[i16] { fn cmp(&self, other: &NonZero[i16]) -> std.cmp.Ordering { self.value.cmp(&other.value) } }`
+- `impl std.hash.Hash for NonZero[i16] { fn hash(&self, h: &mut std.hash.Hasher) { self.value.hash(h) } }`
+- `impl std.fmt.Display for NonZero[i16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.value.fmt(f) } }`
+- `impl std.fmt.Debug for NonZero[i16] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.value, f) } }`
+- `impl std.convert.From[NonZero[i16]] for i16 { fn from(n: NonZero[i16]) -> i16 { n.value } }`
+- `impl std.ops.BitOr for NonZero[i16] { type Output = NonZero[i16]; fn bitor(self, rhs: NonZero[i16]) -> NonZero[i16] { NonZero { value: self.value | rhs.value } } }`
+- `impl std.ops.BitOr[i16] for NonZero[i16] { type Output = NonZero[i16]; fn bitor(self, rhs: i16) -> NonZero[i16] { NonZero { value: self.value | rhs } } }`
+**`impl std.str.FromStr for NonZero[i16]`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[NonZero[i16], std.str.ParseIntError]`
+
+- `impl std.ops.Add for Wrapping[i32] { type Output = Wrapping[i32]; fn add(self, rhs: Wrapping[i32]) -> Wrapping[i32] { Wrapping(self.0.wrapping_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Wrapping[i32] { fn add_assign(&mut self, rhs: Wrapping[i32]) { self.0 = self.0.wrapping_add(rhs.0) } }`
+- `impl std.ops.Sub for Wrapping[i32] { type Output = Wrapping[i32]; fn sub(self, rhs: Wrapping[i32]) -> Wrapping[i32] { Wrapping(self.0.wrapping_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Wrapping[i32] { fn sub_assign(&mut self, rhs: Wrapping[i32]) { self.0 = self.0.wrapping_sub(rhs.0) } }`
+- `impl std.ops.Mul for Wrapping[i32] { type Output = Wrapping[i32]; fn mul(self, rhs: Wrapping[i32]) -> Wrapping[i32] { Wrapping(self.0.wrapping_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Wrapping[i32] { fn mul_assign(&mut self, rhs: Wrapping[i32]) { self.0 = self.0.wrapping_mul(rhs.0) } }`
+- `impl std.ops.Div for Wrapping[i32] { type Output = Wrapping[i32]; fn div(self, rhs: Wrapping[i32]) -> Wrapping[i32] { if rhs.0 == -1 { Wrapping(self.0.wrapping_neg()) } else { Wrapping(self.0 / rhs.0) } } }`
+- `impl std.ops.DivAssign for Wrapping[i32] { fn div_assign(&mut self, rhs: Wrapping[i32]) { *self = *self / rhs } }`
+- `impl std.ops.Rem for Wrapping[i32] { type Output = Wrapping[i32]; fn rem(self, rhs: Wrapping[i32]) -> Wrapping[i32] { if rhs.0 == -1 { Wrapping(0) } else { Wrapping(self.0 % rhs.0) } } }`
+- `impl std.ops.RemAssign for Wrapping[i32] { fn rem_assign(&mut self, rhs: Wrapping[i32]) { *self = *self % rhs } }`
+- `impl std.ops.BitAnd for Wrapping[i32] { type Output = Wrapping[i32]; fn bitand(self, rhs: Wrapping[i32]) -> Wrapping[i32] { Wrapping(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Wrapping[i32] { fn bitand_assign(&mut self, rhs: Wrapping[i32]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Wrapping[i32] { type Output = Wrapping[i32]; fn bitor(self, rhs: Wrapping[i32]) -> Wrapping[i32] { Wrapping(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Wrapping[i32] { fn bitor_assign(&mut self, rhs: Wrapping[i32]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Wrapping[i32] { type Output = Wrapping[i32]; fn bitxor(self, rhs: Wrapping[i32]) -> Wrapping[i32] { Wrapping(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Wrapping[i32] { fn bitxor_assign(&mut self, rhs: Wrapping[i32]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Wrapping[i32] { type Output = Wrapping[i32]; fn not(self) -> Wrapping[i32] { Wrapping(!self.0) } }`
+- `impl std.ops.Neg for Wrapping[i32] { type Output = Wrapping[i32]; fn neg(self) -> Wrapping[i32] { Wrapping(self.0.wrapping_neg()) } }`
+- `impl std.ops.Shl[usize] for Wrapping[i32] { type Output = Wrapping[i32]; fn shl(self, rhs: usize) -> Wrapping[i32] { Wrapping(self.0 << ((rhs as u32) & 31u32)) } }`
+- `impl std.ops.ShlAssign[usize] for Wrapping[i32] { fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs } }`
+- `impl std.ops.Shr[usize] for Wrapping[i32] { type Output = Wrapping[i32]; fn shr(self, rhs: usize) -> Wrapping[i32] { Wrapping(self.0 >> ((rhs as u32) & 31u32)) } }`
+- `impl std.ops.ShrAssign[usize] for Wrapping[i32] { fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs } }`
+- `impl std.clone.Clone for Wrapping[i32] { fn clone(&self) -> Wrapping[i32] { Wrapping(self.0) } }`
+- `impl std.marker.Copy for Wrapping[i32] {}`
+- `impl std.cmp.Eq for Wrapping[i32] { fn eq(&self, other: &Wrapping[i32]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Wrapping[i32] { fn cmp(&self, other: &Wrapping[i32]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Wrapping[i32] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Wrapping[i32] { fn default() -> Wrapping[i32] { Wrapping(0) } }`
+- `impl std.fmt.Display for Wrapping[i32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Wrapping[i32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Wrapping[i32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Wrapping[i32]] for Wrapping[i32] { fn sum[I: Iterator[Item = Wrapping[i32]]](it: I) -> Wrapping[i32] { let mut s = Wrapping(0 as i32); for x in it { s = s + x }; s } }`
+**`impl Wrapping[i32]`**
+
+- `pub const MIN: Wrapping[i32] = Wrapping(i32.MIN)`
+- `pub const MAX: Wrapping[i32] = Wrapping(i32.MAX)`
+- `pub const BITS: u32 = 32`
+- `pub fn pow(self, exp: u32) -> Wrapping[i32]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn abs(self) -> Wrapping[i32]`
+- `pub fn is_negative(self) -> bool`
+
+- `impl std.ops.Add for Saturating[i32] { type Output = Saturating[i32]; fn add(self, rhs: Saturating[i32]) -> Saturating[i32] { Saturating(self.0.saturating_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Saturating[i32] { fn add_assign(&mut self, rhs: Saturating[i32]) { self.0 = self.0.saturating_add(rhs.0) } }`
+- `impl std.ops.Sub for Saturating[i32] { type Output = Saturating[i32]; fn sub(self, rhs: Saturating[i32]) -> Saturating[i32] { Saturating(self.0.saturating_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Saturating[i32] { fn sub_assign(&mut self, rhs: Saturating[i32]) { self.0 = self.0.saturating_sub(rhs.0) } }`
+- `impl std.ops.Mul for Saturating[i32] { type Output = Saturating[i32]; fn mul(self, rhs: Saturating[i32]) -> Saturating[i32] { Saturating(self.0.saturating_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Saturating[i32] { fn mul_assign(&mut self, rhs: Saturating[i32]) { self.0 = self.0.saturating_mul(rhs.0) } }`
+- `impl std.ops.Div for Saturating[i32] { type Output = Saturating[i32]; fn div(self, rhs: Saturating[i32]) -> Saturating[i32] { if rhs.0 == -1 { Saturating(self.0.saturating_neg()) } else { Saturating(self.0 / rhs.0) } } }`
+- `impl std.ops.DivAssign for Saturating[i32] { fn div_assign(&mut self, rhs: Saturating[i32]) { *self = *self / rhs } }`
+- `impl std.ops.BitAnd for Saturating[i32] { type Output = Saturating[i32]; fn bitand(self, rhs: Saturating[i32]) -> Saturating[i32] { Saturating(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Saturating[i32] { fn bitand_assign(&mut self, rhs: Saturating[i32]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Saturating[i32] { type Output = Saturating[i32]; fn bitor(self, rhs: Saturating[i32]) -> Saturating[i32] { Saturating(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Saturating[i32] { fn bitor_assign(&mut self, rhs: Saturating[i32]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Saturating[i32] { type Output = Saturating[i32]; fn bitxor(self, rhs: Saturating[i32]) -> Saturating[i32] { Saturating(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Saturating[i32] { fn bitxor_assign(&mut self, rhs: Saturating[i32]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Saturating[i32] { type Output = Saturating[i32]; fn not(self) -> Saturating[i32] { Saturating(!self.0) } }`
+- `impl std.ops.Neg for Saturating[i32] { type Output = Saturating[i32]; fn neg(self) -> Saturating[i32] { Saturating(self.0.saturating_neg()) } }`
+- `impl std.clone.Clone for Saturating[i32] { fn clone(&self) -> Saturating[i32] { Saturating(self.0) } }`
+- `impl std.marker.Copy for Saturating[i32] {}`
+- `impl std.cmp.Eq for Saturating[i32] { fn eq(&self, other: &Saturating[i32]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Saturating[i32] { fn cmp(&self, other: &Saturating[i32]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Saturating[i32] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Saturating[i32] { fn default() -> Saturating[i32] { Saturating(0) } }`
+- `impl std.fmt.Display for Saturating[i32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Saturating[i32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Saturating[i32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Saturating[i32]] for Saturating[i32] { fn sum[I: Iterator[Item = Saturating[i32]]](it: I) -> Saturating[i32] { let mut s = Saturating(0 as i32); for x in it { s = s + x }; s } }`
+**`impl Saturating[i32]`**
+
+- `pub const MIN: Saturating[i32] = Saturating(i32.MIN)`
+- `pub const MAX: Saturating[i32] = Saturating(i32.MAX)`
+- `pub const BITS: u32 = 32`
+- `pub fn pow(self, exp: u32) -> Saturating[i32]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn abs(self) -> Saturating[i32]`
+- `pub fn is_negative(self) -> bool`
+
+**`impl NonZero[i32]`**
+
+- `pub const BITS: u32 = 32`
+- `pub const MIN: NonZero[i32] = NonZero`
+- `pub const MAX: NonZero[i32] = NonZero`
+- `pub fn new(v: i32) -> Option[NonZero[i32]]` — v が 0 なら None
+- `pub unsafe fn new_unchecked(v: i32) -> NonZero[i32]` — 0 でないことを確かめずに作る。v は 0 であってはならない（0 なら未定義動作）
+- `pub fn get(self) -> i32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn count_ones(self) -> u32`
+- `pub fn checked_mul(self, other: NonZero[i32]) -> Option[NonZero[i32]]` — 積があふれれば None
+- `pub fn saturating_mul(self, other: NonZero[i32]) -> NonZero[i32]`
+- `pub fn checked_pow(self, exp: u32) -> Option[NonZero[i32]]`
+- `pub fn is_negative(self) -> bool`
+- `pub fn is_positive(self) -> bool`
+- `pub fn checked_abs(self) -> Option[NonZero[i32]]` — 絶対値。MIN ではあふれるので None
+- `pub fn checked_neg(self) -> Option[NonZero[i32]]`
+- `pub fn unsigned_abs(self) -> NonZero[u32]`
+
+- `impl std.clone.Clone for NonZero[i32] { fn clone(&self) -> NonZero[i32] { NonZero { value: self.value } } }`
+- `impl std.marker.Copy for NonZero[i32] {}`
+- `impl std.cmp.Eq for NonZero[i32] { fn eq(&self, other: &NonZero[i32]) -> bool { self.value == other.value } }`
+- `impl std.cmp.Ord for NonZero[i32] { fn cmp(&self, other: &NonZero[i32]) -> std.cmp.Ordering { self.value.cmp(&other.value) } }`
+- `impl std.hash.Hash for NonZero[i32] { fn hash(&self, h: &mut std.hash.Hasher) { self.value.hash(h) } }`
+- `impl std.fmt.Display for NonZero[i32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.value.fmt(f) } }`
+- `impl std.fmt.Debug for NonZero[i32] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.value, f) } }`
+- `impl std.convert.From[NonZero[i32]] for i32 { fn from(n: NonZero[i32]) -> i32 { n.value } }`
+- `impl std.ops.BitOr for NonZero[i32] { type Output = NonZero[i32]; fn bitor(self, rhs: NonZero[i32]) -> NonZero[i32] { NonZero { value: self.value | rhs.value } } }`
+- `impl std.ops.BitOr[i32] for NonZero[i32] { type Output = NonZero[i32]; fn bitor(self, rhs: i32) -> NonZero[i32] { NonZero { value: self.value | rhs } } }`
+**`impl std.str.FromStr for NonZero[i32]`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[NonZero[i32], std.str.ParseIntError]`
+
+- `impl std.ops.Add for Wrapping[i64] { type Output = Wrapping[i64]; fn add(self, rhs: Wrapping[i64]) -> Wrapping[i64] { Wrapping(self.0.wrapping_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Wrapping[i64] { fn add_assign(&mut self, rhs: Wrapping[i64]) { self.0 = self.0.wrapping_add(rhs.0) } }`
+- `impl std.ops.Sub for Wrapping[i64] { type Output = Wrapping[i64]; fn sub(self, rhs: Wrapping[i64]) -> Wrapping[i64] { Wrapping(self.0.wrapping_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Wrapping[i64] { fn sub_assign(&mut self, rhs: Wrapping[i64]) { self.0 = self.0.wrapping_sub(rhs.0) } }`
+- `impl std.ops.Mul for Wrapping[i64] { type Output = Wrapping[i64]; fn mul(self, rhs: Wrapping[i64]) -> Wrapping[i64] { Wrapping(self.0.wrapping_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Wrapping[i64] { fn mul_assign(&mut self, rhs: Wrapping[i64]) { self.0 = self.0.wrapping_mul(rhs.0) } }`
+- `impl std.ops.Div for Wrapping[i64] { type Output = Wrapping[i64]; fn div(self, rhs: Wrapping[i64]) -> Wrapping[i64] { if rhs.0 == -1 { Wrapping(self.0.wrapping_neg()) } else { Wrapping(self.0 / rhs.0) } } }`
+- `impl std.ops.DivAssign for Wrapping[i64] { fn div_assign(&mut self, rhs: Wrapping[i64]) { *self = *self / rhs } }`
+- `impl std.ops.Rem for Wrapping[i64] { type Output = Wrapping[i64]; fn rem(self, rhs: Wrapping[i64]) -> Wrapping[i64] { if rhs.0 == -1 { Wrapping(0) } else { Wrapping(self.0 % rhs.0) } } }`
+- `impl std.ops.RemAssign for Wrapping[i64] { fn rem_assign(&mut self, rhs: Wrapping[i64]) { *self = *self % rhs } }`
+- `impl std.ops.BitAnd for Wrapping[i64] { type Output = Wrapping[i64]; fn bitand(self, rhs: Wrapping[i64]) -> Wrapping[i64] { Wrapping(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Wrapping[i64] { fn bitand_assign(&mut self, rhs: Wrapping[i64]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Wrapping[i64] { type Output = Wrapping[i64]; fn bitor(self, rhs: Wrapping[i64]) -> Wrapping[i64] { Wrapping(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Wrapping[i64] { fn bitor_assign(&mut self, rhs: Wrapping[i64]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Wrapping[i64] { type Output = Wrapping[i64]; fn bitxor(self, rhs: Wrapping[i64]) -> Wrapping[i64] { Wrapping(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Wrapping[i64] { fn bitxor_assign(&mut self, rhs: Wrapping[i64]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Wrapping[i64] { type Output = Wrapping[i64]; fn not(self) -> Wrapping[i64] { Wrapping(!self.0) } }`
+- `impl std.ops.Neg for Wrapping[i64] { type Output = Wrapping[i64]; fn neg(self) -> Wrapping[i64] { Wrapping(self.0.wrapping_neg()) } }`
+- `impl std.ops.Shl[usize] for Wrapping[i64] { type Output = Wrapping[i64]; fn shl(self, rhs: usize) -> Wrapping[i64] { Wrapping(self.0 << ((rhs as u32) & 63u32)) } }`
+- `impl std.ops.ShlAssign[usize] for Wrapping[i64] { fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs } }`
+- `impl std.ops.Shr[usize] for Wrapping[i64] { type Output = Wrapping[i64]; fn shr(self, rhs: usize) -> Wrapping[i64] { Wrapping(self.0 >> ((rhs as u32) & 63u32)) } }`
+- `impl std.ops.ShrAssign[usize] for Wrapping[i64] { fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs } }`
+- `impl std.clone.Clone for Wrapping[i64] { fn clone(&self) -> Wrapping[i64] { Wrapping(self.0) } }`
+- `impl std.marker.Copy for Wrapping[i64] {}`
+- `impl std.cmp.Eq for Wrapping[i64] { fn eq(&self, other: &Wrapping[i64]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Wrapping[i64] { fn cmp(&self, other: &Wrapping[i64]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Wrapping[i64] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Wrapping[i64] { fn default() -> Wrapping[i64] { Wrapping(0) } }`
+- `impl std.fmt.Display for Wrapping[i64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Wrapping[i64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Wrapping[i64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Wrapping[i64]] for Wrapping[i64] { fn sum[I: Iterator[Item = Wrapping[i64]]](it: I) -> Wrapping[i64] { let mut s = Wrapping(0 as i64); for x in it { s = s + x }; s } }`
+**`impl Wrapping[i64]`**
+
+- `pub const MIN: Wrapping[i64] = Wrapping(i64.MIN)`
+- `pub const MAX: Wrapping[i64] = Wrapping(i64.MAX)`
+- `pub const BITS: u32 = 64`
+- `pub fn pow(self, exp: u32) -> Wrapping[i64]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn abs(self) -> Wrapping[i64]`
+- `pub fn is_negative(self) -> bool`
+
+- `impl std.ops.Add for Saturating[i64] { type Output = Saturating[i64]; fn add(self, rhs: Saturating[i64]) -> Saturating[i64] { Saturating(self.0.saturating_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Saturating[i64] { fn add_assign(&mut self, rhs: Saturating[i64]) { self.0 = self.0.saturating_add(rhs.0) } }`
+- `impl std.ops.Sub for Saturating[i64] { type Output = Saturating[i64]; fn sub(self, rhs: Saturating[i64]) -> Saturating[i64] { Saturating(self.0.saturating_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Saturating[i64] { fn sub_assign(&mut self, rhs: Saturating[i64]) { self.0 = self.0.saturating_sub(rhs.0) } }`
+- `impl std.ops.Mul for Saturating[i64] { type Output = Saturating[i64]; fn mul(self, rhs: Saturating[i64]) -> Saturating[i64] { Saturating(self.0.saturating_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Saturating[i64] { fn mul_assign(&mut self, rhs: Saturating[i64]) { self.0 = self.0.saturating_mul(rhs.0) } }`
+- `impl std.ops.Div for Saturating[i64] { type Output = Saturating[i64]; fn div(self, rhs: Saturating[i64]) -> Saturating[i64] { if rhs.0 == -1 { Saturating(self.0.saturating_neg()) } else { Saturating(self.0 / rhs.0) } } }`
+- `impl std.ops.DivAssign for Saturating[i64] { fn div_assign(&mut self, rhs: Saturating[i64]) { *self = *self / rhs } }`
+- `impl std.ops.BitAnd for Saturating[i64] { type Output = Saturating[i64]; fn bitand(self, rhs: Saturating[i64]) -> Saturating[i64] { Saturating(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Saturating[i64] { fn bitand_assign(&mut self, rhs: Saturating[i64]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Saturating[i64] { type Output = Saturating[i64]; fn bitor(self, rhs: Saturating[i64]) -> Saturating[i64] { Saturating(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Saturating[i64] { fn bitor_assign(&mut self, rhs: Saturating[i64]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Saturating[i64] { type Output = Saturating[i64]; fn bitxor(self, rhs: Saturating[i64]) -> Saturating[i64] { Saturating(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Saturating[i64] { fn bitxor_assign(&mut self, rhs: Saturating[i64]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Saturating[i64] { type Output = Saturating[i64]; fn not(self) -> Saturating[i64] { Saturating(!self.0) } }`
+- `impl std.ops.Neg for Saturating[i64] { type Output = Saturating[i64]; fn neg(self) -> Saturating[i64] { Saturating(self.0.saturating_neg()) } }`
+- `impl std.clone.Clone for Saturating[i64] { fn clone(&self) -> Saturating[i64] { Saturating(self.0) } }`
+- `impl std.marker.Copy for Saturating[i64] {}`
+- `impl std.cmp.Eq for Saturating[i64] { fn eq(&self, other: &Saturating[i64]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Saturating[i64] { fn cmp(&self, other: &Saturating[i64]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Saturating[i64] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Saturating[i64] { fn default() -> Saturating[i64] { Saturating(0) } }`
+- `impl std.fmt.Display for Saturating[i64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Saturating[i64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Saturating[i64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Saturating[i64]] for Saturating[i64] { fn sum[I: Iterator[Item = Saturating[i64]]](it: I) -> Saturating[i64] { let mut s = Saturating(0 as i64); for x in it { s = s + x }; s } }`
+**`impl Saturating[i64]`**
+
+- `pub const MIN: Saturating[i64] = Saturating(i64.MIN)`
+- `pub const MAX: Saturating[i64] = Saturating(i64.MAX)`
+- `pub const BITS: u32 = 64`
+- `pub fn pow(self, exp: u32) -> Saturating[i64]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn abs(self) -> Saturating[i64]`
+- `pub fn is_negative(self) -> bool`
+
+**`impl NonZero[i64]`**
+
+- `pub const BITS: u32 = 64`
+- `pub const MIN: NonZero[i64] = NonZero`
+- `pub const MAX: NonZero[i64] = NonZero`
+- `pub fn new(v: i64) -> Option[NonZero[i64]]` — v が 0 なら None
+- `pub unsafe fn new_unchecked(v: i64) -> NonZero[i64]` — 0 でないことを確かめずに作る。v は 0 であってはならない（0 なら未定義動作）
+- `pub fn get(self) -> i64`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn count_ones(self) -> u32`
+- `pub fn checked_mul(self, other: NonZero[i64]) -> Option[NonZero[i64]]` — 積があふれれば None
+- `pub fn saturating_mul(self, other: NonZero[i64]) -> NonZero[i64]`
+- `pub fn checked_pow(self, exp: u32) -> Option[NonZero[i64]]`
+- `pub fn is_negative(self) -> bool`
+- `pub fn is_positive(self) -> bool`
+- `pub fn checked_abs(self) -> Option[NonZero[i64]]` — 絶対値。MIN ではあふれるので None
+- `pub fn checked_neg(self) -> Option[NonZero[i64]]`
+- `pub fn unsigned_abs(self) -> NonZero[u64]`
+
+- `impl std.clone.Clone for NonZero[i64] { fn clone(&self) -> NonZero[i64] { NonZero { value: self.value } } }`
+- `impl std.marker.Copy for NonZero[i64] {}`
+- `impl std.cmp.Eq for NonZero[i64] { fn eq(&self, other: &NonZero[i64]) -> bool { self.value == other.value } }`
+- `impl std.cmp.Ord for NonZero[i64] { fn cmp(&self, other: &NonZero[i64]) -> std.cmp.Ordering { self.value.cmp(&other.value) } }`
+- `impl std.hash.Hash for NonZero[i64] { fn hash(&self, h: &mut std.hash.Hasher) { self.value.hash(h) } }`
+- `impl std.fmt.Display for NonZero[i64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.value.fmt(f) } }`
+- `impl std.fmt.Debug for NonZero[i64] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.value, f) } }`
+- `impl std.convert.From[NonZero[i64]] for i64 { fn from(n: NonZero[i64]) -> i64 { n.value } }`
+- `impl std.ops.BitOr for NonZero[i64] { type Output = NonZero[i64]; fn bitor(self, rhs: NonZero[i64]) -> NonZero[i64] { NonZero { value: self.value | rhs.value } } }`
+- `impl std.ops.BitOr[i64] for NonZero[i64] { type Output = NonZero[i64]; fn bitor(self, rhs: i64) -> NonZero[i64] { NonZero { value: self.value | rhs } } }`
+**`impl std.str.FromStr for NonZero[i64]`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[NonZero[i64], std.str.ParseIntError]`
+
+- `impl std.ops.Add for Wrapping[i128] { type Output = Wrapping[i128]; fn add(self, rhs: Wrapping[i128]) -> Wrapping[i128] { Wrapping(self.0.wrapping_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Wrapping[i128] { fn add_assign(&mut self, rhs: Wrapping[i128]) { self.0 = self.0.wrapping_add(rhs.0) } }`
+- `impl std.ops.Sub for Wrapping[i128] { type Output = Wrapping[i128]; fn sub(self, rhs: Wrapping[i128]) -> Wrapping[i128] { Wrapping(self.0.wrapping_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Wrapping[i128] { fn sub_assign(&mut self, rhs: Wrapping[i128]) { self.0 = self.0.wrapping_sub(rhs.0) } }`
+- `impl std.ops.Mul for Wrapping[i128] { type Output = Wrapping[i128]; fn mul(self, rhs: Wrapping[i128]) -> Wrapping[i128] { Wrapping(self.0.wrapping_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Wrapping[i128] { fn mul_assign(&mut self, rhs: Wrapping[i128]) { self.0 = self.0.wrapping_mul(rhs.0) } }`
+- `impl std.ops.Div for Wrapping[i128] { type Output = Wrapping[i128]; fn div(self, rhs: Wrapping[i128]) -> Wrapping[i128] { if rhs.0 == -1 { Wrapping(self.0.wrapping_neg()) } else { Wrapping(self.0 / rhs.0) } } }`
+- `impl std.ops.DivAssign for Wrapping[i128] { fn div_assign(&mut self, rhs: Wrapping[i128]) { *self = *self / rhs } }`
+- `impl std.ops.Rem for Wrapping[i128] { type Output = Wrapping[i128]; fn rem(self, rhs: Wrapping[i128]) -> Wrapping[i128] { if rhs.0 == -1 { Wrapping(0) } else { Wrapping(self.0 % rhs.0) } } }`
+- `impl std.ops.RemAssign for Wrapping[i128] { fn rem_assign(&mut self, rhs: Wrapping[i128]) { *self = *self % rhs } }`
+- `impl std.ops.BitAnd for Wrapping[i128] { type Output = Wrapping[i128]; fn bitand(self, rhs: Wrapping[i128]) -> Wrapping[i128] { Wrapping(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Wrapping[i128] { fn bitand_assign(&mut self, rhs: Wrapping[i128]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Wrapping[i128] { type Output = Wrapping[i128]; fn bitor(self, rhs: Wrapping[i128]) -> Wrapping[i128] { Wrapping(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Wrapping[i128] { fn bitor_assign(&mut self, rhs: Wrapping[i128]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Wrapping[i128] { type Output = Wrapping[i128]; fn bitxor(self, rhs: Wrapping[i128]) -> Wrapping[i128] { Wrapping(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Wrapping[i128] { fn bitxor_assign(&mut self, rhs: Wrapping[i128]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Wrapping[i128] { type Output = Wrapping[i128]; fn not(self) -> Wrapping[i128] { Wrapping(!self.0) } }`
+- `impl std.ops.Neg for Wrapping[i128] { type Output = Wrapping[i128]; fn neg(self) -> Wrapping[i128] { Wrapping(self.0.wrapping_neg()) } }`
+- `impl std.ops.Shl[usize] for Wrapping[i128] { type Output = Wrapping[i128]; fn shl(self, rhs: usize) -> Wrapping[i128] { Wrapping(self.0 << ((rhs as u32) & 127u32)) } }`
+- `impl std.ops.ShlAssign[usize] for Wrapping[i128] { fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs } }`
+- `impl std.ops.Shr[usize] for Wrapping[i128] { type Output = Wrapping[i128]; fn shr(self, rhs: usize) -> Wrapping[i128] { Wrapping(self.0 >> ((rhs as u32) & 127u32)) } }`
+- `impl std.ops.ShrAssign[usize] for Wrapping[i128] { fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs } }`
+- `impl std.clone.Clone for Wrapping[i128] { fn clone(&self) -> Wrapping[i128] { Wrapping(self.0) } }`
+- `impl std.marker.Copy for Wrapping[i128] {}`
+- `impl std.cmp.Eq for Wrapping[i128] { fn eq(&self, other: &Wrapping[i128]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Wrapping[i128] { fn cmp(&self, other: &Wrapping[i128]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Wrapping[i128] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Wrapping[i128] { fn default() -> Wrapping[i128] { Wrapping(0) } }`
+- `impl std.fmt.Display for Wrapping[i128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Wrapping[i128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Wrapping[i128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Wrapping[i128]] for Wrapping[i128] { fn sum[I: Iterator[Item = Wrapping[i128]]](it: I) -> Wrapping[i128] { let mut s = Wrapping(0 as i128); for x in it { s = s + x }; s } }`
+**`impl Wrapping[i128]`**
+
+- `pub const MIN: Wrapping[i128] = Wrapping(i128.MIN)`
+- `pub const MAX: Wrapping[i128] = Wrapping(i128.MAX)`
+- `pub const BITS: u32 = 128`
+- `pub fn pow(self, exp: u32) -> Wrapping[i128]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn abs(self) -> Wrapping[i128]`
+- `pub fn is_negative(self) -> bool`
+
+- `impl std.ops.Add for Saturating[i128] { type Output = Saturating[i128]; fn add(self, rhs: Saturating[i128]) -> Saturating[i128] { Saturating(self.0.saturating_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Saturating[i128] { fn add_assign(&mut self, rhs: Saturating[i128]) { self.0 = self.0.saturating_add(rhs.0) } }`
+- `impl std.ops.Sub for Saturating[i128] { type Output = Saturating[i128]; fn sub(self, rhs: Saturating[i128]) -> Saturating[i128] { Saturating(self.0.saturating_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Saturating[i128] { fn sub_assign(&mut self, rhs: Saturating[i128]) { self.0 = self.0.saturating_sub(rhs.0) } }`
+- `impl std.ops.Mul for Saturating[i128] { type Output = Saturating[i128]; fn mul(self, rhs: Saturating[i128]) -> Saturating[i128] { Saturating(self.0.saturating_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Saturating[i128] { fn mul_assign(&mut self, rhs: Saturating[i128]) { self.0 = self.0.saturating_mul(rhs.0) } }`
+- `impl std.ops.Div for Saturating[i128] { type Output = Saturating[i128]; fn div(self, rhs: Saturating[i128]) -> Saturating[i128] { if rhs.0 == -1 { Saturating(self.0.saturating_neg()) } else { Saturating(self.0 / rhs.0) } } }`
+- `impl std.ops.DivAssign for Saturating[i128] { fn div_assign(&mut self, rhs: Saturating[i128]) { *self = *self / rhs } }`
+- `impl std.ops.BitAnd for Saturating[i128] { type Output = Saturating[i128]; fn bitand(self, rhs: Saturating[i128]) -> Saturating[i128] { Saturating(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Saturating[i128] { fn bitand_assign(&mut self, rhs: Saturating[i128]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Saturating[i128] { type Output = Saturating[i128]; fn bitor(self, rhs: Saturating[i128]) -> Saturating[i128] { Saturating(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Saturating[i128] { fn bitor_assign(&mut self, rhs: Saturating[i128]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Saturating[i128] { type Output = Saturating[i128]; fn bitxor(self, rhs: Saturating[i128]) -> Saturating[i128] { Saturating(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Saturating[i128] { fn bitxor_assign(&mut self, rhs: Saturating[i128]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Saturating[i128] { type Output = Saturating[i128]; fn not(self) -> Saturating[i128] { Saturating(!self.0) } }`
+- `impl std.ops.Neg for Saturating[i128] { type Output = Saturating[i128]; fn neg(self) -> Saturating[i128] { Saturating(self.0.saturating_neg()) } }`
+- `impl std.clone.Clone for Saturating[i128] { fn clone(&self) -> Saturating[i128] { Saturating(self.0) } }`
+- `impl std.marker.Copy for Saturating[i128] {}`
+- `impl std.cmp.Eq for Saturating[i128] { fn eq(&self, other: &Saturating[i128]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Saturating[i128] { fn cmp(&self, other: &Saturating[i128]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Saturating[i128] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Saturating[i128] { fn default() -> Saturating[i128] { Saturating(0) } }`
+- `impl std.fmt.Display for Saturating[i128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Saturating[i128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Saturating[i128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Saturating[i128]] for Saturating[i128] { fn sum[I: Iterator[Item = Saturating[i128]]](it: I) -> Saturating[i128] { let mut s = Saturating(0 as i128); for x in it { s = s + x }; s } }`
+**`impl Saturating[i128]`**
+
+- `pub const MIN: Saturating[i128] = Saturating(i128.MIN)`
+- `pub const MAX: Saturating[i128] = Saturating(i128.MAX)`
+- `pub const BITS: u32 = 128`
+- `pub fn pow(self, exp: u32) -> Saturating[i128]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn abs(self) -> Saturating[i128]`
+- `pub fn is_negative(self) -> bool`
+
+**`impl NonZero[i128]`**
+
+- `pub const BITS: u32 = 128`
+- `pub const MIN: NonZero[i128] = NonZero`
+- `pub const MAX: NonZero[i128] = NonZero`
+- `pub fn new(v: i128) -> Option[NonZero[i128]]` — v が 0 なら None
+- `pub unsafe fn new_unchecked(v: i128) -> NonZero[i128]` — 0 でないことを確かめずに作る。v は 0 であってはならない（0 なら未定義動作）
+- `pub fn get(self) -> i128`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn count_ones(self) -> u32`
+- `pub fn checked_mul(self, other: NonZero[i128]) -> Option[NonZero[i128]]` — 積があふれれば None
+- `pub fn saturating_mul(self, other: NonZero[i128]) -> NonZero[i128]`
+- `pub fn checked_pow(self, exp: u32) -> Option[NonZero[i128]]`
+- `pub fn is_negative(self) -> bool`
+- `pub fn is_positive(self) -> bool`
+- `pub fn checked_abs(self) -> Option[NonZero[i128]]` — 絶対値。MIN ではあふれるので None
+- `pub fn checked_neg(self) -> Option[NonZero[i128]]`
+- `pub fn unsigned_abs(self) -> NonZero[u128]`
+
+- `impl std.clone.Clone for NonZero[i128] { fn clone(&self) -> NonZero[i128] { NonZero { value: self.value } } }`
+- `impl std.marker.Copy for NonZero[i128] {}`
+- `impl std.cmp.Eq for NonZero[i128] { fn eq(&self, other: &NonZero[i128]) -> bool { self.value == other.value } }`
+- `impl std.cmp.Ord for NonZero[i128] { fn cmp(&self, other: &NonZero[i128]) -> std.cmp.Ordering { self.value.cmp(&other.value) } }`
+- `impl std.hash.Hash for NonZero[i128] { fn hash(&self, h: &mut std.hash.Hasher) { self.value.hash(h) } }`
+- `impl std.fmt.Display for NonZero[i128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.value.fmt(f) } }`
+- `impl std.fmt.Debug for NonZero[i128] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.value, f) } }`
+- `impl std.convert.From[NonZero[i128]] for i128 { fn from(n: NonZero[i128]) -> i128 { n.value } }`
+- `impl std.ops.BitOr for NonZero[i128] { type Output = NonZero[i128]; fn bitor(self, rhs: NonZero[i128]) -> NonZero[i128] { NonZero { value: self.value | rhs.value } } }`
+- `impl std.ops.BitOr[i128] for NonZero[i128] { type Output = NonZero[i128]; fn bitor(self, rhs: i128) -> NonZero[i128] { NonZero { value: self.value | rhs } } }`
+**`impl std.str.FromStr for NonZero[i128]`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[NonZero[i128], std.str.ParseIntError]`
+
+- `impl std.ops.Add for Wrapping[isize] { type Output = Wrapping[isize]; fn add(self, rhs: Wrapping[isize]) -> Wrapping[isize] { Wrapping(self.0.wrapping_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Wrapping[isize] { fn add_assign(&mut self, rhs: Wrapping[isize]) { self.0 = self.0.wrapping_add(rhs.0) } }`
+- `impl std.ops.Sub for Wrapping[isize] { type Output = Wrapping[isize]; fn sub(self, rhs: Wrapping[isize]) -> Wrapping[isize] { Wrapping(self.0.wrapping_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Wrapping[isize] { fn sub_assign(&mut self, rhs: Wrapping[isize]) { self.0 = self.0.wrapping_sub(rhs.0) } }`
+- `impl std.ops.Mul for Wrapping[isize] { type Output = Wrapping[isize]; fn mul(self, rhs: Wrapping[isize]) -> Wrapping[isize] { Wrapping(self.0.wrapping_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Wrapping[isize] { fn mul_assign(&mut self, rhs: Wrapping[isize]) { self.0 = self.0.wrapping_mul(rhs.0) } }`
+- `impl std.ops.Div for Wrapping[isize] { type Output = Wrapping[isize]; fn div(self, rhs: Wrapping[isize]) -> Wrapping[isize] { if rhs.0 == -1 { Wrapping(self.0.wrapping_neg()) } else { Wrapping(self.0 / rhs.0) } } }`
+- `impl std.ops.DivAssign for Wrapping[isize] { fn div_assign(&mut self, rhs: Wrapping[isize]) { *self = *self / rhs } }`
+- `impl std.ops.Rem for Wrapping[isize] { type Output = Wrapping[isize]; fn rem(self, rhs: Wrapping[isize]) -> Wrapping[isize] { if rhs.0 == -1 { Wrapping(0) } else { Wrapping(self.0 % rhs.0) } } }`
+- `impl std.ops.RemAssign for Wrapping[isize] { fn rem_assign(&mut self, rhs: Wrapping[isize]) { *self = *self % rhs } }`
+- `impl std.ops.BitAnd for Wrapping[isize] { type Output = Wrapping[isize]; fn bitand(self, rhs: Wrapping[isize]) -> Wrapping[isize] { Wrapping(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Wrapping[isize] { fn bitand_assign(&mut self, rhs: Wrapping[isize]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Wrapping[isize] { type Output = Wrapping[isize]; fn bitor(self, rhs: Wrapping[isize]) -> Wrapping[isize] { Wrapping(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Wrapping[isize] { fn bitor_assign(&mut self, rhs: Wrapping[isize]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Wrapping[isize] { type Output = Wrapping[isize]; fn bitxor(self, rhs: Wrapping[isize]) -> Wrapping[isize] { Wrapping(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Wrapping[isize] { fn bitxor_assign(&mut self, rhs: Wrapping[isize]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Wrapping[isize] { type Output = Wrapping[isize]; fn not(self) -> Wrapping[isize] { Wrapping(!self.0) } }`
+- `impl std.ops.Neg for Wrapping[isize] { type Output = Wrapping[isize]; fn neg(self) -> Wrapping[isize] { Wrapping(self.0.wrapping_neg()) } }`
+- `impl std.ops.Shl[usize] for Wrapping[isize] { type Output = Wrapping[isize]; fn shl(self, rhs: usize) -> Wrapping[isize] { Wrapping(self.0 << ((rhs as u32) & 63u32)) } }`
+- `impl std.ops.ShlAssign[usize] for Wrapping[isize] { fn shl_assign(&mut self, rhs: usize) { *self = *self << rhs } }`
+- `impl std.ops.Shr[usize] for Wrapping[isize] { type Output = Wrapping[isize]; fn shr(self, rhs: usize) -> Wrapping[isize] { Wrapping(self.0 >> ((rhs as u32) & 63u32)) } }`
+- `impl std.ops.ShrAssign[usize] for Wrapping[isize] { fn shr_assign(&mut self, rhs: usize) { *self = *self >> rhs } }`
+- `impl std.clone.Clone for Wrapping[isize] { fn clone(&self) -> Wrapping[isize] { Wrapping(self.0) } }`
+- `impl std.marker.Copy for Wrapping[isize] {}`
+- `impl std.cmp.Eq for Wrapping[isize] { fn eq(&self, other: &Wrapping[isize]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Wrapping[isize] { fn cmp(&self, other: &Wrapping[isize]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Wrapping[isize] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Wrapping[isize] { fn default() -> Wrapping[isize] { Wrapping(0) } }`
+- `impl std.fmt.Display for Wrapping[isize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Wrapping[isize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Wrapping[isize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Wrapping[isize]] for Wrapping[isize] { fn sum[I: Iterator[Item = Wrapping[isize]]](it: I) -> Wrapping[isize] { let mut s = Wrapping(0 as isize); for x in it { s = s + x }; s } }`
+**`impl Wrapping[isize]`**
+
+- `pub const MIN: Wrapping[isize] = Wrapping(isize.MIN)`
+- `pub const MAX: Wrapping[isize] = Wrapping(isize.MAX)`
+- `pub const BITS: u32 = 64`
+- `pub fn pow(self, exp: u32) -> Wrapping[isize]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn abs(self) -> Wrapping[isize]`
+- `pub fn is_negative(self) -> bool`
+
+- `impl std.ops.Add for Saturating[isize] { type Output = Saturating[isize]; fn add(self, rhs: Saturating[isize]) -> Saturating[isize] { Saturating(self.0.saturating_add(rhs.0)) } }`
+- `impl std.ops.AddAssign for Saturating[isize] { fn add_assign(&mut self, rhs: Saturating[isize]) { self.0 = self.0.saturating_add(rhs.0) } }`
+- `impl std.ops.Sub for Saturating[isize] { type Output = Saturating[isize]; fn sub(self, rhs: Saturating[isize]) -> Saturating[isize] { Saturating(self.0.saturating_sub(rhs.0)) } }`
+- `impl std.ops.SubAssign for Saturating[isize] { fn sub_assign(&mut self, rhs: Saturating[isize]) { self.0 = self.0.saturating_sub(rhs.0) } }`
+- `impl std.ops.Mul for Saturating[isize] { type Output = Saturating[isize]; fn mul(self, rhs: Saturating[isize]) -> Saturating[isize] { Saturating(self.0.saturating_mul(rhs.0)) } }`
+- `impl std.ops.MulAssign for Saturating[isize] { fn mul_assign(&mut self, rhs: Saturating[isize]) { self.0 = self.0.saturating_mul(rhs.0) } }`
+- `impl std.ops.Div for Saturating[isize] { type Output = Saturating[isize]; fn div(self, rhs: Saturating[isize]) -> Saturating[isize] { if rhs.0 == -1 { Saturating(self.0.saturating_neg()) } else { Saturating(self.0 / rhs.0) } } }`
+- `impl std.ops.DivAssign for Saturating[isize] { fn div_assign(&mut self, rhs: Saturating[isize]) { *self = *self / rhs } }`
+- `impl std.ops.BitAnd for Saturating[isize] { type Output = Saturating[isize]; fn bitand(self, rhs: Saturating[isize]) -> Saturating[isize] { Saturating(self.0 & rhs.0) } }`
+- `impl std.ops.BitAndAssign for Saturating[isize] { fn bitand_assign(&mut self, rhs: Saturating[isize]) { self.0 = self.0 & rhs.0 } }`
+- `impl std.ops.BitOr for Saturating[isize] { type Output = Saturating[isize]; fn bitor(self, rhs: Saturating[isize]) -> Saturating[isize] { Saturating(self.0 | rhs.0) } }`
+- `impl std.ops.BitOrAssign for Saturating[isize] { fn bitor_assign(&mut self, rhs: Saturating[isize]) { self.0 = self.0 | rhs.0 } }`
+- `impl std.ops.BitXor for Saturating[isize] { type Output = Saturating[isize]; fn bitxor(self, rhs: Saturating[isize]) -> Saturating[isize] { Saturating(self.0 ^ rhs.0) } }`
+- `impl std.ops.BitXorAssign for Saturating[isize] { fn bitxor_assign(&mut self, rhs: Saturating[isize]) { self.0 = self.0 ^ rhs.0 } }`
+- `impl std.ops.Not for Saturating[isize] { type Output = Saturating[isize]; fn not(self) -> Saturating[isize] { Saturating(!self.0) } }`
+- `impl std.ops.Neg for Saturating[isize] { type Output = Saturating[isize]; fn neg(self) -> Saturating[isize] { Saturating(self.0.saturating_neg()) } }`
+- `impl std.clone.Clone for Saturating[isize] { fn clone(&self) -> Saturating[isize] { Saturating(self.0) } }`
+- `impl std.marker.Copy for Saturating[isize] {}`
+- `impl std.cmp.Eq for Saturating[isize] { fn eq(&self, other: &Saturating[isize]) -> bool { self.0 == other.0 } }`
+- `impl std.cmp.Ord for Saturating[isize] { fn cmp(&self, other: &Saturating[isize]) -> std.cmp.Ordering { self.0.cmp(&other.0) } }`
+- `impl std.hash.Hash for Saturating[isize] { fn hash(&self, h: &mut std.hash.Hasher) { self.0.hash(h) } }`
+- `impl std.default.Default for Saturating[isize] { fn default() -> Saturating[isize] { Saturating(0) } }`
+- `impl std.fmt.Display for Saturating[isize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.0.fmt(f) } }`
+- `impl std.fmt.Debug for Saturating[isize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.0, f) } }`
+- `impl std.fmt.LowerHex for Saturating[isize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.LowerHex.fmt(&self.0, f) } }`
+- `impl std.iter.Sum[Saturating[isize]] for Saturating[isize] { fn sum[I: Iterator[Item = Saturating[isize]]](it: I) -> Saturating[isize] { let mut s = Saturating(0 as isize); for x in it { s = s + x }; s } }`
+**`impl Saturating[isize]`**
+
+- `pub const MIN: Saturating[isize] = Saturating(isize.MIN)`
+- `pub const MAX: Saturating[isize] = Saturating(isize.MAX)`
+- `pub const BITS: u32 = 64`
+- `pub fn pow(self, exp: u32) -> Saturating[isize]`
+- `pub fn count_ones(self) -> u32`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn abs(self) -> Saturating[isize]`
+- `pub fn is_negative(self) -> bool`
+
+**`impl NonZero[isize]`**
+
+- `pub const BITS: u32 = 64`
+- `pub const MIN: NonZero[isize] = NonZero`
+- `pub const MAX: NonZero[isize] = NonZero`
+- `pub fn new(v: isize) -> Option[NonZero[isize]]` — v が 0 なら None
+- `pub unsafe fn new_unchecked(v: isize) -> NonZero[isize]` — 0 でないことを確かめずに作る。v は 0 であってはならない（0 なら未定義動作）
+- `pub fn get(self) -> isize`
+- `pub fn leading_zeros(self) -> u32`
+- `pub fn trailing_zeros(self) -> u32`
+- `pub fn count_ones(self) -> u32`
+- `pub fn checked_mul(self, other: NonZero[isize]) -> Option[NonZero[isize]]` — 積があふれれば None
+- `pub fn saturating_mul(self, other: NonZero[isize]) -> NonZero[isize]`
+- `pub fn checked_pow(self, exp: u32) -> Option[NonZero[isize]]`
+- `pub fn is_negative(self) -> bool`
+- `pub fn is_positive(self) -> bool`
+- `pub fn checked_abs(self) -> Option[NonZero[isize]]` — 絶対値。MIN ではあふれるので None
+- `pub fn checked_neg(self) -> Option[NonZero[isize]]`
+- `pub fn unsigned_abs(self) -> NonZero[usize]`
+
+- `impl std.clone.Clone for NonZero[isize] { fn clone(&self) -> NonZero[isize] { NonZero { value: self.value } } }`
+- `impl std.marker.Copy for NonZero[isize] {}`
+- `impl std.cmp.Eq for NonZero[isize] { fn eq(&self, other: &NonZero[isize]) -> bool { self.value == other.value } }`
+- `impl std.cmp.Ord for NonZero[isize] { fn cmp(&self, other: &NonZero[isize]) -> std.cmp.Ordering { self.value.cmp(&other.value) } }`
+- `impl std.hash.Hash for NonZero[isize] { fn hash(&self, h: &mut std.hash.Hasher) { self.value.hash(h) } }`
+- `impl std.fmt.Display for NonZero[isize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { self.value.fmt(f) } }`
+- `impl std.fmt.Debug for NonZero[isize] { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.value, f) } }`
+- `impl std.convert.From[NonZero[isize]] for isize { fn from(n: NonZero[isize]) -> isize { n.value } }`
+- `impl std.ops.BitOr for NonZero[isize] { type Output = NonZero[isize]; fn bitor(self, rhs: NonZero[isize]) -> NonZero[isize] { NonZero { value: self.value | rhs.value } } }`
+- `impl std.ops.BitOr[isize] for NonZero[isize] { type Output = NonZero[isize]; fn bitor(self, rhs: isize) -> NonZero[isize] { NonZero { value: self.value | rhs } } }`
+**`impl std.str.FromStr for NonZero[isize]`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[NonZero[isize], std.str.ParseIntError]`
 
 ## `std.path`
 

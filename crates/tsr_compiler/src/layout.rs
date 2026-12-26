@@ -19,6 +19,15 @@ pub enum Prim {
 }
 
 impl Prim {
+    /// null ポインタ最適化の値の型（8 バイトはポインタ、それ未満は整数）
+    pub fn niche(size: u64) -> Prim {
+        match size {
+            1 => Prim::I8,
+            2 => Prim::I16,
+            4 => Prim::I32,
+            _ => Prim::Ptr,
+        }
+    }
     pub fn size(self) -> u64 {
         match self {
             Prim::I8 => 1,
@@ -57,7 +66,8 @@ pub enum Variants {
     /// 判別子（タグ）による列挙型
     Tagged { tag: Prim, tag_offset: u64, variants: Vec<Vec<u64>> },
     /// null ポインタ最適化：Option[&T] 等。null が null_variant を表す
-    NullPtr { dataful: u32, null_variant: u32, ptr_offset: u64, dataful_offsets: Vec<u64> },
+    /// ptr_size はその値のバイト数（ポインタは 8、`NonZeroU32` などの整数は 1・2・4・8）
+    NullPtr { dataful: u32, null_variant: u32, ptr_offset: u64, ptr_size: u64, dataful_offsets: Vec<u64> },
 }
 
 #[derive(Clone, Debug)]
@@ -209,14 +219,14 @@ impl LayoutCx {
                     let (empty, full, ftys) = if f0.is_empty() { (0u32, 1u32, f1) } else { (1u32, 0u32, f0) };
                     let other_empty = if empty == 0 { a.variants[0].fields.is_empty() } else { a.variants[1].fields.is_empty() };
                     if other_empty && ftys.len() == 1 {
-                        if let Some(ptr_offset) = self.nonnull_offset(tcx, &ftys[0], depth + 1) {
+                        if let Some((ptr_offset, ptr_size)) = self.nonnull_offset(tcx, &ftys[0], depth + 1) {
                             let fl = self.of_depth(tcx, &ftys[0], depth + 1);
                             return Layout {
                                 size: fl.size,
                                 align: fl.align,
                                 scalar: fl.scalar,
                                 fields: vec![],
-                                variants: Variants::NullPtr { dataful: full, null_variant: empty, ptr_offset, dataful_offsets: vec![0] },
+                                variants: Variants::NullPtr { dataful: full, null_variant: empty, ptr_offset, ptr_size, dataful_offsets: vec![0] },
                                 stride: 0,
                             };
                         }
@@ -290,15 +300,15 @@ impl LayoutCx {
         }
     }
 
-    /// 値の中で決して null にならないポインタの位置（§15.1.4）。参照・関数ポインタと、
-    /// `@nonnull` を付けた標準ライブラリの構造体（`Box`・`Rc`・`Arc`）の最初のフィールド、
+    /// 値の中で決して 0（null）にならない値の位置とバイト数（§15.1.4）。参照・関数ポインタと、
+    /// `@nonnull` を付けた標準ライブラリの構造体（`Box`・`Rc`・`Arc`・`NonZeroU32` など）の最初のフィールド、
     /// およびそれらをフィールドに持つ構造体・タプル（`@repr(C)` でないもの）
-    pub fn nonnull_offset(&self, tcx: &Tcx, t: &Ty, depth: u32) -> Option<u64> {
+    pub fn nonnull_offset(&self, tcx: &Tcx, t: &Ty, depth: u32) -> Option<(u64, u64)> {
         if depth > 64 {
             return None;
         }
         match t.kind() {
-            TyKind::Ref(..) | TyKind::FnPtr(_) => Some(0),
+            TyKind::Ref(..) | TyKind::FnPtr(_) => Some((0, 8)),
             TyKind::Adt(d, s) => {
                 let a = tcx.adt(*d);
                 if a.is_enum {
@@ -307,15 +317,24 @@ impl LayoutCx {
                 let l = self.of_depth(tcx, t, depth);
                 let def = tcx.def(*d);
                 if def.has_attr("nonnull") && tcx.packages[def.package as usize].is_std && !a.variants[0].fields.is_empty() {
-                    return Some(l.fields[0]);
+                    let ft = tcx.normalize_concrete(&erase_regions(&subst(&a.variants[0].fields[0].ty, s)));
+                    // ポインタ（`*mut T`。dyn・スライスの太いポインタならデータのポインタ）は 8 バイト、整数（`NonZero`）はその大きさ
+                    if !matches!(ft.kind(), TyKind::Int(_)) {
+                        return Some((l.fields[0], 8));
+                    }
+                    let fl = self.of_depth(tcx, &ft, depth + 1);
+                    if !matches!(fl.size, 1 | 2 | 4 | 8) {
+                        return None;
+                    }
+                    return Some((l.fields[0], fl.size));
                 }
                 if a.repr_c {
                     return None;
                 }
                 for (i, f) in a.variants[0].fields.iter().enumerate() {
                     let ft = tcx.normalize_concrete(&erase_regions(&subst(&f.ty, s)));
-                    if let Some(o) = self.nonnull_offset(tcx, &ft, depth + 1) {
-                        return Some(l.fields[i] + o);
+                    if let Some((o, n)) = self.nonnull_offset(tcx, &ft, depth + 1) {
+                        return Some((l.fields[i] + o, n));
                     }
                 }
                 None
@@ -323,8 +342,8 @@ impl LayoutCx {
             TyKind::Tuple(v) => {
                 let l = self.of_depth(tcx, t, depth);
                 for (i, ft) in v.iter().enumerate() {
-                    if let Some(o) = self.nonnull_offset(tcx, ft, depth + 1) {
-                        return Some(l.fields[i] + o);
+                    if let Some((o, n)) = self.nonnull_offset(tcx, ft, depth + 1) {
+                        return Some((l.fields[i] + o, n));
                     }
                 }
                 None

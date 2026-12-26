@@ -1,0 +1,10 @@
+vars consistent: true
+1:[97] 2:[195, 169] 3:[230, 188, 162] 4:[240, 159, 166, 128] 
+[d83e, dd80] 2 1
+abcß
+["Apple", "apple", "banana", "Banana", "cherry"] calls=5
+c20 a30 b30 Less
+same=true
+true true DefaultHasher
+true
+[exit 0]

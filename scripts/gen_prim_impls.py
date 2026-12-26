@@ -170,7 +170,22 @@ def int_extra(t, signed, ut):
     }}
     pub fn checked_neg(self) -> Option[{t}] {{ {"if self == " + t + ".MIN { None } else { Some(-self) }" if signed else "if self == 0 { Some(0) } else { None }"} }}
     pub fn wrapping_neg(self) -> {t} {{ (0 as {t}).wrapping_sub(self) }}
-    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    /// 積。あふれれば最大値・最小値に張り付く
+    pub fn saturating_mul(self, other: {t}) -> {t} {{
+        match self.checked_mul(other) {{
+            Some(v) => v
+            None => {"if (self < 0) != (other < 0) { " + t + ".MIN } else { " + t + ".MAX }" if signed else t + ".MAX"}
+        }}
+    }}
+    /// 符号を反転する。あふれれば張り付く（符号なしでは 0）
+    pub fn saturating_neg(self) -> {t} {{ {"if self == " + t + ".MIN { " + t + ".MAX } else { -self }" if signed else "0"} }}
+{"" if not signed else """    /// 絶対値。MIN ではあふれるので None
+    pub fn checked_abs(self) -> Option[""" + t + """] { if self == """ + t + """.MIN { None } else if self < 0 { Some(-self) } else { Some(self) } }
+    /// 絶対値。MIN は MIN のまま（折り返す）
+    pub fn wrapping_abs(self) -> """ + t + """ { if self < 0 { self.wrapping_neg() } else { self } }
+    /// 絶対値。MIN は MAX に張り付く
+    pub fn saturating_abs(self) -> """ + t + """ { if self == """ + t + """.MIN { """ + t + """.MAX } else if self < 0 { -self } else { self } }
+"""}    /// 2 を底とする対数の整数部分（0 以下ならパニック）
     pub fn ilog2(self) -> u32 {{
         if self <= 0 {{ panic("ilog2: argument must be positive") }}
         {bits - 1}u32 - self.leading_zeros()
@@ -658,6 +673,45 @@ impl char {
     }
     /// UTF-8 で表したときのバイト数
     pub fn len_utf8(self) -> usize { let v = self as u32; if v < 128u32 { 1 } else if v < 2048u32 { 2 } else if v < 65536u32 { 3 } else { 4 } }
+    /// UTF-16 で表したときの符号単位の数（1 か 2）
+    pub fn len_utf16(self) -> usize { if (self as u32) < 65536u32 { 1 } else { 2 } }
+    /// dst の先頭に UTF-8 で書き込み、書き込んだ部分を文字列として返す。dst が len_utf8() より短ければパニック
+    pub fn encode_utf8(self, dst: &mut []u8) -> &mut str {
+        let n = self.len_utf8()
+        if dst.len() < n { panic("encode_utf8: buffer too small") }
+        let v = self as u32
+        if n == 1 {
+            dst[0] = v as u8
+        } else if n == 2 {
+            dst[0] = (192u32 | (v >> 6u32)) as u8
+            dst[1] = (128u32 | (v & 63u32)) as u8
+        } else if n == 3 {
+            dst[0] = (224u32 | (v >> 12u32)) as u8
+            dst[1] = (128u32 | ((v >> 6u32) & 63u32)) as u8
+            dst[2] = (128u32 | (v & 63u32)) as u8
+        } else {
+            dst[0] = (240u32 | (v >> 18u32)) as u8
+            dst[1] = (128u32 | ((v >> 12u32) & 63u32)) as u8
+            dst[2] = (128u32 | ((v >> 6u32) & 63u32)) as u8
+            dst[3] = (128u32 | (v & 63u32)) as u8
+        }
+        // SAFETY: 先頭 n バイトに1文字の正しい UTF-8 を書き込んだ
+        unsafe { std.intrinsics.str_from_utf8_unchecked_mut(&mut dst[0..n]) }
+    }
+    /// dst の先頭に UTF-16 で書き込み、書き込んだ部分を返す。dst が len_utf16() より短ければパニック
+    pub fn encode_utf16(self, dst: &mut []u16) -> &mut []u16 {
+        let n = self.len_utf16()
+        if dst.len() < n { panic("encode_utf16: buffer too small") }
+        let v = self as u32
+        if n == 1 {
+            dst[0] = v as u16
+        } else {
+            let w = v - 65536u32
+            dst[0] = (55296u32 | (w >> 10u32)) as u16
+            dst[1] = (56320u32 | (w & 1023u32)) as u16
+        }
+        &mut dst[0..n]
+    }
     /// 1文字の文字列
     pub fn to_string(self) -> String { let mut s = String.new(); s.push(self); s }
 }

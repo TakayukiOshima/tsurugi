@@ -1,0 +1,27 @@
+// backends: native
+// §13.9.1・§13.9：File.create と、File の io.Read・io.Write を BufReader・BufWriter で包む
+use std.io.{BufRead, BufReader, BufWriter, Read, Write}
+use std.fs.File
+fn main() {
+    let path = "bufio_file_tmp.txt"
+    {
+        let mut w = BufWriter.with_capacity(16, File.create(path).unwrap())
+        for i in 0..100 { w.write_str(format("line {}\n", i).as_str()).unwrap() }
+        // drop で残りを書く
+    }
+    let f = File.open(path).unwrap()
+    let mut count = 0
+    let mut last = String.new()
+    for l in BufReader.new(f).lines() { count += 1; last = l.unwrap() }
+    println("{} {}", count, last)
+    // 作り直すと中身は空になる
+    {
+        let mut f = File.create(path).unwrap()
+        f.write_all("short".as_bytes()).unwrap()
+    }
+    let mut s = String.new()
+    let mut f = File.open(path).unwrap()
+    let _ = f.read_to_string(&mut s)
+    println("{} {}", s, f.stream_position())
+    std.fs.remove_file(path).unwrap()
+}

@@ -26,6 +26,14 @@ impl Eq for Ordering {
 }
 
 impl Ordering {
+    /// 自分が Equal なら other、そうでなければ自分（辞書式の比較をつなぐ：`a.x.cmp(&b.x).then(a.y.cmp(&b.y))`）
+    pub fn then(self, other: Ordering) -> Ordering {
+        match self { Ordering.Equal => other, o => o }
+    }
+    /// 自分が Equal のときだけ f を呼んでその結果を返す
+    pub fn then_with[F: FnOnce() -> Ordering](self, f: F) -> Ordering {
+        match self { Ordering.Equal => f(), o => o }
+    }
     pub fn reverse(self) -> Ordering {
         match self {
             Ordering.Less => Ordering.Greater

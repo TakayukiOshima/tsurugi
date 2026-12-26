@@ -1,0 +1,10 @@
+// expect: error E3016
+// BufWriter が &mut で包んでいる間は、包まれた値を使えない
+use std.io.{BufWriter, Write}
+fn main() {
+    let mut out: Vec[u8] = Vec.new()
+    let mut w = BufWriter.new(&mut out)
+    w.write_all("x".as_bytes()).unwrap()
+    println("{}", out.len())
+    w.flush().unwrap()
+}

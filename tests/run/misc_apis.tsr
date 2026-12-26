@@ -1,0 +1,62 @@
+// §13.9.2・§13.5・§13.6・§13.4：env.vars、char.encode_utf8・encode_utf16、sort_by_cached_key、Ordering.then、DefaultHasher
+use std.env
+use std.hash.{DefaultHasher, Hash}
+use std.cmp.Ordering
+struct P { name: String, age: u32 }
+fn main() {
+    // env.vars
+    // env.vars：すべての組が env.var と一致する（テストの環境には依存しない）
+    let all: Vec[(String, String)] = env.vars().collect()
+    println("vars consistent: {}", all.iter().all(|(k, v)| env.var(k.as_str()) == Some(v.clone())))
+
+    // char.encode_utf8・encode_utf16
+    let mut buf = [0u8; 4]
+    for c in ['a', 'é', '漢', '🦀'] {
+        let n = { let s = c.encode_utf8(&mut buf); s.len() }
+        print("{}:{:?} ", n, &buf[0..n])
+    }
+    println("")
+    let mut b16 = [0u16; 2]
+    let u = '🦀'.encode_utf16(&mut b16)
+    println("{:x?} {} {}", u, '🦀'.len_utf16(), 'x'.len_utf16())
+    let mut s = String.from("abc")
+    let mut tmp = [0u8; 4]
+    s.push_str('ß'.encode_utf8(&mut tmp))
+    println("{}", s)
+
+    // sort_by_cached_key：キーは要素ごとに1回だけ作る（安定）
+    let mut calls = 0
+    let mut words = vec_of(["banana", "Apple", "cherry", "apple", "Banana"])
+    words.sort_by_cached_key(|w| { calls += 1; w.to_lowercase() })
+    println("{:?} calls={}", words, calls)
+    let mut ps = Vec.new()
+    ps.push(P { name: String.from("b"), age: 30 })
+    ps.push(P { name: String.from("a"), age: 30 })
+    ps.push(P { name: String.from("c"), age: 20 })
+    ps.sort_by(|x, y| x.age.cmp(&y.age).then(x.name.cmp(&y.name)))
+    for p in ps.iter() { print("{}{} ", p.name, p.age) }
+    println("{:?}", Ordering.Equal.then_with(|| Ordering.Less))
+    let mut big: Vec[u32] = Vec.new()
+    let mut x = 12345u32
+    for _ in 0..200 { x = x.wrapping_mul(1103515245).wrapping_add(12345); big.push(x % 1000) }
+    let mut a = big.clone()
+    let mut b = big.clone()
+    a.sort_by_cached_key(|v| (*v % 10, *v))
+    b.sort_by_key(|v| (*v % 10, *v))
+    println("same={}", a == b)
+
+    // DefaultHasher
+    let mut h1 = DefaultHasher.new()
+    "hello".hash(&mut h1)
+    42u64.hash(&mut h1)
+    let mut h2: DefaultHasher = Default.default()
+    "hello".hash(&mut h2)
+    42u64.hash(&mut h2)
+    let mut h3 = DefaultHasher.new()
+    h3.write_str("hello")
+    h3.write_u64(42)
+    println("{} {} {:?}", h1.finish() == h2.finish(), h1.finish() == h3.finish(), h1)
+    let h4 = h1.clone()
+    println("{}", h4.finish() == h1.finish())
+}
+fn vec_of(a: [5]&str) -> Vec[String] { a.iter().map(|s| String.from(*s)).collect() }

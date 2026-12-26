@@ -928,6 +928,77 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// トレイトのメソッドを呼ぶとき、選ばれる実装の見出しが結び付けるライフタイムを、呼出し側の領域にも課す。
+    /// `impl['a] From[&'a []T] for Cow['a, []T]` なら、`Cow.from(x)` の結果の 'a と x の 'a は同じ領域である
+    /// （トレイトのシグネチャ `fn from(T) -> Self` だけでは、引数と結果の領域が結び付かない）
+    fn impl_region_relations(&mut self, tr: &TraitRef, depth: u32) {
+        if depth > 8 {
+            return;
+        }
+        let erased = TraitRef { def: tr.def, substs: erase_regions_substs(&tr.substs) };
+        if erased.substs.iter().any(|a| matches!(a, GenericArg::Ty(t) if t.has_infer() || t.is_error())) {
+            return;
+        }
+        let mut inf = crate::typeck::infer::InferTables::default();
+        let imp = match self.tcx.select(&mut inf, &self.env, &erased) {
+            crate::typeck::traits::SelectResult::Ok(crate::typeck::traits::Selection::Impl(imp, _)) => imp,
+            _ => return,
+        };
+        let Some(itr) = self.tcx.impls[&imp].trait_ref.clone() else { return };
+        let mut groups: HashMap<u32, Vec<Region>> = HashMap::new();
+        let mut statics: Vec<Region> = vec![];
+        for (p, a) in itr.substs.iter().zip(tr.substs.iter()) {
+            match (p, a) {
+                (GenericArg::Ty(p), GenericArg::Ty(a)) => match_regions(p, a, &mut groups, &mut statics),
+                (GenericArg::Region(p), GenericArg::Region(a)) => region_pair(*p, *a, &mut groups, &mut statics),
+                _ => {}
+            }
+        }
+        for rs in groups.values() {
+            for w in rs.windows(2) {
+                self.outlives(w[0], w[1]);
+                self.outlives(w[1], w[0]);
+            }
+        }
+        for r in statics {
+            self.outlives(r, Region::Static);
+            if let Region::Var(x) = r {
+                self.static_bound.insert(x);
+            }
+        }
+        // 実装の境界（`impl[T, U: From[T]] Into[U] for T` の `U: From[T]`）を満たす実装の結び付きもたどる
+        let mut tys: HashMap<u32, Ty> = HashMap::new();
+        for (p, a) in itr.substs.iter().zip(tr.substs.iter()) {
+            if let (GenericArg::Ty(p), GenericArg::Ty(a)) = (p, a) {
+                match_params(p, a, &mut tys);
+            }
+        }
+        let params = self.tcx.all_generic_params(imp);
+        let isubsts: Substs = params
+            .iter()
+            .map(|gp| match tys.get(&gp.index) {
+                Some(t) => GenericArg::Ty(t.clone()),
+                None => match groups.get(&gp.index).and_then(|v| v.first()) {
+                    Some(r) => GenericArg::Region(*r),
+                    None => GenericArg::Region(Region::Erased),
+                },
+            })
+            .collect::<Vec<_>>()
+            .into();
+        if params.iter().enumerate().any(|(i, gp)| gp.index as usize != i) {
+            return;
+        }
+        for p in self.tcx.all_predicates(imp) {
+            if let Predicate::Trait(ptr) = p {
+                let tr2 = TraitRef { def: ptr.def, substs: subst_substs(&ptr.substs, &isubsts) };
+                if tr2.substs.iter().any(|a| matches!(a, GenericArg::Ty(t) if t.has_params())) {
+                    continue;
+                }
+                self.impl_region_relations(&tr2, depth + 1);
+            }
+        }
+    }
+
     /// 型に含まれる呼出し元の型引数 T が `T: 'static` で制約されているか検査する
     fn check_param_static(&mut self, t: &Ty, span: Span) {
         let preds = self.tcx.all_predicates(self.owner);
@@ -1490,6 +1561,7 @@ impl<'a> Checker<'a> {
                     let n = self.tcx.generics_of(trd).count().min(s.len());
                     let tr = TraitRef { def: trd, substs: s[..n].to_vec().into() };
                     self.impl_type_outlives(&tr, span);
+                    self.impl_region_relations(&tr, 0);
                 }
                 // 型引数にクロージャがあれば、戻り値はクロージャが捕捉した参照から作られうる
                 // （`apply(|| &v[0])` の結果は v を借用している）
@@ -3356,6 +3428,44 @@ pub fn borrowck_all(tcx: &mut Tcx, mut front: Option<&mut crate::frontcache::Fro
 }
 
 /// impl の宣言側の型 `pat` を実際の型 `act` と構造的に照合し、型引数の番号から実際の型への対応を集める
+/// 実装の見出しの型 pat（領域は実装のライフタイム引数 `Early(i)`）と呼出し側の型 act を並べて、
+/// 同じライフタイム引数に対応する呼出し側の領域を集める（`'static` に対応するものは statics へ）
+fn match_regions(pat: &Ty, act: &Ty, out: &mut HashMap<u32, Vec<Region>>, statics: &mut Vec<Region>) {
+    match (pat.kind(), act.kind()) {
+        (TyKind::Ref(r1, _, a), TyKind::Ref(r2, _, b)) => {
+            region_pair(*r1, *r2, out, statics);
+            match_regions(a, b, out, statics)
+        }
+        (TyKind::Ptr(_, a), TyKind::Ptr(_, b)) | (TyKind::Slice(a), TyKind::Slice(b)) | (TyKind::Array(a, _), TyKind::Array(b, _)) => match_regions(a, b, out, statics),
+        (TyKind::Tuple(a), TyKind::Tuple(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                match_regions(x, y, out, statics);
+            }
+        }
+        (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db => {
+            for (x, y) in sa.iter().zip(sb.iter()) {
+                match (x, y) {
+                    (GenericArg::Ty(x), GenericArg::Ty(y)) => match_regions(x, y, out, statics),
+                    (GenericArg::Region(x), GenericArg::Region(y)) => region_pair(*x, *y, out, statics),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn region_pair(p: Region, a: Region, out: &mut HashMap<u32, Vec<Region>>, statics: &mut Vec<Region>) {
+    if matches!(a, Region::Erased | Region::Late(_)) {
+        return;
+    }
+    match p {
+        Region::Early(i) => out.entry(i).or_default().push(a),
+        Region::Static => statics.push(a),
+        _ => {}
+    }
+}
+
 fn match_params(pat: &Ty, act: &Ty, out: &mut HashMap<u32, Ty>) {
     match (pat.kind(), act.kind()) {
         (TyKind::Param(i, _), _) => {
