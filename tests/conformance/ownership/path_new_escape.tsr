@@ -1,0 +1,8 @@
+// expect: error E3003
+// §13.9.3：Path.new が返す &Path は元の文字列を借用する
+use std.path.Path
+fn get() -> &'static Path {
+    let s = String.from("a")
+    Path.new(&s)
+}
+fn main() { let _p = get() }

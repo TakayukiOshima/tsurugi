@@ -1,0 +1,23 @@
+// backends: native
+// §13.9.3：std.fs の関数は AsRef[Path] を受け取る（&str・String・&Path・PathBuf）
+use std.fs
+use std.path.{Path, PathBuf}
+use std.collections.HashMap
+fn main() {
+    let dir = PathBuf.from("path_fs_tmp.d")
+    let _ = fs.remove_dir_all(&dir)
+    fs.create_dir_all(dir.join("sub")).unwrap()
+    let f = dir.join("sub").join("note.txt")
+    fs.write(&f, "hello").unwrap()
+    println("{} {} {} {}", f.exists(), f.is_file(), dir.is_dir(), f.is_dir())
+    println("{}", fs.read_to_string(f.as_path()).unwrap())
+    let g = f.with_extension("md")
+    fs.rename(&f, &g).unwrap()
+    let names: Vec[String] = fs.read_dir(g.parent().unwrap()).unwrap().into_iter().map(|e| e.name).collect()
+    println("{:?} {}", names, fs.exists(String.from("path_fs_tmp.d/sub/note.md")))
+    let mut m: HashMap[PathBuf, u32] = HashMap.new()
+    m.insert(PathBuf.from("a/b"), 1)
+    println("{:?} {:?}", m.get(Path.new("a//b/")), m.get(Path.new("a")))
+    fs.remove_dir_all(dir).unwrap()
+    println("{}", Path.new("path_fs_tmp.d").exists())
+}

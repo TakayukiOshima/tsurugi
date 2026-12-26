@@ -24,7 +24,7 @@ pub use std.cmp.{Eq, Ord, Ordering}
 pub use std.ops.{Drop, Fn, FnMut, FnOnce}
 pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, ExactSizeIterator, FromIterator}
 pub use std.fmt.{Display, Debug, ToString}
-pub use std.convert.{From, Into}
+pub use std.convert.{From, Into, AsRef}
 pub use std.str.FromStr
 pub use std.collections.HashMap
 pub use std.hash.Hash
@@ -520,6 +520,38 @@ pub trait AsRef[T]
 ```
 
 - `fn as_ref(&self) -> &T`
+
+**`impl['a, T: AsRef[U], U] AsRef[U] for &'a T`**
+
+- `fn as_ref(&self) -> &U`
+
+**`impl['a, T: AsRef[U], U] AsRef[U] for &'a mut T`**
+
+- `fn as_ref(&self) -> &U`
+
+**`impl AsRef[str] for str`**
+
+- `fn as_ref(&self) -> &str`
+
+**`impl AsRef[str] for String`**
+
+- `fn as_ref(&self) -> &str`
+
+**`impl AsRef[[]u8] for str`**
+
+- `fn as_ref(&self) -> &[]u8`
+
+**`impl AsRef[[]u8] for String`**
+
+- `fn as_ref(&self) -> &[]u8`
+
+**`impl[T] AsRef[[]T] for []T`**
+
+- `fn as_ref(&self) -> &[]T`
+
+**`impl[T] AsRef[[]T] for Vec[T]`**
+
+- `fn as_ref(&self) -> &[]T`
 
 **`impl[T] From[T] for T`**
 
@@ -5105,7 +5137,7 @@ pub fn var(name: &str) -> Option[String]
 
 ## `std.fs`
 
-ファイル入出力（v0.1 は全体の読み書きと、ディレクトリ・ファイルの基本操作）
+ファイル入出力（v0.1 は全体の読み書きと、ディレクトリ・ファイルの基本操作）。 パスは `AsRef[Path]` を実装する値（`&str`・`String`・`Path`・`PathBuf` とその参照）で渡す（§13.9.3）
 
 ```tsurugi
 @derive(Debug, Clone, Eq)
@@ -5117,49 +5149,49 @@ pub struct IoError
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 ```tsurugi
-pub fn read_to_string(path: &str) -> Result[String, IoError]
+pub fn read_to_string[P: AsRef[Path]](path: P) -> Result[String, IoError]
 ```
 
 ```tsurugi
-pub fn write(path: &str, data: &str) -> Result[(), IoError]
+pub fn write[P: AsRef[Path]](path: P, data: &str) -> Result[(), IoError]
 ```
 
 ```tsurugi
-pub fn read(path: &str) -> Result[Vec[u8], IoError]
+pub fn read[P: AsRef[Path]](path: P) -> Result[Vec[u8], IoError]
 ```
 ファイル全体をバイト列として読む
 
 ```tsurugi
-pub fn write_bytes(path: &str, data: &[]u8) -> Result[(), IoError]
+pub fn write_bytes[P: AsRef[Path]](path: P, data: &[]u8) -> Result[(), IoError]
 ```
 バイト列をファイルに書く（既存の内容は置き換える）
 
 ```tsurugi
-pub fn write_private(path: &str, data: &[]u8) -> Result[(), IoError]
+pub fn write_private[P: AsRef[Path]](path: P, data: &[]u8) -> Result[(), IoError]
 ```
 所有者だけが読み書きできる権限（0600）でバイト列を書く
 
 ```tsurugi
-pub fn exists(path: &str) -> bool
+pub fn exists[P: AsRef[Path]](path: P) -> bool
 ```
 パスが存在するか
 
 ```tsurugi
-pub fn is_dir(path: &str) -> bool
+pub fn is_dir[P: AsRef[Path]](path: P) -> bool
 ```
 パスがディレクトリか
 
 ```tsurugi
-pub fn create_dir_all(path: &str) -> Result[(), IoError]
+pub fn create_dir_all[P: AsRef[Path]](path: P) -> Result[(), IoError]
 ```
 ディレクトリを親から順に作る（既にあれば何もしない）
 
 ```tsurugi
-pub fn remove_file(path: &str) -> Result[(), IoError]
+pub fn remove_file[P: AsRef[Path]](path: P) -> Result[(), IoError]
 ```
 
 ```tsurugi
-pub fn rename(from: &str, to: &str) -> Result[(), IoError]
+pub fn rename[P: AsRef[Path], Q: AsRef[Path]](from: P, to: Q) -> Result[(), IoError]
 ```
 
 ```tsurugi
@@ -5169,12 +5201,12 @@ pub struct DirEntry
 ディレクトリの1項目（read_dir の結果）
 
 ```tsurugi
-pub fn read_dir(path: &str) -> Result[Vec[DirEntry], IoError]
+pub fn read_dir[P: AsRef[Path]](path: P) -> Result[Vec[DirEntry], IoError]
 ```
 ディレクトリの項目を名前順に返す（"." と ".." は含まない）
 
 ```tsurugi
-pub fn remove_dir_all(path: &str) -> Result[(), IoError]
+pub fn remove_dir_all[P: AsRef[Path]](path: P) -> Result[(), IoError]
 ```
 ディレクトリを中身ごと削除する（存在しなければ何もしない）
 
@@ -5190,8 +5222,8 @@ pub struct File
 
 **`impl File`**
 
-- `pub fn open(path: &str) -> Result[File, IoError]` — 読込み用に開く
-- `pub fn open_rw(path: &str) -> Result[File, IoError]` — 読み書き用に開く（なければ所有者だけが読み書きできる権限で作る）
+- `pub fn open[P: AsRef[Path]](path: P) -> Result[File, IoError]` — 読込み用に開く
+- `pub fn open_rw[P: AsRef[Path]](path: P) -> Result[File, IoError]` — 読み書き用に開く（なければ所有者だけが読み書きできる権限で作る）
 - `pub fn len(&self) -> Result[u64, IoError]`
 - `pub fn read_at(&self, off: u64, len: usize) -> Result[Vec[u8], IoError]` — off から最大 len バイトを読む（ファイルの終わりでは短くなる）
 - `pub fn write_at(&self, off: u64, data: &[]u8) -> Result[(), IoError]`
@@ -6783,6 +6815,252 @@ pub fn f32_to_bits(x: f32) -> u32
 ```tsurugi
 pub fn f32_from_bits(b: u32) -> f32
 ```
+
+## `std.path`
+
+パス（§13.9.3）。`Path` は借用したパス（`str` と同じ形の、大きさが実行時に決まる型）、`PathBuf` は所有するパス。 区切りは `/`（POSIX）。パスは UTF-8 の文字列として扱う。  パスは構成要素（ルート `/`・`.`・`..`・名前）の並びとして比べる：`a//b` と `a/b/` と `a/./b` は等しい。 構成要素への分け方：先頭の `/` はルート、空の要素（`//`）と途中・末尾の `.` は捨てる、 相対パスの先頭の `.` は `CurDir` として残す。
+
+```tsurugi
+pub const MAIN_SEPARATOR: char = '/'
+```
+パスの区切り文字
+
+```tsurugi
+pub const MAIN_SEPARATOR_STR: &str = "/"
+```
+
+```tsurugi
+@derive(Clone, Copy, Debug)
+pub enum Component['a]
+```
+パスの構成要素
+
+**`impl['a] Component['a]`**
+
+- `pub fn as_str(self) -> &'a str` — 構成要素の文字列（ルートは `/`）
+- `pub fn as_path(self) -> &'a Path`
+
+**`impl['a] std.cmp.Eq for Component['a]`**
+
+- `fn eq(&self, other: &Component['a]) -> bool`
+
+**`impl['a] Component['a]`**
+
+- `fn rank(&self) -> u8`
+
+**`impl['a] std.cmp.Ord for Component['a]`**
+
+- `fn cmp(&self, other: &Component['a]) -> std.cmp.Ordering`
+
+```tsurugi
+pub struct Components['a]
+```
+構成要素を順に返す反復子（`Path.components`）。末尾からも取り出せる
+
+**`impl['a] Components['a]`**
+
+- `fn make(&self, p: (u8, usize, usize)) -> Component['a]`
+- `pub fn as_path(&self) -> &'a Path` — まだ返していない構成要素からなるパス
+
+**`impl['a] std.iter.Iterator for Components['a]`**
+
+- `type Item = Component['a]`
+- `fn next(&mut self) -> Option[Component['a]]`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+
+**`impl['a] std.iter.DoubleEndedIterator for Components['a]`**
+
+- `fn next_back(&mut self) -> Option[Component['a]]`
+
+```tsurugi
+pub struct Iter['a]
+```
+構成要素を文字列で返す反復子（`Path.iter`）。ルートは `/`
+
+**`impl['a] std.iter.Iterator for Iter['a]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+
+**`impl['a] std.iter.DoubleEndedIterator for Iter['a]`**
+
+- `fn next_back(&mut self) -> Option[&'a str]`
+
+```tsurugi
+pub struct Ancestors['a]
+```
+祖先（自分・親・親の親…）を返す反復子（`Path.ancestors`）
+
+**`impl['a] std.iter.Iterator for Ancestors['a]`**
+
+- `type Item = &'a Path`
+- `fn next(&mut self) -> Option[&'a Path]`
+
+```tsurugi
+@derive(Debug, Clone)
+pub struct StripPrefixError
+```
+`Path.strip_prefix` の失敗（接頭辺ではなかった）
+
+**`impl std.fmt.Display for StripPrefixError`**
+
+- `fn fmt(&self, f: &mut Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct Path
+```
+借用したパス。`&Path` は `&str` と同じ形（先頭のアドレスとバイト数）
+
+**`impl Path`**
+
+- `pub fn new(s: &str) -> &Path` — 文字列をパスとして見る（複製しない）
+- `pub fn as_str(&self) -> &str`
+- `pub fn to_str(&self) -> Option[&str]` — パスの文字列（パスはいつも UTF-8 なので必ず Some）
+- `pub fn to_string_lossy(&self) -> String`
+- `pub fn to_path_buf(&self) -> PathBuf`
+- `pub fn display(&self) -> Display['_]` — 表示用の値（`{}` で表示できる）
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn is_absolute(&self) -> bool` — `/` で始まるか
+- `pub fn is_relative(&self) -> bool`
+- `pub fn has_root(&self) -> bool`
+- `pub fn components(&self) -> Components['_]`
+- `pub fn iter(&self) -> Iter['_]`
+- `pub fn ancestors(&self) -> Ancestors['_]`
+- `pub fn parent(&self) -> Option[&Path]` — 最後の構成要素を除いたパス。ルートだけ・空のパスなら None
+- `pub fn file_name(&self) -> Option[&str]` — 最後の構成要素が名前ならそれ（`..` やルートで終わるなら None）
+- `pub fn file_stem(&self) -> Option[&str]` — ファイル名から最後の `.` 以降を除いたもの（`.bashrc` のように先頭の `.` だけなら全体）
+- `pub fn extension(&self) -> Option[&str]` — ファイル名の最後の `.` より後（`.` がない・先頭の `.` だけなら None）
+- `pub fn join[P: AsRef[Path]](&self, p: P) -> PathBuf` — パスをつなげる。p が絶対パスなら p で置き換える
+- `pub fn with_file_name(&self, name: &str) -> PathBuf`
+- `pub fn with_extension(&self, ext: &str) -> PathBuf`
+- `pub fn starts_with[P: AsRef[Path]](&self, base: P) -> bool` — base の構成要素で始まるか（`/a/bc` は `/a/b` で始まらない）
+- `pub fn ends_with[P: AsRef[Path]](&self, child: P) -> bool` — child の構成要素で終わるか
+- `pub fn strip_prefix[P: AsRef[Path]](&self, base: P) -> Result[&Path, StripPrefixError]` — base を除いた残りのパス。base で始まらなければ Err
+- `pub fn exists(&self) -> bool` — ファイル・ディレクトリがあるか
+- `pub fn is_dir(&self) -> bool`
+- `pub fn is_file(&self) -> bool`
+
+```tsurugi
+pub struct Display['a]
+```
+`Path.display` が返す、`{}` で表示できる値
+
+**`impl['a] std.fmt.Display for Display['a]`**
+
+- `fn fmt(&self, f: &mut Formatter) -> std.fmt.Result`
+
+**`impl['a] std.fmt.Debug for Display['a]`**
+
+- `fn fmt(&self, f: &mut Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Debug for Path`**
+
+- `fn fmt(&self, f: &mut Formatter) -> std.fmt.Result`
+
+**`impl std.cmp.Eq for Path`**
+
+- `fn eq(&self, other: &Path) -> bool`
+
+**`impl std.cmp.Ord for Path`**
+
+- `fn cmp(&self, other: &Path) -> std.cmp.Ordering`
+
+**`impl std.hash.Hash for Path`**
+
+- `fn hash(&self, h: &mut std.hash.Hasher)`
+
+```tsurugi
+pub struct PathBuf
+```
+所有するパス
+
+**`impl PathBuf`**
+
+- `pub fn new() -> PathBuf`
+- `pub fn with_capacity(n: usize) -> PathBuf`
+- `pub fn as_path(&self) -> &Path`
+- `pub fn into_string(self) -> String`
+- `pub fn capacity(&self) -> usize`
+- `pub fn clear(&mut self)`
+- `pub fn push[P: AsRef[Path]](&mut self, p: P)` — パスをつなげる。p が絶対パスなら p で置き換える。そうでなければ必要なら `/` を挟んで後ろに足す
+- `pub fn pop(&mut self) -> bool` — 最後の構成要素を取り除く。親がなければ何もせず false
+- `pub fn set_file_name(&mut self, name: &str)` — ファイル名を置き換える（ファイル名がなければ後ろに足す）
+- `pub fn set_extension(&mut self, ext: &str) -> bool` — 拡張子を置き換える（ext が空なら取り除く）。ファイル名がなければ何もせず false
+
+**`impl std.ops.Deref for PathBuf`**
+
+- `type Target = Path`
+- `fn deref(&self) -> &Path`
+
+**`impl std.borrow.Borrow[Path] for PathBuf`**
+
+- `fn as_borrowed(&self) -> &Path`
+
+**`impl std.clone.Clone for PathBuf`**
+
+- `fn clone(&self) -> PathBuf`
+
+**`impl std.default.Default for PathBuf`**
+
+- `fn default() -> PathBuf`
+
+**`impl std.fmt.Debug for PathBuf`**
+
+- `fn fmt(&self, f: &mut Formatter) -> std.fmt.Result`
+
+**`impl std.cmp.Eq for PathBuf`**
+
+- `fn eq(&self, other: &PathBuf) -> bool`
+
+**`impl std.cmp.Ord for PathBuf`**
+
+- `fn cmp(&self, other: &PathBuf) -> std.cmp.Ordering`
+
+**`impl std.hash.Hash for PathBuf`**
+
+- `fn hash(&self, h: &mut std.hash.Hasher)`
+
+**`impl['a] From[&'a str] for PathBuf`**
+
+- `fn from(s: &'a str) -> PathBuf`
+
+**`impl From[String] for PathBuf`**
+
+- `fn from(s: String) -> PathBuf`
+
+**`impl['a] From[&'a Path] for PathBuf`**
+
+- `fn from(p: &'a Path) -> PathBuf`
+
+**`impl['a] std.iter.FromIterator[&'a str] for PathBuf`**
+
+- `fn from_iter[I: IntoIterator[Item = &'a str]](it: I) -> PathBuf`
+
+**`impl AsRef[Path] for Path`**
+
+- `fn as_ref(&self) -> &Path`
+
+**`impl AsRef[Path] for PathBuf`**
+
+- `fn as_ref(&self) -> &Path`
+
+**`impl AsRef[Path] for str`**
+
+- `fn as_ref(&self) -> &Path`
+
+**`impl AsRef[Path] for String`**
+
+- `fn as_ref(&self) -> &Path`
+
+**`impl AsRef[str] for Path`**
+
+- `fn as_ref(&self) -> &str`
+
+**`impl AsRef[str] for PathBuf`**
+
+- `fn as_ref(&self) -> &str`
 
 ## `std.target`
 

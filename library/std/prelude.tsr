@@ -15,7 +15,7 @@ pub use std.cmp.{Eq, Ord, Ordering}
 pub use std.ops.{Drop, Fn, FnMut, FnOnce}
 pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, ExactSizeIterator, FromIterator}
 pub use std.fmt.{Display, Debug, ToString}
-pub use std.convert.{From, Into}
+pub use std.convert.{From, Into, AsRef}
 pub use std.str.FromStr
 pub use std.collections.HashMap
 pub use std.hash.Hash

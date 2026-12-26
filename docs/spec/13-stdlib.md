@@ -22,7 +22,7 @@
 | 分類 | 名前 |
 |---|---|
 | 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
-| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `ToString` `From` `Into` `FromStr` `Hash` |
+| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `ToString` `From` `Into` `AsRef` `FromStr` `Hash` |
 | 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `unreachable` `todo` |
 
 利用者の定義はプレリュードの名前を隠す（§3.10）。
@@ -443,8 +443,9 @@ fn main() {
 | モジュール | 主な機能 |
 |---|---|
 | `std.env` | `args()`（コマンドライン引数の `Vec[String]`）、`var(name)`（環境変数、`Option[String]`） |
-| `std.fs` | `read_to_string(path)`、`write(path, data)`、`read(path)`（バイト列）、`write_bytes`、`write_private`（所有者のみ読み書き可）、`exists`・`is_dir`・`create_dir_all`・`remove_file`・`rename`、位置を指定して読み書きする `File`（`open`・`open_rw`・`len`・`read_at`・`write_at`・`sync`、drop で閉じる）。失敗は `Result[_, IoError]` |
+| `std.fs` | パスは `AsRef[Path]` を実装する値（`&str`・`String`・`&Path`・`PathBuf` とその参照、§13.9.3）で渡す。`read_to_string(path)`、`write(path, data)`、`read(path)`（バイト列）、`write_bytes`、`write_private`（所有者のみ読み書き可）、`exists`・`is_dir`・`create_dir_all`・`remove_file`・`rename`、位置を指定して読み書きする `File`（`open`・`open_rw`・`len`・`read_at`・`write_at`・`sync`、drop で閉じる）。失敗は `Result[_, IoError]` |
 | `std.io` | 標準入力の読込み（`read_line()`・`lines()`・`read_to_string()`・`stdin()`）、標準出力・標準エラー出力への書込み（`stdout()`・`stderr()`）、読み書きのトレイト `Read`・`Write`（§13.9.1）。失敗は `Result[_, std.io.Error]` |
+| `std.path` | 借用したパス `Path`・所有するパス `PathBuf`・構成要素 `Component`（§13.9.3） |
 | `std.process` | `exit(code)`、`abort()`、`id()`、`Command`（`new`/`arg`/`spawn`）、`Child`（`try_wait`/`wait`/`kill`/`id`）、`ExitStatus`、`Supervisor`（`new`/`start`/`poll`/`stop`/`pid`/`gave_up`）、`SupervisorEvent` |
 | `std.target` | 出力の対象の性質の定数（§3.12）：`OS`（`"linux"`・`"windows"`・`"none"`・`"uefi"`）、`FAMILY`（`"unix"`・`"windows"`・`"none"`）、`ARCH`（`"x86_64"`・`"aarch64"`・`"riscv64"`）、`EXE_SUFFIX`（Windows は `".exe"`） |
 | `std.time` | `Duration`（時間の長さ）、`Instant.now()`・`elapsed()`・`duration_since`（単調時計）、`SystemTime.now()`・`duration_since(UNIX_EPOCH)`・`unix_secs()`（実時間）（§13.9.2） |
@@ -506,6 +507,31 @@ fn main() {
 ```
 
 > **[v0.1 実装]** インタプリタ（`tsr run --interp`）の `sleep` は実際には待たず、単調時計（`Instant`）だけを眠った時間だけ進める。`sleep` の後の `elapsed()` は眠った時間以上になる。
+
+### 13.9.3 パス（std.path）
+
+**条項 13.9.3**：
+1. `Path` は借用したパスで、`str` だけを包む unsized の構造体（§4.9）である。`&Path` は `&str` と同じ形をしている。`Path.new(s)` は文字列を複製せずにパスとして見る（返す `&Path` は `s` を借用する）。`PathBuf` は所有するパスで、`Deref[Target = Path]` により `Path` のメソッドが使える。区切りは `/`（`MAIN_SEPARATOR`）で、パスは UTF-8 の文字列として扱う。
+2. 構成要素（`components()`、`Component` の `RootDir`・`CurDir`・`ParentDir`・`Normal(&str)`）への分け方：先頭の `/` はルート、空の要素（`a//b`・末尾の `/`）と途中・末尾の `.` は捨てる、相対パスの先頭の `.` だけを `CurDir` として残す。`..` は畳まない（`a/../b` のまま）。`iter()` は構成要素を文字列で返す（ルートは `"/"`）。どちらも末尾から取り出せる。
+3. 比較（`Eq`・`Ord`）とハッシュは構成要素の並びで行う：`a//b/` と `a/b` と `a/./b` は等しい。`HashMap[PathBuf, V]` は `&Path` で引ける（`Borrow[Path]`）。
+4. `parent()` は最後の構成要素を除いたパス（ルートだけ・空なら `None`、`"rel"` なら `Some("")`）。`file_name()` は最後の構成要素が名前ならそれ。`file_stem()`・`extension()` はファイル名を最後の `.` で分ける（`.bashrc` は全体が語幹で拡張子なし）。`ancestors()` は自分・親・親の親…を返す。
+5. `join(p)`・`push(p)` は `p` が絶対パスなら置き換え、そうでなければ必要なら `/` を挟んで後ろに足す。`pop()` は親に縮め、親がなければ `false`。`set_file_name`・`set_extension`（空なら拡張子を除く）・`with_file_name`・`with_extension`。
+6. `starts_with(base)`・`ends_with(child)` は構成要素の単位で比べる（`/a/bc` は `/a/b` で始まらない）。`strip_prefix(base)` は残りを `Ok(&Path)`、始まらなければ `Err(StripPrefixError)` で返す。
+7. `display()` は `{}` で表示できる値を返す。`Debug` は引用符つきの文字列。`exists()`・`is_file()`・`is_dir()` はファイルシステムを調べる。
+8. `AsRef[Path]` を実装するのは `Path`・`PathBuf`・`str`・`String` で、参照 `&T`・`&mut T` も `T` が実装すれば実装する（§13.10b）。`std.fs` の関数と `join`・`push` はこれを受け取る。
+
+```tsurugi
+use std.path.{Path, PathBuf}
+fn main() {
+    let p = Path.new("/usr/lib/libz.so.1")
+    assert(p.extension() == Some("1") && p.parent().unwrap() == Path.new("/usr/lib"))
+    let mut b = PathBuf.from("src")
+    b.push("main.tsr")
+    b.set_extension("txt")
+    assert(b.as_path() == Path.new("src/main.txt") && b.starts_with("src"))
+    assert(Path.new("a//b/") == Path.new("a/b"))
+}
+```
 
 ## 13.10 エラー型
 
@@ -572,6 +598,7 @@ trait Into[T] { fn into(self) -> T }
    - 浮動小数点数へ：`i8`・`i16`・`u8`・`u16` → `f32`、それに `i32`・`u32`・`f32` を加えたもの → `f64`。
    - `bool` → 各整数型（`true` は 1）。`char` → `u32`・`u64`・`u128`（スカラー値）。`u8` → `char`。
 5. ほかに標準ライブラリが与える `From`：`&str` → `String`、`[N]T` → `Vec[T]`、`Vec` → 各コレクション（§13.6）、エラー型（§13.10）。
+6. `AsRef[T]`（`fn as_ref(&self) -> &T`、プレリュードにある）は安価な参照の変換である。標準の実装：`str`・`String` → `str`・`[]u8`、`[]T`・`Vec[T]` → `[]T`、`Path`・`PathBuf`・`str`・`String` → `Path`（§13.9.3）、`Path`・`PathBuf` → `str`。`T: AsRef[U]` なら `&T`・`&mut T` も `AsRef[U]` を実装する。
 
 ```tsurugi
 struct Meters { v: f64 }

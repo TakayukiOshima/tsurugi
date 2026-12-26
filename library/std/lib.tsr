@@ -1,4 +1,4 @@
 //! Tsurugi 標準ライブラリ（core / alloc / std の3層を1パッケージで提供する v0.1 実装）
 //! core 相当: option result cmp clone marker default ops iter mem ptr intrinsics fmt convert meta
 //! alloc 相当: vec string boxed rc
-//! std 相当: io sys process env panic fs time error
+//! std 相当: io sys process env panic fs path time error

@@ -1102,14 +1102,16 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 Proj::Deref => {
                     let pointee = r.ty.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
                     let ptr = self.load(Prim::Ptr, r.ptr, 0);
-                    let meta = if pointee.is_unsized() { Some(self.load(Prim::I64, r.ptr, 8)) } else { None };
+                    let meta = if self.tcx().is_unsized(&pointee) { Some(self.load(Prim::I64, r.ptr, 8)) } else { None };
                     PRef { ptr, meta, ty: pointee, variant: None }
                 }
                 Proj::Field(i, fty) => {
                     let off = self.g.lcx.field_offset(self.tcx(), &r.ty, r.variant, *i);
                     let ft = self.field_ty(&r.ty, r.variant, *i).unwrap_or_else(|| self.mono(fty));
                     let ptr = self.gep(r.ptr, off);
-                    PRef { ptr, meta: None, ty: ft, variant: None }
+                    // 大きさが実行時に決まる構造体のフィールド：長さを引き継ぐ
+                    let meta = if ft.is_unsized() { r.meta } else { None };
+                    PRef { ptr, meta, ty: ft, variant: None }
                 }
                 Proj::Index(l) => {
                     let et = match r.ty.kind() {
@@ -1507,7 +1509,7 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
             Rvalue::Ref(_, p) | Rvalue::AddrOf(_, p) => {
                 let r = self.place(p);
                 self.store(r.ptr, dst.ptr, 0);
-                if r.ty.is_unsized() {
+                if self.tcx().is_unsized(&r.ty) {
                     let m = r.meta.unwrap_or_else(|| self.b.ins().iconst(types::I64, 0));
                     self.store(m, dst.ptr, 8);
                 }

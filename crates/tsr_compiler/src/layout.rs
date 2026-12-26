@@ -150,7 +150,7 @@ impl LayoutCx {
             TyKind::Float(FloatTy::F64) => Layout::scalar(Prim::F64),
             TyKind::Never | TyKind::FnDef(..) | TyKind::Error => Layout::zst(),
             TyKind::Ref(_, _, p) | TyKind::Ptr(_, p) => {
-                if p.is_unsized() {
+                if tcx.is_unsized(p) {
                     Layout::fat_ptr()
                 } else {
                     Layout::scalar(Prim::Ptr)

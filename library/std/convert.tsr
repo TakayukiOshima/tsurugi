@@ -16,6 +16,32 @@ pub trait AsRef[T] {
     fn as_ref(&self) -> &T
 }
 
+/// 参照を通しても同じものとして見られる（§13.10b）
+impl['a, T: AsRef[U], U] AsRef[U] for &'a T {
+    fn as_ref(&self) -> &U { (**self).as_ref() }
+}
+impl['a, T: AsRef[U], U] AsRef[U] for &'a mut T {
+    fn as_ref(&self) -> &U { (**self).as_ref() }
+}
+impl AsRef[str] for str {
+    fn as_ref(&self) -> &str { self }
+}
+impl AsRef[str] for String {
+    fn as_ref(&self) -> &str { self.as_str() }
+}
+impl AsRef[[]u8] for str {
+    fn as_ref(&self) -> &[]u8 { self.as_bytes() }
+}
+impl AsRef[[]u8] for String {
+    fn as_ref(&self) -> &[]u8 { self.as_bytes() }
+}
+impl[T] AsRef[[]T] for []T {
+    fn as_ref(&self) -> &[]T { self }
+}
+impl[T] AsRef[[]T] for Vec[T] {
+    fn as_ref(&self) -> &[]T { self.as_slice() }
+}
+
 /// どの型も自分自身から変換できる（§13.10b）
 impl[T] From[T] for T {
     fn from(value: T) -> T { value }

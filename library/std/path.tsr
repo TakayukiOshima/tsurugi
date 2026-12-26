@@ -1,0 +1,487 @@
+//! パス（§13.9.3）。`Path` は借用したパス（`str` と同じ形の、大きさが実行時に決まる型）、`PathBuf` は所有するパス。
+//! 区切りは `/`（POSIX）。パスは UTF-8 の文字列として扱う。
+//!
+//! パスは構成要素（ルート `/`・`.`・`..`・名前）の並びとして比べる：`a//b` と `a/b/` と `a/./b` は等しい。
+//! 構成要素への分け方：先頭の `/` はルート、空の要素（`//`）と途中・末尾の `.` は捨てる、
+//! 相対パスの先頭の `.` は `CurDir` として残す。
+
+use std.fmt.{Formatter, Debug}
+
+/// パスの区切り文字
+pub const MAIN_SEPARATOR: char = '/'
+pub const MAIN_SEPARATOR_STR: &str = "/"
+
+const K_ROOT: u8 = 0
+const K_CUR: u8 = 1
+const K_PARENT: u8 = 2
+const K_NORMAL: u8 = 3
+
+/// 構成要素の (種類, 開始, 終了) のバイト位置
+fn parse(s: &str) -> Vec[(u8, usize, usize)] {
+    let b = s.as_bytes()
+    let n = b.len()
+    let mut out: Vec[(u8, usize, usize)] = Vec.new()
+    let mut i = 0
+    if n > 0 && b[0] == 47u8 {
+        out.push((K_ROOT, 0, 1))
+        i = 1
+    }
+    let mut first = true
+    while i <= n {
+        let mut j = i
+        while j < n && b[j] != 47u8 { j += 1 }
+        let len = j - i
+        if len == 0 {
+            // 空の要素（`//`・末尾の `/`）は捨てる
+        } else if len == 1 && b[i] == 46u8 {
+            // `.`：相対パスの先頭だけ残す
+            if first && out.is_empty() { out.push((K_CUR, i, j)) }
+        } else if len == 2 && b[i] == 46u8 && b[i + 1] == 46u8 {
+            out.push((K_PARENT, i, j))
+        } else {
+            out.push((K_NORMAL, i, j))
+        }
+        if len > 0 { first = false }
+        i = j + 1
+    }
+    out
+}
+
+/// パスの構成要素
+@derive(Clone, Copy, Debug)
+pub enum Component['a] {
+    /// 先頭の `/`
+    RootDir
+    /// 相対パスの先頭の `.`
+    CurDir
+    /// `..`
+    ParentDir
+    /// 名前
+    Normal(&'a str)
+}
+
+impl['a] Component['a] {
+    /// 構成要素の文字列（ルートは `/`）
+    pub fn as_str(self) -> &'a str {
+        match self {
+            Component.RootDir => "/"
+            Component.CurDir => "."
+            Component.ParentDir => ".."
+            Component.Normal(s) => s
+        }
+    }
+    pub fn as_path(self) -> &'a Path { Path.new(self.as_str()) }
+}
+
+impl['a] std.cmp.Eq for Component['a] {
+    fn eq(&self, other: &Component['a]) -> bool { self.as_str() == other.as_str() && self.rank() == other.rank() }
+}
+impl['a] Component['a] {
+    fn rank(&self) -> u8 {
+        match self {
+            Component.RootDir => K_ROOT
+            Component.CurDir => K_CUR
+            Component.ParentDir => K_PARENT
+            Component.Normal(_) => K_NORMAL
+        }
+    }
+}
+impl['a] std.cmp.Ord for Component['a] {
+    fn cmp(&self, other: &Component['a]) -> std.cmp.Ordering {
+        let r = self.rank().cmp(&other.rank())
+        match r {
+            std.cmp.Ordering.Equal => self.as_str().cmp(other.as_str())
+            _ => r
+        }
+    }
+}
+
+/// 構成要素を順に返す反復子（`Path.components`）。末尾からも取り出せる
+pub struct Components['a] {
+    s: &'a str
+    parts: Vec[(u8, usize, usize)]
+    front: usize
+    back: usize
+}
+
+impl['a] Components['a] {
+    fn make(&self, p: (u8, usize, usize)) -> Component['a] {
+        let (k, a, b) = p
+        if k == K_ROOT { return Component.RootDir }
+        if k == K_CUR { return Component.CurDir }
+        if k == K_PARENT { return Component.ParentDir }
+        Component.Normal(self.s.slice(a, b))
+    }
+    /// まだ返していない構成要素からなるパス
+    pub fn as_path(&self) -> &'a Path {
+        if self.front >= self.back { return Path.new("") }
+        let (_, a, _) = self.parts[self.front]
+        let (_, _, b) = self.parts[self.back - 1]
+        Path.new(self.s.slice(a, b))
+    }
+}
+
+impl['a] std.iter.Iterator for Components['a] {
+    type Item = Component['a]
+    fn next(&mut self) -> Option[Component['a]] {
+        if self.front >= self.back { return None }
+        let p = self.parts[self.front]
+        self.front += 1
+        Some(self.make(p))
+    }
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = self.back - self.front; (n, Some(n)) }
+}
+impl['a] std.iter.DoubleEndedIterator for Components['a] {
+    fn next_back(&mut self) -> Option[Component['a]] {
+        if self.front >= self.back { return None }
+        self.back -= 1
+        let p = self.parts[self.back]
+        Some(self.make(p))
+    }
+}
+
+/// 構成要素を文字列で返す反復子（`Path.iter`）。ルートは `/`
+pub struct Iter['a] {
+    inner: Components['a]
+}
+impl['a] std.iter.Iterator for Iter['a] {
+    type Item = &'a str
+    fn next(&mut self) -> Option[&'a str] { self.inner.next().map(|c| c.as_str()) }
+    fn size_hint(&self) -> (usize, Option[usize]) { self.inner.size_hint() }
+}
+impl['a] std.iter.DoubleEndedIterator for Iter['a] {
+    fn next_back(&mut self) -> Option[&'a str] { self.inner.next_back().map(|c| c.as_str()) }
+}
+
+/// 祖先（自分・親・親の親…）を返す反復子（`Path.ancestors`）
+pub struct Ancestors['a] {
+    next: Option[&'a Path]
+}
+impl['a] std.iter.Iterator for Ancestors['a] {
+    type Item = &'a Path
+    fn next(&mut self) -> Option[&'a Path] {
+        let cur = self.next
+        self.next = match cur { Some(p) => p.parent(), None => None }
+        cur
+    }
+}
+
+/// `Path.strip_prefix` の失敗（接頭辺ではなかった）
+@derive(Debug, Clone)
+pub struct StripPrefixError {}
+impl std.fmt.Display for StripPrefixError {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.write_str("prefix not found") }
+}
+
+/// 借用したパス。`&Path` は `&str` と同じ形（先頭のアドレスとバイト数）
+pub struct Path {
+    inner: str
+}
+
+impl Path {
+    /// 文字列をパスとして見る（複製しない）
+    pub fn new(s: &str) -> &Path {
+        // SAFETY: Path は str だけを包む型で、&Path と &str は同じ形である
+        unsafe { std.intrinsics.transmute[&str, &Path](s) }
+    }
+    pub fn as_str(&self) -> &str { &self.inner }
+    /// パスの文字列（パスはいつも UTF-8 なので必ず Some）
+    pub fn to_str(&self) -> Option[&str] { Some(&self.inner) }
+    pub fn to_string_lossy(&self) -> String { String.from(&self.inner) }
+    pub fn to_path_buf(&self) -> PathBuf { PathBuf { inner: String.from(&self.inner) } }
+    /// 表示用の値（`{}` で表示できる）
+    pub fn display(&self) -> Display['_] { Display { s: &self.inner } }
+    pub fn len(&self) -> usize { self.inner.len() }
+    pub fn is_empty(&self) -> bool { self.inner.is_empty() }
+
+    /// `/` で始まるか
+    pub fn is_absolute(&self) -> bool { self.inner.starts_with("/") }
+    pub fn is_relative(&self) -> bool { !self.is_absolute() }
+    pub fn has_root(&self) -> bool { self.is_absolute() }
+
+    pub fn components(&self) -> Components['_] {
+        let parts = parse(&self.inner)
+        let n = parts.len()
+        Components { s: &self.inner, parts, front: 0, back: n }
+    }
+    pub fn iter(&self) -> Iter['_] { Iter { inner: self.components() } }
+    pub fn ancestors(&self) -> Ancestors['_] { Ancestors { next: Some(self) } }
+
+    /// 最後の構成要素を除いたパス。ルートだけ・空のパスなら None
+    pub fn parent(&self) -> Option[&Path] {
+        let s: &str = &self.inner
+        let parts = parse(s)
+        let n = parts.len()
+        if n == 0 { return None }
+        let (k, _, _) = parts[n - 1]
+        if k == K_ROOT { return None }
+        if n == 1 { return Some(Path.new("")) }
+        let (_, _, e) = parts[n - 2]
+        Some(Path.new(s.slice(0, e)))
+    }
+    /// 最後の構成要素が名前ならそれ（`..` やルートで終わるなら None）
+    pub fn file_name(&self) -> Option[&str] {
+        let s: &str = &self.inner
+        let parts = parse(s)
+        match parts.last() {
+            Some(p) => {
+                let (k, a, b) = *p
+                if k == K_NORMAL { Some(s.slice(a, b)) } else { None }
+            }
+            None => None
+        }
+    }
+    /// ファイル名から最後の `.` 以降を除いたもの（`.bashrc` のように先頭の `.` だけなら全体）
+    pub fn file_stem(&self) -> Option[&str] {
+        let name = self.file_name()?
+        match name.rfind('.') {
+            Some(0) => Some(name)
+            Some(i) => Some(name.slice(0, i))
+            None => Some(name)
+        }
+    }
+    /// ファイル名の最後の `.` より後（`.` がない・先頭の `.` だけなら None）
+    pub fn extension(&self) -> Option[&str] {
+        let name = self.file_name()?
+        match name.rfind('.') {
+            Some(0) => None
+            Some(i) => Some(name.slice(i + 1, name.len()))
+            None => None
+        }
+    }
+
+    /// パスをつなげる。p が絶対パスなら p で置き換える
+    pub fn join[P: AsRef[Path]](&self, p: P) -> PathBuf {
+        let mut b = self.to_path_buf()
+        b.push(p)
+        b
+    }
+    pub fn with_file_name(&self, name: &str) -> PathBuf {
+        let mut b = self.to_path_buf()
+        b.set_file_name(name)
+        b
+    }
+    pub fn with_extension(&self, ext: &str) -> PathBuf {
+        let mut b = self.to_path_buf()
+        b.set_extension(ext)
+        b
+    }
+
+    /// base の構成要素で始まるか（`/a/bc` は `/a/b` で始まらない）
+    pub fn starts_with[P: AsRef[Path]](&self, base: P) -> bool {
+        let mut a = self.components()
+        for c in base.as_ref().components() {
+            match a.next() {
+                Some(x) => { if !x.eq(&c) { return false } }
+                None => return false
+            }
+        }
+        true
+    }
+    /// child の構成要素で終わるか
+    pub fn ends_with[P: AsRef[Path]](&self, child: P) -> bool {
+        let mut a = self.components()
+        for c in child.as_ref().components().rev() {
+            match a.next_back() {
+                Some(x) => { if !x.eq(&c) { return false } }
+                None => return false
+            }
+        }
+        true
+    }
+    /// base を除いた残りのパス。base で始まらなければ Err
+    pub fn strip_prefix[P: AsRef[Path]](&self, base: P) -> Result[&Path, StripPrefixError] {
+        let mut a = self.components()
+        for c in base.as_ref().components() {
+            match a.next() {
+                Some(x) => { if !x.eq(&c) { return Err(StripPrefixError {}) } }
+                None => return Err(StripPrefixError {})
+            }
+        }
+        Ok(a.as_path())
+    }
+
+    /// ファイル・ディレクトリがあるか
+    pub fn exists(&self) -> bool { std.fs.exists(&self.inner) }
+    pub fn is_dir(&self) -> bool { std.fs.is_dir(&self.inner) }
+    pub fn is_file(&self) -> bool { std.fs.exists(&self.inner) && !std.fs.is_dir(&self.inner) }
+}
+
+/// `Path.display` が返す、`{}` で表示できる値
+pub struct Display['a] {
+    s: &'a str
+}
+impl['a] std.fmt.Display for Display['a] {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { std.fmt.Display.fmt(self.s, f) }
+}
+impl['a] std.fmt.Debug for Display['a] {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(self.s, f) }
+}
+
+impl std.fmt.Debug for Path {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.inner, f) }
+}
+impl std.cmp.Eq for Path {
+    fn eq(&self, other: &Path) -> bool {
+        let mut a = self.components()
+        let mut b = other.components()
+        loop {
+            match (a.next(), b.next()) {
+                (None, None) => return true
+                (Some(x), Some(y)) => { if !x.eq(&y) { return false } }
+                _ => return false
+            }
+        }
+    }
+}
+impl std.cmp.Ord for Path {
+    fn cmp(&self, other: &Path) -> std.cmp.Ordering {
+        let mut a = self.components()
+        let mut b = other.components()
+        loop {
+            match (a.next(), b.next()) {
+                (None, None) => return std.cmp.Ordering.Equal
+                (None, Some(_)) => return std.cmp.Ordering.Less
+                (Some(_), None) => return std.cmp.Ordering.Greater
+                (Some(x), Some(y)) => {
+                    let o = x.cmp(&y)
+                    match o {
+                        std.cmp.Ordering.Equal => {}
+                        _ => return o
+                    }
+                }
+            }
+        }
+    }
+}
+impl std.hash.Hash for Path {
+    fn hash(&self, h: &mut std.hash.Hasher) {
+        for c in self.components() {
+            h.write_u8(c.rank())
+            std.hash.Hash.hash(c.as_str(), h)
+        }
+    }
+}
+
+/// 所有するパス
+pub struct PathBuf {
+    inner: String
+}
+
+impl PathBuf {
+    pub fn new() -> PathBuf { PathBuf { inner: String.new() } }
+    pub fn with_capacity(n: usize) -> PathBuf { PathBuf { inner: String.with_capacity(n) } }
+    pub fn as_path(&self) -> &Path { Path.new(self.inner.as_str()) }
+    pub fn into_string(self) -> String { self.inner }
+    pub fn capacity(&self) -> usize { self.inner.capacity() }
+    pub fn clear(&mut self) { self.inner.clear() }
+
+    /// パスをつなげる。p が絶対パスなら p で置き換える。そうでなければ必要なら `/` を挟んで後ろに足す
+    pub fn push[P: AsRef[Path]](&mut self, p: P) {
+        let s = p.as_ref().as_str()
+        if s.starts_with("/") {
+            self.inner.clear()
+        } else if !self.inner.is_empty() && !self.inner.ends_with("/") {
+            self.inner.push('/')
+        }
+        self.inner.push_str(s)
+    }
+    /// 最後の構成要素を取り除く。親がなければ何もせず false
+    pub fn pop(&mut self) -> bool {
+        let n = match self.as_path().parent() {
+            Some(p) => p.len()
+            None => return false
+        }
+        self.inner.truncate(n)
+        true
+    }
+    /// ファイル名を置き換える（ファイル名がなければ後ろに足す）
+    pub fn set_file_name(&mut self, name: &str) {
+        if self.as_path().file_name().is_some() {
+            self.pop()
+        }
+        self.push(name)
+    }
+    /// 拡張子を置き換える（ext が空なら取り除く）。ファイル名がなければ何もせず false
+    pub fn set_extension(&mut self, ext: &str) -> bool {
+        let parts = parse(self.inner.as_str())
+        let (k, a, b) = match parts.last() {
+            Some(p) => *p
+            None => return false
+        }
+        if k != K_NORMAL { return false }
+        let stem_len = match self.inner.as_str().slice(a, b).rfind('.') {
+            Some(0) => b - a
+            Some(i) => i
+            None => b - a
+        }
+        self.inner.truncate(a + stem_len)
+        if !ext.is_empty() {
+            self.inner.push('.')
+            self.inner.push_str(ext)
+        }
+        true
+    }
+}
+
+impl std.ops.Deref for PathBuf {
+    type Target = Path
+    fn deref(&self) -> &Path { Path.new(self.inner.as_str()) }
+}
+impl std.borrow.Borrow[Path] for PathBuf {
+    fn as_borrowed(&self) -> &Path { self.as_path() }
+}
+impl std.clone.Clone for PathBuf {
+    fn clone(&self) -> PathBuf { PathBuf { inner: self.inner.clone() } }
+}
+impl std.default.Default for PathBuf {
+    fn default() -> PathBuf { PathBuf.new() }
+}
+impl std.fmt.Debug for PathBuf {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(self.inner.as_str(), f) }
+}
+impl std.cmp.Eq for PathBuf {
+    fn eq(&self, other: &PathBuf) -> bool { self.as_path().eq(other.as_path()) }
+}
+impl std.cmp.Ord for PathBuf {
+    fn cmp(&self, other: &PathBuf) -> std.cmp.Ordering { self.as_path().cmp(other.as_path()) }
+}
+impl std.hash.Hash for PathBuf {
+    fn hash(&self, h: &mut std.hash.Hasher) { std.hash.Hash.hash(self.as_path(), h) }
+}
+impl['a] From[&'a str] for PathBuf {
+    fn from(s: &'a str) -> PathBuf { PathBuf { inner: String.from(s) } }
+}
+impl From[String] for PathBuf {
+    fn from(s: String) -> PathBuf { PathBuf { inner: s } }
+}
+impl['a] From[&'a Path] for PathBuf {
+    fn from(p: &'a Path) -> PathBuf { p.to_path_buf() }
+}
+impl['a] std.iter.FromIterator[&'a str] for PathBuf {
+    fn from_iter[I: IntoIterator[Item = &'a str]](it: I) -> PathBuf {
+        let mut b = PathBuf.new()
+        for s in it { b.push(s) }
+        b
+    }
+}
+
+// パスとして見られる値（§13.9.3）：`Path.join`・`PathBuf.push` と `std.fs` の関数が `AsRef[Path]` で受け取る
+impl AsRef[Path] for Path {
+    fn as_ref(&self) -> &Path { self }
+}
+impl AsRef[Path] for PathBuf {
+    fn as_ref(&self) -> &Path { Path.new(self.inner.as_str()) }
+}
+impl AsRef[Path] for str {
+    fn as_ref(&self) -> &Path { Path.new(self) }
+}
+impl AsRef[Path] for String {
+    fn as_ref(&self) -> &Path { Path.new(self.as_str()) }
+}
+impl AsRef[str] for Path {
+    fn as_ref(&self) -> &str { &self.inner }
+}
+impl AsRef[str] for PathBuf {
+    fn as_ref(&self) -> &str { self.inner.as_str() }
+}

@@ -594,7 +594,7 @@ impl<'a> Interp<'a> {
             r = match pr {
                 Proj::Deref => {
                     let pointee = r.ty.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
-                    if pointee.is_unsized() {
+                    if self.tcx.is_unsized(&pointee) {
                         let b = self.read_scalar(r.ptr, 16, span)?;
                         let ptr = b.ptr(0);
                         let meta = u64::from_le_bytes(b.data[8..16].try_into().unwrap());
@@ -612,7 +612,9 @@ impl<'a> Interp<'a> {
                 Proj::Field(i, fty) => {
                     let off = self.lcx.field_offset(self.tcx, &r.ty, r.variant, *i);
                     let ft = self.field_ty(&r.ty, r.variant, *i, fty, &f.substs);
-                    PlaceRef { ptr: Ptr { alloc: r.ptr.alloc, off: r.ptr.off + off }, meta: None, ty: ft, variant: None }
+                    // 大きさが実行時に決まる構造体のフィールド：長さを引き継ぐ
+                    let meta = if ft.is_unsized() { r.meta } else { None };
+                    PlaceRef { ptr: Ptr { alloc: r.ptr.alloc, off: r.ptr.off + off }, meta, ty: ft, variant: None }
                 }
                 Proj::Index(l) => {
                     let la = self.local_alloc(f, *l, span)?;
@@ -1000,7 +1002,7 @@ impl<'a> Interp<'a> {
             Rvalue::Use(o) => self.operand(f, o, span)?,
             Rvalue::Ref(_, p) | Rvalue::AddrOf(_, p) => {
                 let r = self.place(f, p, span)?;
-                if r.ty.is_unsized() {
+                if self.tcx.is_unsized(&r.ty) {
                     self.fat(r.ptr, r.meta.unwrap_or(0))
                 } else {
                     let mut b = Bytes::zeroed(8);
