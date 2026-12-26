@@ -1,0 +1,11 @@
+// §8.8：@derive(Debug) は、フィールドのない名前つき構造体・バリアントを名前だけで表示する
+@derive(Debug)
+struct Empty {}
+@derive(Debug)
+struct Unit
+@derive(Debug)
+enum E { A {}, B { x: i32 }, C }
+fn main() {
+    println("{:?} {:?} {:?} {:?} {:?}", Empty {}, Unit, E.A {}, E.B { x: 1 }, E.C)
+    println("{:#?}", Empty {})
+}

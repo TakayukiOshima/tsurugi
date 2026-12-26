@@ -1,0 +1,6 @@
+// expect: error E2001
+// 縮小変換の誤りの型は TryFromIntError（Infallible ではない）
+use std.convert.Infallible
+fn main() {
+    let r: Result[u8, Infallible] = u8.try_from(300i32)
+}

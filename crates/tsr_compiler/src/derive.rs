@@ -144,6 +144,10 @@ fn body(tr: &str, ty: &str, shape: &Shape) -> String {
                     }
                     s.push_str("        f.write_str(\")\")\n");
                 }
+                // フィールドのない `struct S {}` は名前だけ（Rust と同じ）
+                VariantData::Named(fs) if fs.is_empty() => {
+                    let _ = writeln!(s, "        f.write_str(\"{}\")", ty);
+                }
                 VariantData::Named(fs) => {
                     let _ = writeln!(s, "        f.write_str(\"{} {{ \")?", ty);
                     for (i, fd) in fs.iter().enumerate() {
@@ -176,6 +180,9 @@ fn body(tr: &str, ty: &str, shape: &Shape) -> String {
                             let _ = writeln!(s, "                std.fmt.Debug.fmt({}, f)?", n);
                         }
                         s.push_str("                f.write_str(\")\")\n");
+                    }
+                    VariantData::Named(fs) if fs.is_empty() => {
+                        let _ = writeln!(s, "                f.write_str(\"{}\")", v.name.name);
                     }
                     VariantData::Named(fs) => {
                         let _ = writeln!(s, "                f.write_str(\"{} {{ \")?", v.name.name);

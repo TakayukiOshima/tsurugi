@@ -12,6 +12,140 @@ impl[T, U: From[T]] Into[U] for T {
     fn into(self) -> U { U.from(self) }
 }
 
+// ---- 失敗しうる変換（§13.10b） ----
+
+/// 失敗しうる変換。失敗すれば `Err(Self.Error)`
+pub trait TryFrom[T] {
+    type Error
+    fn try_from(value: T) -> Result[Self, Self.Error]
+}
+
+/// TryFrom を変換元の側から呼ぶ形（`let b: u8 = x.try_into()?`）
+pub trait TryInto[T] {
+    type Error
+    fn try_into(self) -> Result[T, Self.Error]
+}
+
+impl[T, U: TryFrom[T]] TryInto[U] for T {
+    type Error = U.Error
+    fn try_into(self) -> Result[U, U.Error] { U.try_from(self) }
+}
+
+/// From（失敗しない変換）があれば TryFrom も使え、決して失敗しない（誤りの型は値を持たない Infallible）
+impl[T, U: Into[T]] TryFrom[U] for T {
+    type Error = Infallible
+    fn try_from(value: U) -> Result[T, Infallible] { Ok(value.into()) }
+}
+
+/// 値を1つも持たない型。決して起こらない誤りを表す（`Result[T, Infallible]` は常に Ok）
+pub enum Infallible {}
+
+impl Clone for Infallible {
+    fn clone(&self) -> Infallible { match *self {} }
+}
+impl Copy for Infallible {}
+impl Eq for Infallible {
+    fn eq(&self, _other: &Infallible) -> bool { match *self {} }
+}
+impl Debug for Infallible {
+    fn fmt(&self, _f: &mut std.fmt.Formatter) -> std.fmt.Result { match *self {} }
+}
+impl Display for Infallible {
+    fn fmt(&self, _f: &mut std.fmt.Formatter) -> std.fmt.Result { match *self {} }
+}
+
+/// 整数の変換で、値が変換先の範囲に入らなかった（`u8.try_from(300)`）
+@derive(Debug, Clone, Copy, Eq)
+pub struct TryFromIntError {}
+
+impl Display for TryFromIntError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("out of range integral type conversion attempted") }
+}
+
+/// u32 から char への変換で、値が Unicode スカラー値でなかった（サロゲート・0x10FFFF より大きい）
+@derive(Debug, Clone, Copy, Eq)
+pub struct CharTryFromError {}
+
+impl Display for CharTryFromError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("converted integer out of range for `char`") }
+}
+
+/// char から u8・u16 への変換で、文字が範囲に入らなかった
+@derive(Debug, Clone, Copy, Eq)
+pub struct TryFromCharError {}
+
+impl Display for TryFromCharError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("unicode code point out of range") }
+}
+
+/// スライスから配列への変換で、長さが違った
+@derive(Debug, Clone, Copy, Eq)
+pub struct TryFromSliceError {}
+
+impl Display for TryFromSliceError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("could not convert slice to array") }
+}
+
+impl TryFrom[u32] for char {
+    type Error = CharTryFromError
+    fn try_from(v: u32) -> Result[char, CharTryFromError] {
+        match char.from_u32(v) { Some(c) => Ok(c), None => Err(CharTryFromError {}) }
+    }
+}
+impl TryFrom[char] for u8 {
+    type Error = TryFromCharError
+    fn try_from(c: char) -> Result[u8, TryFromCharError] {
+        if (c as u32) < 256u32 { Ok(c as u32 as u8) } else { Err(TryFromCharError {}) }
+    }
+}
+impl TryFrom[char] for u16 {
+    type Error = TryFromCharError
+    fn try_from(c: char) -> Result[u16, TryFromCharError] {
+        if (c as u32) < 65536u32 { Ok(c as u32 as u16) } else { Err(TryFromCharError {}) }
+    }
+}
+
+/// スライスから配列の値へ（長さが N でなければ誤り）
+impl['a, T: Copy, comptime N: usize] TryFrom[&'a []T] for [N]T {
+    type Error = TryFromSliceError
+    fn try_from(s: &'a []T) -> Result[[N]T, TryFromSliceError] {
+        if s.len() != N { return Err(TryFromSliceError {}) }
+        // SAFETY: s は N 個の T を持つ。T: Copy なので写しても二重に drop しない
+        Ok(unsafe { (s.as_ptr() as *const [N]T).read() })
+    }
+}
+/// スライスから配列への参照へ（長さが N でなければ誤り）
+impl['a, T, comptime N: usize] TryFrom[&'a []T] for &'a [N]T {
+    type Error = TryFromSliceError
+    fn try_from(s: &'a []T) -> Result[&'a [N]T, TryFromSliceError] {
+        if s.len() != N { return Err(TryFromSliceError {}) }
+        // SAFETY: s は N 個の連続した T を指し、その借用は 'a の間有効
+        Ok(unsafe { &*(s.as_ptr() as *const [N]T) })
+    }
+}
+/// スライスから配列への可変参照へ（長さが N でなければ誤り）
+impl['a, T, comptime N: usize] TryFrom[&'a mut []T] for &'a mut [N]T {
+    type Error = TryFromSliceError
+    fn try_from(s: &'a mut []T) -> Result[&'a mut [N]T, TryFromSliceError] {
+        if s.len() != N { return Err(TryFromSliceError {}) }
+        // SAFETY: s は N 個の連続した T を一意に指し、その借用は 'a の間有効
+        Ok(unsafe { &mut *(s.as_mut_ptr() as *mut [N]T) })
+    }
+}
+/// Vec から配列へ（長さが N でなければ、元の Vec を Err で返す）
+impl[T, comptime N: usize] TryFrom[Vec[T]] for [N]T {
+    type Error = Vec[T]
+    fn try_from(mut v: Vec[T]) -> Result[[N]T, Vec[T]] {
+        if v.len() != N { return Err(v) }
+        // SAFETY: v は N 個の T を持つ。読んだ後に長さを 0 にするので、要素は配列にだけ移る
+        unsafe {
+            let a = (v.as_ptr() as *const [N]T).read()
+            v.set_len(0)
+            Ok(a)
+        }
+    }
+}
+
 pub trait AsRef[T] {
     fn as_ref(&self) -> &T
 }

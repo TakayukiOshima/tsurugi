@@ -21,6 +21,8 @@ impl[T] Vec[T] {
     pub fn is_empty(&self) -> bool { self.len == 0 }
     pub fn as_ptr(&self) -> *const T { self.ptr as *const T }
     pub fn as_mut_ptr(&mut self) -> *mut T { self.ptr }
+    /// 長さを n にする（要素を drop も初期化もしない）。n は容量以下で、先頭の n 個は初期化済みでなければならない
+    pub unsafe fn set_len(&mut self, n: usize) { self.len = n }
 
     pub fn reserve(&mut self, additional: usize) {
         let need = self.len + additional
