@@ -1,0 +1,4 @@
+// expect: error E2099
+// §8.10.3：dyn には主トレイトと上位トレイトのすべての関連型の値を書く
+fn f(_x: &dyn Iterator) {}
+fn main() {}

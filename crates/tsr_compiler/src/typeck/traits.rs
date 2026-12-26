@@ -707,6 +707,22 @@ impl Tcx {
                 Ok(Some(inf.resolve(&n)))
             }
             SelectResult::Ok(_) => {
+                // トレイトオブジェクト：dyn に書いた関連型の値（`dyn Iterator[Item = T]`。§8.10.3）
+                if let Some(GenericArg::Ty(st)) = substs.first() {
+                    let st = inf.shallow(st);
+                    if matches!(st.kind(), TyKind::Dyn(..)) && assoc_args.is_empty() {
+                        for (otr, a, v) in self.dyn_assoc_values(&st) {
+                            if a != assoc || otr.def != tr {
+                                continue;
+                            }
+                            let mut probe = inf.clone();
+                            if probe.unify_substs(&otr.substs, &substs).is_ok() {
+                                *inf = probe;
+                                return Ok(Some(self.normalize(inf, env, &v)));
+                            }
+                        }
+                    }
+                }
                 // 境界で束縛した関連型（`I: Iterator[Item = T]`）なら、その型にする。不透明な型は自身の境界（§8.13）
                 let mut projs = env.projs.clone();
                 if let Some(GenericArg::Ty(st)) = substs.first() {

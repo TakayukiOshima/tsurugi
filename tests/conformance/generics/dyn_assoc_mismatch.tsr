@@ -1,0 +1,4 @@
+// expect: error E2065
+// §8.10.3：dyn に変換する型の関連型は、dyn に書いた値と等しくなければならない
+fn f() -> Box[dyn Iterator[Item = char]] { Box.new(0..3) }
+fn main() {}

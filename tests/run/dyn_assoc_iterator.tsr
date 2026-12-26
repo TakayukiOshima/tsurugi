@@ -1,0 +1,45 @@
+// dyn に関連型の値を書くトレイトオブジェクト（§8.10.3）：Box[dyn Iterator[Item = T]] を返す・map で使う・
+// &mut dyn Iterator・DoubleEndedIterator の rev・+ Send でスレッドに渡す・Vec に入れて flatten
+fn evens(n: i32) -> Box[dyn Iterator[Item = i32]] { Box.new((0..n).filter(|x| x % 2 == 0)) }
+fn pick(rev: bool) -> Box[dyn Iterator[Item = i32]] {
+    if rev { Box.new((0..4).rev()) } else { Box.new(Vec.from([7, 8]).into_iter()) }
+}
+fn total(it: &mut dyn Iterator[Item = i32]) -> i32 {
+    let mut s = 0
+    while let Some(x) = it.next() { s += x }
+    s
+}
+fn both() -> Box[dyn DoubleEndedIterator[Item = u8]] { Box.new(Vec.from([1u8, 2, 3]).into_iter()) }
+fn main() {
+    let mut e = evens(10)
+    println("{:?} {:?}", e.next(), e.size_hint())
+    let v: Vec[i32] = e.map(|x| x * 10).collect()
+    println("{:?}", v)
+    println("{} {}", pick(true).sum[i32](), pick(false).count())
+    let mut r = 1..4
+    println("{}", total(&mut r))
+    let words: Vec[Box[dyn Iterator[Item = char]]] = Vec.from([Box.new("ab".chars()) as Box[dyn Iterator[Item = char]], Box.new("cd".chars().rev())])
+    for w in words {
+        let s: String = w.collect()
+        print("{} ", s)
+    }
+    println("")
+    let mut r = 0..5
+    let d: &mut dyn Iterator[Item = i32] = &mut r
+    let firsts: Vec[i32] = d.map(|x| x + 100).take(2).collect()
+    println("{:?} {:?}", firsts, r.next())
+    for x in both() { print("{} ", x) }
+    println("")
+    let back: Vec[u8] = both().rev().collect()
+    println("{:?} {:?}", back, both().next_back())
+    let it: Box[dyn Iterator[Item = String] + Send] = Box.new(Vec.from([String.from("a"), String.from("b")]).into_iter())
+    let h = std.thread.spawn(move || it.collect[Vec[String]]().join("+"))
+    println("{}", h.join())
+    let mut vs: Vec[Box[dyn Iterator[Item = i32]]] = Vec.new()
+    vs.push(Box.new(0..2))
+    vs.push(Box.new(Vec.from([9]).into_iter()))
+    let all: Vec[i32] = vs.into_iter().flatten().collect()
+    println("{:?}", all)
+    let s: &dyn Iterator[Item = i32] = &(0..3)
+    println("{:?}", s.size_hint())
+}

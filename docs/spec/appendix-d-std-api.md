@@ -928,6 +928,16 @@ pub trait Iterator
 
 - `fn next_back(&mut self) -> Option[I.Item]`
 
+**`impl[I: Iterator] Iterator for Box[I]`**
+
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+**`impl[I: DoubleEndedIterator] DoubleEndedIterator for Box[I]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
 ```tsurugi
 pub trait Extend[A]
 ```

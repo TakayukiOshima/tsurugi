@@ -177,6 +177,8 @@ impl Tcx {
                 // 推論する位置（Elided::Erased）では、参照と同じく推論する
                 let mut region = if matches!(elided, Elided::Erased) { Region::Erased } else { Region::Static };
                 let mut lifetimes = 0;
+                let mut bindings: Vec<(ast::Ident, ast::Type)> = vec![];
+                let mut bindings_span = t.span;
                 for b in bounds {
                     if b.segments.len() == 1 && b.segments[0].ident.name.starts_with('\'') {
                         lifetimes += 1;
@@ -191,12 +193,30 @@ impl Tcx {
                     }
                     // `dyn Fn(&str) -> usize` の中の省略した参照は、関数ポインタ型と同じく消去する
                     let is_fn_sugar = b.segments.last().map(|s| matches!(s.ident.name.as_str(), "Fn" | "FnMut" | "FnOnce")).unwrap_or(false);
+                    // 関連型の値 `dyn Iterator[Item = T]`（§8.10.3）は、トレイトの引数から分けておく
+                    let mut b = b.clone();
+                    let mut bs: Vec<(ast::Ident, ast::Type)> = vec![];
+                    if let Some(args) = &mut b.segments.last_mut().unwrap().args {
+                        args.retain(|a| {
+                            if let ast::GenericArg::Binding(n, t) = a {
+                                bs.push((n.clone(), t.clone()));
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    let b = &b;
                     let tr = if is_fn_sugar {
                         self.lower_trait_path(scope, b, Ty::error(), &mut Elided::Erased, holes)
                     } else {
                         self.lower_trait_path(scope, b, Ty::error(), elided, holes)
                     };
                     let Some(tr) = tr else { return Ty::error() };
+                    if !bs.is_empty() && !(self.is_lang(tr.def, "Send") || self.is_lang(tr.def, "Share")) && principal.is_none() {
+                        bindings = bs;
+                        bindings_span = b.span;
+                    }
                     if self.is_lang(tr.def, "Send") || self.is_lang(tr.def, "Share") {
                         if auto_principal.is_none() {
                             auto_principal = Some(tr.clone());
@@ -229,8 +249,50 @@ impl Tcx {
                         self.dyn_checks.borrow_mut().push((tr.def, t.span));
                     }
                 }
-                // Self を除いたトレイトの引数
-                Ty::new(TyKind::Dyn(tr.def, tr.substs[1..].to_vec().into(), autos, region))
+                // Self を除いたトレイトの引数。その後ろに、主トレイトと上位トレイトの関連型の値を
+                // dyn_assoc_list の順に並べる（§8.10.3。すべて書かなければならない）
+                let mut args: Vec<GenericArg> = tr.substs[1..].to_vec();
+                let list = self.dyn_assoc_list(&Ty::error(), tr.def, &args.clone().into());
+                let mut used = vec![false; bindings.len()];
+                let mut missing = vec![];
+                for (_, _, name) in &list {
+                    match bindings.iter().position(|(n, _)| n.name == *name) {
+                        Some(k) => {
+                            if used[k] {
+                                continue;
+                            }
+                            used[k] = true;
+                            args.push(GenericArg::Ty(self.lower_ty(scope, &bindings[k].1, elided, holes)));
+                        }
+                        None => {
+                            missing.push(name.clone());
+                            args.push(GenericArg::Ty(Ty::error()));
+                        }
+                    }
+                }
+                for (k, (n, _)) in bindings.iter().enumerate() {
+                    if used[k] {
+                        continue;
+                    }
+                    if bindings[..k].iter().any(|(m, _)| m.name == n.name) {
+                        self.emit(Diagnostic::error("E2064", "typeck-duplicate-binding").arg("name", &n.name).span(n.span));
+                    } else {
+                        self.emit(Diagnostic::error("E2013", "typeck-unknown-assoc-type").arg("name", &n.name).arg("ty", self.def_name(tr.def)).span(n.span));
+                    }
+                }
+                if !missing.is_empty() {
+                    let names = missing.iter().map(|n| format!("`{}`", n)).collect::<Vec<_>>().join(", ");
+                    let hint = missing.iter().map(|n| format!("{} = …", n)).collect::<Vec<_>>().join(", ");
+                    self.emit(
+                        Diagnostic::error("E2099", "typeck-dyn-missing-assoc")
+                            .arg("names", &names)
+                            .arg("trait", self.def_name(tr.def))
+                            .arg("hint", &hint)
+                            .span(bindings_span)
+                            .note("typeck-dyn-missing-assoc.help"),
+                    );
+                }
+                Ty::new(TyKind::Dyn(tr.def, args.into(), autos, region))
             }
             T::Path(p) => self.lower_path_ty(scope, p, elided, holes, t.span),
         }

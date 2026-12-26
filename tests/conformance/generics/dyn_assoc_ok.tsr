@@ -1,0 +1,19 @@
+// expect: ok
+// §8.10.3：既定の本体を持つメソッドは条件を満たさなくてもよく、dyn に関連型の値を書ける
+trait Shape {
+    type Unit
+    fn area(&self) -> f64
+    fn scaled(self, k: f64) -> Self where Self: Copy { self }
+    fn describe[W: std.fmt.Write](&self, w: &mut W) { let _ = write(w, "{}", self.area()) }
+}
+struct Sq { s: f64 }
+impl Shape for Sq {
+    type Unit = u8
+    fn area(&self) -> f64 { self.s * self.s }
+}
+fn main() {
+    let v: Vec[Box[dyn Shape[Unit = u8]]] = Vec.from([Box.new(Sq { s: 2.0 }) as Box[dyn Shape[Unit = u8]]])
+    let mut out = String.new()
+    for s in v.iter() { s.describe(&mut out) }
+    assert(out == "4")
+}

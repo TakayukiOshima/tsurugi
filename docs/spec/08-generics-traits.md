@@ -492,11 +492,37 @@ fn main() {
 
 **条項 8.10.3（オブジェクト安全性）**：次をすべて満たすトレイトだけが `dyn` にできる。満たさなければ、`dyn` を書いた位置で E2066 とし、理由を注記に示す。上位トレイトも同じ条件を満たさなければならない。
 
-1. 関連型を持たない（したがって `dyn Iterator` は書けない）。
+1. 関連定数とジェネリックな関連型（§8.4.2）を持たない。ふつうの関連型はよい（6.）。
 2. すべてのメソッドが `&self` か `&mut self` を受け取る（`self` を取らない関連関数、`self` を値で受け取るメソッドは不可）。
 3. メソッドが型引数を持たない（ライフタイム引数はよい）。
-4. メソッドの引数（`self` 以外）と戻り値の型に `Self` を使わない。
+4. メソッドの引数（`self` 以外）と戻り値の型に `Self` を使わない。関連型 `Self.Item` の中の `Self` はよい。
 5. メソッドの戻り値の型に `impl Trait` を使わない（中身の型が実装ごとに違うので、vtable で呼べない。§8.13.1）。
+
+2.〜5. は既定の本体を持たないメソッドについての条件である。既定の本体を持つメソッドは満たさなくてもよく、vtable に載せない（**dyn から除くメソッド**）。
+
+6. **関連型の値**：関連型を持つトレイトの `dyn` には、主トレイトと上位トレイトのすべての関連型の値を `dyn Iterator[Item = i32]`・`dyn Tr[A, Out = u8]` の形で書く（トレイトの引数の後ろに書く）。書き忘れは E2099、トレイトにない名前は E2013、同じ名前を2回書くと E2064。値が違えば別の型である。
+7. 具体型 `T` から `dyn Tr[A = X]` への型強制では、`T: Tr` に加えて `T.A` が `X` と等しくなければならない（違えば E2065）。`dyn Tr[A = X]` の関連型 `A` は `X` である（`Box[dyn Iterator[Item = i32]]` の `next()` は `Option[i32]` を返す）。上位トレイトへの変換（§8.10.2）では関連型の値を引き継ぐ。
+8. dyn から除くメソッドのうち、型引数を持つもの・`impl Trait` を返すものは、dyn から呼ぶと既定の本体を `Self = dyn Tr` として単相化して呼ぶ（本体の中の `self.m()` は vtable から呼ぶ）。`self` を値で受け取るもの・`self` を取らないもの・`Self` を使うものは dyn からは呼べない（E2100）。
+9. 標準ライブラリは `Box[I]` と `&mut I`（`I: Iterator`）に `Iterator` を実装するので、`Box[dyn Iterator[Item = T]]`・`&mut dyn Iterator[Item = T]` に `map`・`filter`・`collect` など値で受け取る適合子を使える。`DoubleEndedIterator` も同様。
+
+```tsurugi
+fn evens(n: i32) -> Box[dyn Iterator[Item = i32]] {
+    Box.new((0..n).filter(|x| x % 2 == 0))
+}
+fn pick(rev: bool) -> Box[dyn Iterator[Item = i32]] {
+    if rev { Box.new((0..3).rev()) } else { Box.new(Vec.from([7, 8]).into_iter()) }
+}
+fn main() {
+    let v: Vec[i32] = evens(7).map(|x| x * 10).collect()
+    assert(v == Vec.from([0, 20, 40, 60]))
+    assert(pick(true).sum[i32]() == 3 && pick(false).count() == 2)
+    let mut r = 0..5
+    let d: &mut dyn Iterator[Item = i32] = &mut r
+    assert(d.next() == Some(0) && r.next() == Some(1))
+}
+```
+
+> **[v0.1 実装]** dyn 型の引数は、トレイトの引数の後ろに関連型の値を上位トレイトの展開順・宣言順に並べて持つ。総称関数の中で `Self = dyn Tr` として既定の本体を単相化したとき、本体から呼ぶ `self` を取らない既定メソッドは、具体型の実装が上書きしていても既定の本体を使う。
 
 **条項 8.10.4（メソッドの呼出しと drop）**
 

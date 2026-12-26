@@ -1,0 +1,51 @@
+// 自作のトレイトの関連型を dyn に書く（§8.10.3）：上位トレイトの関連型、上位トレイトへの変換、
+// vtable に載らない型引数を持つ既定メソッドを dyn から呼ぶ（既定の本体を Self = dyn で使う）
+trait Source {
+    type Out
+    fn fetch(&mut self) -> Option[Self.Out]
+    fn name(&self) -> String { String.from("src") }
+    fn take_n[F: FnMut(Self.Out)](&mut self, n: usize, mut f: F) {
+        let mut i = 0
+        while i < n {
+            match self.fetch() {
+                Some(x) => f(x),
+                None => return,
+            }
+            i += 1
+        }
+    }
+    fn into_vec(self) -> Vec[Self.Out] { Vec.new() }
+}
+trait Named: Source { fn label(&self) -> String }
+struct Count { n: u32 }
+impl Source for Count {
+    type Out = u32
+    fn fetch(&mut self) -> Option[u32] {
+        self.n += 1
+        Some(self.n)
+    }
+}
+impl Named for Count { fn label(&self) -> String { format("count@{}", self.n) } }
+struct Words { w: Vec[String] }
+impl Source for Words {
+    type Out = String
+    fn fetch(&mut self) -> Option[String] { self.w.pop() }
+    fn name(&self) -> String { String.from("words") }
+}
+fn show(s: &dyn Named[Out = u32]) -> String { format("{} {}", s.label(), s.name()) }
+fn main() {
+    let mut b: Box[dyn Named[Out = u32]] = Box.new(Count { n: 0 })
+    println("{:?} {:?} {}", b.fetch(), b.fetch(), show(&*b))
+    let up: &mut dyn Source[Out = u32] = &mut *b
+    println("{:?}", up.fetch())
+    b.take_n(2, |x| print("{} ", x))
+    println("")
+    let mut srcs: Vec[Box[dyn Source[Out = String]]] = Vec.new()
+    srcs.push(Box.new(Words { w: Vec.from([String.from("x"), String.from("y")]) }))
+    for s in srcs.iter_mut() {
+        let n = s.name()
+        s.take_n(5, |w| print("{}:{} ", n, w))
+    }
+    println("")
+    println("{}", Count { n: 3 }.into_vec().len())
+}

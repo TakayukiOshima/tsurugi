@@ -1,0 +1,8 @@
+// expect: error E2066
+// §8.10.3：ジェネリックな関連型を持つトレイトは dyn にできない
+trait Lend {
+    type Item['a]
+    fn len(&self) -> usize
+}
+fn f(_x: &dyn Lend) {}
+fn main() {}

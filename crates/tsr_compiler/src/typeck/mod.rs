@@ -1169,6 +1169,7 @@ impl<'a> FnCtxt<'a> {
                     if !matches!(a_s.kind(), TyKind::Dyn(..) | TyKind::Infer(InferTy::Var(_)) | TyKind::Error) {
                         let span = self.span(e);
                         self.register(self.tcx.dyn_trait_ref(&a_s, *tr, ds), span);
+                        self.register_dyn_assoc(&a_s, &b_s, span);
                         self.register_dyn_autos(&a_s, *autos, span);
                         if ms != mt {
                             self.add_adjust(e, Adjust::Deref(None));
@@ -1213,6 +1214,7 @@ impl<'a> FnCtxt<'a> {
                     if !matches!(a_s.kind(), TyKind::Dyn(..) | TyKind::Infer(InferTy::Var(_)) | TyKind::Error) {
                         let span = self.span(e);
                         self.register(self.tcx.dyn_trait_ref(&a_s, *tr, ds), span);
+                        self.register_dyn_assoc(&a_s, &b_s, span);
                         self.register_dyn_autos(&a_s, *autos, span);
                         self.add_adjust(e, Adjust::DynUnsize(t.clone()));
                         return;
@@ -3594,6 +3596,37 @@ impl<'a> FnCtxt<'a> {
         }
     }
 
+    /// vtable に載らないメソッド（§8.10.3）を Self = dyn で呼んでいないか。型引数を持つメソッド・`impl Trait` を返す
+    /// メソッドは、既定の本体を Self = dyn で単相化して呼べる。`self` を値で受け取る・`self` を取らない・
+    /// `Self` を使うメソッドは呼べない（E2100）
+    fn check_dyn_callee(&mut self, d: DefId, s: &Substs, span: Span) {
+        if self.tcx.trait_of_method(d).is_none() {
+            return;
+        }
+        let Some(GenericArg::Ty(st)) = s.first() else { return };
+        let TyKind::Dyn(tr, ..) = st.kind() else { return };
+        if self.tcx.fn_trait_kind(*tr).is_some() {
+            return;
+        }
+        if let Some(why) = self.tcx.dyn_method_violation(d) {
+            if matches!(why, "typeck-not-object-safe.generic" | "typeck-not-object-safe.impl-trait") {
+                return;
+            }
+            let name = self.tcx.def(d).name.clone();
+            let ty = self.tcx.ty_str(st);
+            self.err(Diagnostic::error("E2100", "typeck-dyn-method-unavailable").arg("name", &name).arg("ty", &ty).span(span).note(why).note("typeck-dyn-method-unavailable.note"));
+        }
+    }
+
+    /// 具体型 → `dyn Tr[A = X]`：具体型の関連型が dyn に書いた値と等しいこと（§8.10.3）
+    fn register_dyn_assoc(&mut self, concrete: &Ty, dyn_ty: &Ty, span: Span) {
+        for (otr, a, v) in self.tcx.dyn_assoc_values(dyn_ty) {
+            let mut s: Vec<GenericArg> = otr.substs.iter().cloned().collect();
+            s[0] = GenericArg::Ty(concrete.clone());
+            self.pending_eq.push((otr.def, erase_regions_substs(&s.into()), a, erase_regions(&v), span));
+        }
+    }
+
     /// `dyn Tr + Send` → `dyn Tr`：自動トレイトを減らす変換（表現は変わらない）。成り立てば型を単一化して true
     fn dyn_drop_autos(&mut self, a: &Ty, b: &Ty) -> bool {
         let (TyKind::Dyn(da, sa, aa, ..), TyKind::Dyn(db, sb, ab, ..)) = (a.kind(), b.kind()) else { return false };
@@ -3622,10 +3655,22 @@ impl<'a> FnCtxt<'a> {
                 continue;
             }
             let ts: Substs = t.substs.iter().skip(1).cloned().collect::<Vec<_>>().into();
+            let own = self.tcx.dyn_own_count(*db).min(sb.len());
+            let sb_own: Substs = sb[..own].to_vec().into();
             let mut probe = self.inf.clone();
-            if probe.unify_substs(&ts, sb).is_ok() {
-                self.inf = probe;
-                return true;
+            if probe.unify_substs(&ts, &sb_own).is_ok() {
+                // 上位トレイトの関連型の値は、元の dyn に書いた値と同じ
+                let va = self.tcx.dyn_assoc_values(a);
+                let mut ok = true;
+                for (_, ad, vb) in self.tcx.dyn_assoc_values(b) {
+                    if let Some((_, _, x)) = va.iter().find(|(_, x, _)| *x == ad) {
+                        ok &= probe.unify(x, &vb).is_ok();
+                    }
+                }
+                if ok {
+                    self.inf = probe;
+                    return true;
+                }
             }
         }
         false
@@ -4686,6 +4731,7 @@ impl<'a> FnCtxt<'a> {
         let callees: Vec<(ExprId, (DefId, Substs))> = self.res.callees.iter().map(|(k, v)| (*k, v.clone())).collect();
         for (k, (d, s)) in callees {
             let s2 = fix_substs(self, &s);
+            self.check_dyn_callee(d, &s2, self.body.exprs[k as usize].span);
             self.res.callees.insert(k, (d, s2));
         }
         let ops: Vec<(ExprId, OpKind)> = self.res.op_kinds.iter().map(|(k, v)| (*k, v.clone())).collect();
