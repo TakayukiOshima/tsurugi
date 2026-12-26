@@ -1,0 +1,13 @@
+// §9.5：@track_caller の関数を関数ポインタ・dyn Fn にして呼ぶと、関数自身の定義の位置を報告する
+@track_caller
+fn must_small(x: u32) -> u32 {
+    if x > 9 { panic("too big") }
+    x
+}
+fn main() {
+    let b: Box[dyn Fn(u32) -> u32] = Box.new(must_small)
+    println("{}", b(5))
+    let g: fn(u32) -> u32 = must_small
+    println("{}", g(6))
+    b(50)
+}

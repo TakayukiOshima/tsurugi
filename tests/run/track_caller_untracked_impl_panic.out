@@ -1,0 +1,4 @@
+4
+panic at track_caller_untracked_impl_panic.tsr:11:26: B is zero
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

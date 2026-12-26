@@ -1,0 +1,15 @@
+// expect: ok
+// §9.5：@track_caller はトレイトの宣言になくても実装のメソッドに付けられる。総称関数・dyn・関数ポインタからも呼べる
+trait Parse { fn parse_num(&self) -> i32 }
+struct Text { s: String }
+impl Parse for Text {
+    @track_caller
+    fn parse_num(&self) -> i32 { self.s.parse[i32]().expect("not a number") }
+}
+fn twice[P: Parse](p: &P) -> i32 { p.parse_num() * 2 }
+fn main() {
+    let t = Text { s: String.from("21") }
+    let d: &dyn Parse = &t
+    let f: fn(&Text) -> i32 = Text.parse_num
+    println("{} {} {}", twice(&t), d.parse_num(), f(&t))
+}

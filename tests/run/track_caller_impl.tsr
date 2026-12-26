@@ -1,0 +1,53 @@
+// §9.5：@track_caller をトレイトの実装のメソッドだけに付けても呼べる（静的・総称・dyn・演算子・Fn の値・関数ポインタ）。Drop の drop では効かない
+use std.ops.Add
+// 宣言には付けず、実装の1つだけに @track_caller
+trait Check { fn check(&self) -> u32 }
+struct A { v: u32 }
+struct B { v: u32 }
+impl Check for A {
+    @track_caller
+    fn check(&self) -> u32 {
+        if self.v == 0 { panic("A is zero") }
+        self.v
+    }
+}
+impl Check for B {
+    fn check(&self) -> u32 {
+        if self.v == 0 { panic("B is zero") }
+        self.v
+    }
+}
+fn generic[T: Check](x: &T) -> u32 { x.check() }
+fn via_dyn(x: &dyn Check) -> u32 { x.check() }
+@derive(Debug, Clone, Copy)
+struct M { v: u8 }
+impl Add for M {
+    type Output = M
+    @track_caller
+    fn add(self, o: M) -> M { M { v: self.v.checked_add(o.v).expect("overflow in M") } }
+}
+struct D {}
+impl Drop for D {
+    @track_caller
+    fn drop(&mut self) { println("drop D") }
+}
+fn main() {
+    let a = A { v: 1 }
+    let b = B { v: 2 }
+    println("{} {} {} {} {}", a.check(), b.check(), generic(&a), generic(&b), via_dyn(&a) + via_dyn(&b))
+    println("{:?}", M { v: 1 } + M { v: 2 })
+    { let _d = D {} }
+    fn_values()
+}
+
+@track_caller
+fn plain(x: u32) -> u32 { x + 1 }
+fn apply[F: Fn(&B) -> u32](f: F, b: &B) -> u32 { f(b) }
+fn fn_values() {
+    let f: fn(&B) -> u32 = B.check
+    let g: fn(u32) -> u32 = plain
+    let v: Vec[u32] = [1u32, 2].iter().map(|x| plain(*x)).collect()
+    println("{} {} {:?} {}", f(&B { v: 3 }), g(4), v, apply(B.check, &B { v: 5 }))
+    let h: fn(&A) -> u32 = A.check
+    println("{}", h(&A { v: 7 }))
+}

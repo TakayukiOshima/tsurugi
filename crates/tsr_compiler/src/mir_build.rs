@@ -265,10 +265,13 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
     for t in &inputs {
         b.new_local(t.clone(), false, None, span, false);
     }
-    let track = kind == BodyKind::Fn && tcx.fn_sigs.get(&d).map(|s| s.track_caller).unwrap_or(false);
-    if track {
+    let sig = if kind == BodyKind::Fn { tcx.fn_sigs.get(&d) } else { None };
+    if sig.map(|s| s.loc_param).unwrap_or(false) {
+        // 呼出し元の位置の隠れ引数。@track_caller でなければ受け取るだけで、パニックには自分の位置を使う
         let l = b.new_local(Ty::str_ref(), false, None, span, false);
-        b.caller_loc = Some(l);
+        if sig.map(|s| s.track_caller).unwrap_or(false) {
+            b.caller_loc = Some(l);
+        }
         b.arg_count += 1;
     }
     b.cur = b.new_block();
@@ -451,7 +454,7 @@ impl<'a> Builder<'a> {
     }
     fn call(&mut self, func: Operand, mut args: Vec<Operand>, dest: Place, diverges: bool, span: Span) {
         if let Operand::Const(Constant { kind: ConstKind::FnDef(d, _), .. }) = &func {
-            if self.tcx.fn_sigs.get(d).map(|s| s.track_caller).unwrap_or(false) {
+            if self.tcx.fn_sigs.get(d).map(|s| s.loc_param).unwrap_or(false) {
                 args.push(self.loc_operand(span));
             }
         }

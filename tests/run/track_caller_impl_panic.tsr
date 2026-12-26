@@ -1,0 +1,26 @@
+// §9.5：宣言に付けず実装に付けた @track_caller は、トレイトのメソッドとして呼んでも呼出し元の位置を報告する
+use std.ops.Add
+@derive(Debug, Clone, Copy)
+struct M { v: u32 }
+impl Add for M {
+    type Output = M
+    @track_caller
+    fn add(self, o: M) -> M {
+        if self.v + o.v > 10 { panic("too big") }
+        M { v: self.v + o.v }
+    }
+}
+trait Check { fn check(&self) -> u32 }
+impl Check for M {
+    @track_caller
+    fn check(&self) -> u32 {
+        if self.v == 0 { panic("zero") }
+        self.v
+    }
+}
+fn main() {
+    let a = M { v: 3 } + M { v: 4 }
+    println("{:?} {}", a, a.check())
+    let z = M { v: 0 }
+    z.check()
+}

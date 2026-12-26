@@ -1,0 +1,5 @@
+5
+6
+panic at track_caller_fn_ptr_panic.tsr:3:4: too big
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

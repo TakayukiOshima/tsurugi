@@ -1,0 +1,26 @@
+// §9.5：同じトレイトの @track_caller を付けない実装は、自分の位置を報告する
+trait Check { fn check(&self) -> u32 }
+struct A { v: u32 }
+struct B { v: u32 }
+impl Check for A {
+    @track_caller
+    fn check(&self) -> u32 { self.v }
+}
+impl Check for B {
+    fn check(&self) -> u32 {
+        if self.v == 0 { panic("B is zero") }
+        self.v
+    }
+}
+fn total(xs: &[]&dyn Check) -> u32 {
+    let mut t = 0
+    for x in xs.iter() { t += x.check() }
+    t
+}
+fn main() {
+    let a = A { v: 1 }
+    let b = B { v: 0 }
+    println("{}", A { v: 4 }.check())
+    let xs: [2]&dyn Check = [&a, &b]
+    println("{}", total(&xs))
+}

@@ -1272,6 +1272,28 @@ impl Tcx {
                 }
             }
         }
+        // 4.5 宣言に @track_caller がなく、実装のどれかに付いているトレイトのメソッド。
+        // そのメソッドとすべての実装は呼出し元の位置を隠れ引数で受け取る（呼出し規約をそろえる。§9.3）
+        let drop_trait = self.lang("Drop");
+        let mut loc_methods = std::collections::HashSet::new();
+        for imp in self.impls.values() {
+            let Some(tr) = &imp.trait_ref else { continue };
+            if Some(tr.def) == drop_trait {
+                continue;
+            }
+            let Some(td) = self.traits.get(&tr.def) else { continue };
+            for (name, item) in &imp.items {
+                if !self.def(*item).has_attr("track_caller") {
+                    continue;
+                }
+                if let Some((_, tm)) = td.methods.iter().find(|(n, _)| n == name) {
+                    if !self.def(*tm).has_attr("track_caller") {
+                        loc_methods.insert(*tm);
+                    }
+                }
+            }
+        }
+        self.loc_trait_methods = loc_methods;
         // 5. 構造体・列挙型・関数・定数・トレイト
         for i in 0..n {
             let d = DefId(i as u32);
@@ -1761,11 +1783,17 @@ impl Tcx {
         };
         let mut must_use = def.has_attr("must_use");
         let mut track_caller = def.has_attr("track_caller");
+        let mut loc_param = self.loc_trait_methods.contains(&d);
         if let Some(p) = def.parent {
             if let Some(imp) = self.impls.get(&p) {
                 if let Some(tr) = &imp.trait_ref {
+                    if Some(tr.def) == self.lang("Drop") {
+                        // drop は処理系が暗黙に呼ぶので、呼出し元の位置はない（@track_caller は効かない）
+                        track_caller = false;
+                    }
                     if let Some((_, tm)) = self.traits.get(&tr.def).and_then(|t| t.methods.iter().find(|(n, _)| *n == def.name)) {
                         track_caller |= self.def(*tm).has_attr("track_caller");
+                        loc_param |= self.loc_trait_methods.contains(tm);
                         // トレイトの宣言の @must_use は実装のメソッドにも及ぶ
                         must_use |= self.def(*tm).has_attr("must_use");
                     }
@@ -1783,6 +1811,7 @@ impl Tcx {
             is_intrinsic,
             must_use,
             track_caller,
+            loc_param: loc_param || track_caller,
             input_spans,
             output_span: f.ret.as_ref().map(|t| t.span),
         };
