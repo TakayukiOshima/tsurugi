@@ -1,0 +1,9 @@
+// expect: error E3016
+// §13.6：iter_mut の反復子が生きている間は、表を他から使えない
+use std.collections.HashMap
+fn main() {
+    let mut m = HashMap.from([(1, 10), (2, 20)])
+    for (_, v) in m.iter_mut() {
+        *v += m.len() as i32
+    }
+}

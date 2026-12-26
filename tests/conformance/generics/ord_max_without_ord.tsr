@@ -1,0 +1,6 @@
+// expect: error E2036
+// §8.7 条項 6：max・min・clamp は Ord の既定メソッドなので、Ord を実装しない型にはない
+struct P { x: i32 }
+fn main() {
+    let p = P { x: 1 }.max(P { x: 2 })
+}

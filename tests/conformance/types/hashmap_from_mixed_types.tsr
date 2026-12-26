@@ -1,0 +1,6 @@
+// expect: error E2001
+// §13.6：HashMap.from の配列の要素はすべて同じ (K, V) の型
+use std.collections.HashMap
+fn main() {
+    let m = HashMap.from([("a", 1), ("b", "two")])
+}

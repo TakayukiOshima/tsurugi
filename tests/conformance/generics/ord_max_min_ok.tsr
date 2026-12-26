@@ -1,0 +1,10 @@
+// expect: ok
+// §8.7 条項 6：Ord を実装する型は max・min・clamp を持つ（Ord の既定メソッド）。境界 T: Ord の型引数にも使える
+@derive(Debug, Eq, Ord)
+struct Ver { major: u32, minor: u32 }
+fn largest[T: Ord](a: T, b: T, c: T) -> T { a.max(b).max(c) }
+fn main() {
+    let v = Ver { major: 1, minor: 2 }.max(Ver { major: 1, minor: 9 })
+    let c = Ver { major: 5, minor: 0 }.clamp(Ver { major: 1, minor: 0 }, Ver { major: 2, minor: 0 })
+    println("{:?} {:?} {} {}", v, c, largest(3, 8, 1), "b".min("a"))
+}

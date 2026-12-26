@@ -461,6 +461,10 @@ impl[I: DoubleEndedIterator] DoubleEndedIterator for Box[I] {
 /// 反復子の要素を1つずつ足して集まりを広げる（`partition`・`unzip` が使う）
 pub trait Extend[A] {
     fn extend_one(&mut self, item: A)
+    /// 反復子の要素をすべて加える
+    fn extend[I: IntoIterator[Item = A]](&mut self, items: I) {
+        for x in items { self.extend_one(x) }
+    }
 }
 
 /// 末尾からも要素を取り出せる反復子。`next` と `next_back` は同じ並びの両端から取り、出会ったら終わる

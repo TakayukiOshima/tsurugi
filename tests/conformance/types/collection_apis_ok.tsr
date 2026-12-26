@@ -1,0 +1,17 @@
+// expect: ok
+// §13.6：HashMap.from(配列)・iter_mut・values_mut・into_keys・into_values・drain・m[&k]、String.extend、配列からのコレクション
+use std.collections.{HashMap, BTreeSet}
+fn main() {
+    let mut m = HashMap.from([("a", 1), ("b", 2)])
+    for (_, v) in m.iter_mut() { *v += 1 }
+    for v in m.values_mut() { *v *= 2 }
+    let total: i32 = m.clone().into_values().sum()
+    let n = m.clone().into_keys().count()
+    let first = m["a"]
+    let drained = m.drain().count()
+    let mut s = String.new()
+    s.extend(['x', 'y'])
+    s.extend(["z"])
+    let set = BTreeSet.from([3, 1, 2])
+    println("{} {} {} {} {} {} {:?}", total, n, first, drained, m.len(), s, set)
+}

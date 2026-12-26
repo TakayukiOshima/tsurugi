@@ -48,6 +48,15 @@ pub trait Ord: Eq {
     fn le(&self, other: &Self) -> bool { match self.cmp(other) { Ordering.Greater => false, _ => true } }
     fn gt(&self, other: &Self) -> bool { match self.cmp(other) { Ordering.Greater => true, _ => false } }
     fn ge(&self, other: &Self) -> bool { match self.cmp(other) { Ordering.Less => false, _ => true } }
+    /// 大きいほう（等しければ other）
+    fn max(self, other: Self) -> Self { if other.lt(&self) { self } else { other } }
+    /// 小さいほう（等しければ self）
+    fn min(self, other: Self) -> Self { if other.lt(&self) { other } else { self } }
+    /// lo..=hi に収める。lo > hi ならパニック
+    fn clamp(self, lo: Self, hi: Self) -> Self {
+        assert(lo.le(&hi), "clamp: lo must not exceed hi")
+        if self.lt(&lo) { lo } else if hi.lt(&self) { hi } else { self }
+    }
 }
 
 pub fn max[T: Ord](a: T, b: T) -> T {

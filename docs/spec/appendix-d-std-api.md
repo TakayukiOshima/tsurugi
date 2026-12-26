@@ -380,6 +380,9 @@ pub trait Ord: Eq
 - `fn le(&self, other: &Self) -> bool`
 - `fn gt(&self, other: &Self) -> bool`
 - `fn ge(&self, other: &Self) -> bool`
+- `fn max(self, other: Self) -> Self` — 大きいほう（等しければ other）
+- `fn min(self, other: Self) -> Self` — 小さいほう（等しければ self）
+- `fn clamp(self, lo: Self, hi: Self) -> Self` — lo..=hi に収める。lo > hi ならパニック
 
 ```tsurugi
 pub fn max[T: Ord](a: T, b: T) -> T
@@ -944,6 +947,7 @@ pub trait Extend[A]
 反復子の要素を1つずつ足して集まりを広げる（`partition`・`unzip` が使う）
 
 - `fn extend_one(&mut self, item: A)`
+- `fn extend[I: IntoIterator[Item = A]](&mut self, items: I)` — 反復子の要素をすべて加える
 
 ```tsurugi
 pub trait DoubleEndedIterator: Iterator
@@ -3762,6 +3766,11 @@ pub struct HashMap[K: Hash + Eq, V]
 
 - `pub fn iter(&self) -> Iter[K, V]` — (キー, 値) の参照を返す反復子（順序は定めない）
 - `pub fn values(&self) -> Values[K, V]` — 値の参照を返す反復子
+- `pub fn iter_mut['a](&'a mut self) -> IterMut['a, K, V]` — (キー, 値の可変参照) を返す反復子。値だけを書き換えられる（順序は定めない）
+- `pub fn values_mut['a](&'a mut self) -> ValuesMut['a, K, V]` — 値の可変参照を返す反復子
+- `pub fn into_keys(self) -> IntoKeys[K, V]` — キーを値で返す反復子（表を消費する）
+- `pub fn into_values(self) -> IntoValues[K, V]` — 値を値で返す反復子（表を消費する）
+- `pub fn drain(&mut self) -> IntoIter[K, V]` — すべての要素を取り除き、(キー, 値) で返す反復子。反復子を最後まで使わなくても表は空になる
 - `pub fn clear(&mut self)` — すべての要素を取り除く
 - `pub fn extract_if['a, F: FnMut(&K, &mut V) -> bool](&'a mut self, f: F) -> ExtractIf['a, K, V, F]` — f が true を返す要素を取り除いて (キー, 値) で返す反復子。反復子が進んだ分だけ調べて取り除き、 途中で手放すと、まだ調べていない要素は残る（順序は定めない）
 - `pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
@@ -3866,6 +3875,46 @@ HashMap の値の参照を返す反復子
 - `fn next(&mut self) -> Option[&'a V]`
 
 ```tsurugi
+pub struct IterMut['a, K, V]
+```
+HashMap の (キー, 値の可変参照) を返す反復子
+
+**`impl['a, K, V] std.iter.Iterator for IterMut['a, K, V]`**
+
+- `type Item = (&'a K, &'a mut V)`
+- `fn next(&mut self) -> Option[(&'a K, &'a mut V)]`
+
+```tsurugi
+pub struct ValuesMut['a, K, V]
+```
+HashMap の値の可変参照を返す反復子
+
+**`impl['a, K, V] std.iter.Iterator for ValuesMut['a, K, V]`**
+
+- `type Item = &'a mut V`
+- `fn next(&mut self) -> Option[&'a mut V]`
+
+```tsurugi
+pub struct IntoKeys[K, V]
+```
+HashMap のキーを値で返す反復子
+
+**`impl[K, V] std.iter.Iterator for IntoKeys[K, V]`**
+
+- `type Item = K`
+- `fn next(&mut self) -> Option[K]`
+
+```tsurugi
+pub struct IntoValues[K, V]
+```
+HashMap の値を値で返す反復子
+
+**`impl[K, V] std.iter.Iterator for IntoValues[K, V]`**
+
+- `type Item = V`
+- `fn next(&mut self) -> Option[V]`
+
+```tsurugi
 pub struct IntoIter[K, V]
 ```
 HashMap の要素を値で返す反復子
@@ -3886,6 +3935,25 @@ HashMap の要素を値で返す反復子
 - `type Item = (&'a K, &'a V)`
 - `type IntoIter = Iter['a, K, V]`
 - `fn into_iter(self) -> Iter['a, K, V]`
+
+**`impl['a, K: Hash + Eq, V] std.iter.IntoIterator for &'a mut HashMap[K, V]`**
+
+- `type Item = (&'a K, &'a mut V)`
+- `type IntoIter = IterMut['a, K, V]`
+- `fn into_iter(self) -> IterMut['a, K, V]`
+
+**`impl['b, K: Hash + Eq, Q: Hash + Eq, V] std.ops.Index[&'b Q] for HashMap[K, V] where K: Borrow[Q]`**
+
+- `type Output = V`
+- `fn index(&self, k: &'b Q) -> &V`
+
+**`impl[K: Hash + Eq, V] std.convert.From[Vec[(K, V)]] for HashMap[K, V]`**
+
+- `fn from(v: Vec[(K, V)]) -> HashMap[K, V]`
+
+**`impl[K: Hash + Eq, V, comptime N: usize] std.convert.From[[N](K, V)] for HashMap[K, V]`**
+
+- `fn from(a: [N](K, V)) -> HashMap[K, V]`
 
 **`impl[K: Hash + Eq + std.clone.Clone, V: std.clone.Clone] std.clone.Clone for HashMap[K, V]`**
 
@@ -3941,6 +4009,10 @@ pub struct HashSet[T: Hash + Eq]
 **`impl[T: Hash + Eq + std.fmt.Debug] std.fmt.Debug for HashSet[T]`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: Hash + Eq, comptime N: usize] std.convert.From[[N]T] for HashSet[T]`**
+
+- `fn from(a: [N]T) -> HashSet[T]`
 
 **`impl[T: Hash + Eq] std.convert.From[Vec[T]] for HashSet[T]`**
 
@@ -4101,6 +4173,10 @@ pub struct VecDeque[T]
 **`impl[T: std.fmt.Debug] std.fmt.Debug for VecDeque[T]`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T, comptime N: usize] std.convert.From[[N]T] for VecDeque[T]`**
+
+- `fn from(a: [N]T) -> VecDeque[T]`
 
 **`impl[T] std.convert.From[Vec[T]] for VecDeque[T]`**
 
@@ -4288,6 +4364,15 @@ pub struct BTreeMap[K: Ord, V]
 **`impl[K: Ord + std.fmt.Debug, V: std.fmt.Debug] std.fmt.Debug for BTreeMap[K, V]`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['b, K: Ord, Q: Ord, V] std.ops.Index[&'b Q] for BTreeMap[K, V] where K: Borrow[Q]`**
+
+- `type Output = V`
+- `fn index(&self, k: &'b Q) -> &V`
+
+**`impl[K: Ord, V, comptime N: usize] std.convert.From[[N](K, V)] for BTreeMap[K, V]`**
+
+- `fn from(a: [N](K, V)) -> BTreeMap[K, V]`
 
 **`impl[K: Ord, V] std.convert.From[Vec[(K, V)]] for BTreeMap[K, V]`**
 
@@ -4554,6 +4639,10 @@ pub struct BTreeSet[T: Ord]
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
+**`impl[T: Ord, comptime N: usize] std.convert.From[[N]T] for BTreeSet[T]`**
+
+- `fn from(a: [N]T) -> BTreeSet[T]`
+
 **`impl[T: Ord] std.convert.From[Vec[T]] for BTreeSet[T]`**
 
 - `fn from(v: Vec[T]) -> BTreeSet[T]`
@@ -4666,6 +4755,10 @@ pub struct BinaryHeap[T: Ord]
 **`impl[T: Ord + std.fmt.Debug] std.fmt.Debug for BinaryHeap[T]`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: Ord, comptime N: usize] std.convert.From[[N]T] for BinaryHeap[T]`**
+
+- `fn from(a: [N]T) -> BinaryHeap[T]`
 
 **`impl[T: Ord] std.convert.From[Vec[T]] for BinaryHeap[T]`**
 
