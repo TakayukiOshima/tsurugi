@@ -227,3 +227,113 @@ impl['a, T: std.fmt.Debug] std.fmt.Debug for RefMut['a, T] {
 impl['a, T: std.fmt.Display] std.fmt.Display for RefMut['a, T] {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Display.fmt(&*self.value, f) }
 }
+
+// ---- OnceCell・LazyCell（§7.11.6） ----
+
+/// 1回だけ書き込める入れ物（1つのスレッドの中で使う。スレッド間では `std.sync.OnceLock`）。
+/// 書き込んだ後は共有参照 `&T` で中身を読める
+pub struct OnceCell[T] {
+    value: UnsafeCell[Option[T]]
+}
+
+impl[T] OnceCell[T] {
+    pub fn new() -> OnceCell[T] { OnceCell { value: UnsafeCell.new(None) } }
+    /// 書き込まれていれば中身
+    pub fn get(&self) -> Option[&T] {
+        // SAFETY: 書き込みは中身が None のときに1回だけで、その後は変えないので、返した参照は有効なまま
+        unsafe { (*self.value.get()).as_ref() }
+    }
+    pub fn get_mut(&mut self) -> Option[&mut T] { self.value.get_mut().as_mut() }
+    /// 空なら v を書き込んで Ok、既に書き込まれていれば Err(v)
+    pub fn set(&self, v: T) -> Result[(), T] {
+        if self.get().is_some() { return Err(v) }
+        // SAFETY: 中身は None で、中身への参照はまだ外に出ていない
+        unsafe { *self.value.get() = Some(v) }
+        Ok(())
+    }
+    /// 空なら f の結果を書き込み、中身を返す。f の中で同じセルを初期化するとパニックする
+    pub fn get_or_init[F: FnOnce() -> T](&self, f: F) -> &T {
+        if let Some(v) = self.get() { return v }
+        let v = f()
+        if self.get().is_some() { panic("OnceCell: reentrant init") }
+        // SAFETY: 中身は None で、中身への参照はまだ外に出ていない
+        unsafe { *self.value.get() = Some(v) }
+        self.get().unwrap()
+    }
+    /// 空なら f の結果が Ok のときだけ書き込む。Err ならそのまま返し、空のまま
+    pub fn get_or_try_init[E, F: FnOnce() -> Result[T, E]](&self, f: F) -> Result[&T, E] {
+        if let Some(v) = self.get() { return Ok(v) }
+        let v = f()?
+        if self.get().is_some() { panic("OnceCell: reentrant init") }
+        // SAFETY: 同上
+        unsafe { *self.value.get() = Some(v) }
+        Ok(self.get().unwrap())
+    }
+    pub fn into_inner(self) -> Option[T] { self.value.into_inner() }
+    /// 中身を取り出して空に戻す
+    pub fn take(&mut self) -> Option[T] { self.value.get_mut().take() }
+}
+
+impl[T] Default for OnceCell[T] {
+    fn default() -> OnceCell[T] { OnceCell.new() }
+}
+impl[T: Clone] Clone for OnceCell[T] {
+    fn clone(&self) -> OnceCell[T] {
+        let c = OnceCell.new()
+        if let Some(v) = self.get() { let _ = c.set(v.clone()) }
+        c
+    }
+}
+impl[T] From[T] for OnceCell[T] {
+    fn from(v: T) -> OnceCell[T] { OnceCell { value: UnsafeCell.new(Some(v)) } }
+}
+impl[T: Eq] Eq for OnceCell[T] {
+    fn eq(&self, other: &OnceCell[T]) -> bool { self.get() == other.get() }
+}
+impl[T: std.fmt.Debug] std.fmt.Debug for OnceCell[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self.get() {
+            Some(v) => { f.write_str("OnceCell(")?; v.fmt(f)?; f.write_str(")") }
+            None => f.write_str("OnceCell(<uninit>)")
+        }
+    }
+}
+
+/// 初めて使うときに f で値を作る入れ物（1つのスレッドの中で使う。スレッド間では `std.sync.LazyLock`）。
+/// `Deref` で中身を読める
+pub struct LazyCell[T, F = fn() -> T] {
+    cell: OnceCell[T]
+    init: Cell[Option[F]]
+}
+
+impl[T, F: FnOnce() -> T] LazyCell[T, F] {
+    pub fn new(f: F) -> LazyCell[T, F] { LazyCell { cell: OnceCell.new(), init: Cell.new(Some(f)) } }
+    /// 値を作っていなければ作り、中身を返す
+    pub fn force(this: &LazyCell[T, F]) -> &T {
+        this.cell.get_or_init(|| match this.init.take() {
+            Some(f) => f()
+            None => panic("LazyCell: reentrant init")
+        })
+    }
+    /// 作った値を Ok で、まだ作っていなければ初期化の関数を Err で返す
+    pub fn into_inner(this: LazyCell[T, F]) -> Result[T, F] {
+        let LazyCell { cell, init } = this
+        match cell.into_inner() {
+            Some(v) => Ok(v)
+            None => Err(init.into_inner().unwrap())
+        }
+    }
+}
+
+impl[T, F: FnOnce() -> T] std.ops.Deref for LazyCell[T, F] {
+    type Target = T
+    fn deref(&self) -> &T { LazyCell.force(self) }
+}
+impl[T: std.fmt.Debug, F] std.fmt.Debug for LazyCell[T, F] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self.cell.get() {
+            Some(v) => { f.write_str("LazyCell(")?; v.fmt(f)?; f.write_str(")") }
+            None => f.write_str("LazyCell(<uninit>)")
+        }
+    }
+}

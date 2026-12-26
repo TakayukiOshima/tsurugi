@@ -1,0 +1,9 @@
+// expect: ok
+// static・const の値に関数ポインタ（関数名・捕捉のないクロージャ）を含められる
+fn one() -> u32 { 1 }
+static F: fn() -> u32 = one
+static TABLE: [2]fn(u32) -> u32 = [|x| x + 1, |x| x * 2]
+const G: Option[fn() -> u32] = Some(one)
+fn main() {
+    let _ = F() + TABLE[1](3) + G.unwrap()()
+}

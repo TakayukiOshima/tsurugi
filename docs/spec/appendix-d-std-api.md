@@ -3771,6 +3771,62 @@ pub struct RefMut['a, T]
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
+```tsurugi
+pub struct OnceCell[T]
+```
+1回だけ書き込める入れ物（1つのスレッドの中で使う。スレッド間では `std.sync.OnceLock`）。 書き込んだ後は共有参照 `&T` で中身を読める
+
+**`impl[T] OnceCell[T]`**
+
+- `pub fn new() -> OnceCell[T]`
+- `pub fn get(&self) -> Option[&T]` — 書き込まれていれば中身
+- `pub fn get_mut(&mut self) -> Option[&mut T]`
+- `pub fn set(&self, v: T) -> Result[(), T]` — 空なら v を書き込んで Ok、既に書き込まれていれば Err(v)
+- `pub fn get_or_init[F: FnOnce() -> T](&self, f: F) -> &T` — 空なら f の結果を書き込み、中身を返す。f の中で同じセルを初期化するとパニックする
+- `pub fn get_or_try_init[E, F: FnOnce() -> Result[T, E]](&self, f: F) -> Result[&T, E]` — 空なら f の結果が Ok のときだけ書き込む。Err ならそのまま返し、空のまま
+- `pub fn into_inner(self) -> Option[T]`
+- `pub fn take(&mut self) -> Option[T]` — 中身を取り出して空に戻す
+
+**`impl[T] Default for OnceCell[T]`**
+
+- `fn default() -> OnceCell[T]`
+
+**`impl[T: Clone] Clone for OnceCell[T]`**
+
+- `fn clone(&self) -> OnceCell[T]`
+
+**`impl[T] From[T] for OnceCell[T]`**
+
+- `fn from(v: T) -> OnceCell[T]`
+
+**`impl[T: Eq] Eq for OnceCell[T]`**
+
+- `fn eq(&self, other: &OnceCell[T]) -> bool`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for OnceCell[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct LazyCell[T, F = fn() -> T]
+```
+初めて使うときに f で値を作る入れ物（1つのスレッドの中で使う。スレッド間では `std.sync.LazyLock`）。 `Deref` で中身を読める
+
+**`impl[T, F: FnOnce() -> T] LazyCell[T, F]`**
+
+- `pub fn new(f: F) -> LazyCell[T, F]`
+- `pub fn force(this: &LazyCell[T, F]) -> &T` — 値を作っていなければ作り、中身を返す
+- `pub fn into_inner(this: LazyCell[T, F]) -> Result[T, F]` — 作った値を Ok で、まだ作っていなければ初期化の関数を Err で返す
+
+**`impl[T, F: FnOnce() -> T] std.ops.Deref for LazyCell[T, F]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl[T: std.fmt.Debug, F] std.fmt.Debug for LazyCell[T, F]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
 ## `std.collections`
 
 コレクション（§13.6）  - HashMap・HashSet：開番地法（線形探索）のハッシュ表 - VecDeque：環状バッファによる両端キュー - BTreeMap・BTreeSet：B 木による順序付きの表と集合
@@ -5906,6 +5962,81 @@ Receiver を消費して、来た値を順に返す反復子
 **`impl[T: std.hash.Hash] std.hash.Hash for Arc[T]`**
 
 - `fn hash(&self, h: &mut std.hash.Hasher)`
+
+```tsurugi
+pub struct OnceLock[T]
+```
+1回だけ書き込める、スレッド間で共有できる入れ物。`static` に置いて、実行時に1回だけ初期化する値に使う。 初期化中のスレッドがあれば、ほかのスレッドは終わるまで待つ
+
+**`impl[T] OnceLock[T]`**
+
+- `pub fn new() -> OnceLock[T]`
+- `pub fn get(&self) -> Option[&T]` — 初期化が終わっていれば中身
+- `pub fn get_mut(&mut self) -> Option[&mut T]`
+- `pub fn set(&self, v: T) -> Result[(), T]` — 空なら v を書き込んで Ok、既に書き込まれていれば（初期化中ならそれが終わるのを待ってから）Err(v)
+- `pub fn get_or_init[F: FnOnce() -> T](&self, f: F) -> &T` — 空なら f の結果を書き込み、中身を返す。ほかのスレッドが初期化中なら終わるまで待つ。 f の中で同じ OnceLock を初期化しようとするとデッドロックする
+- `pub fn get_or_try_init[E, F: FnOnce() -> Result[T, E]](&self, f: F) -> Result[&T, E]` — 空なら f の結果が Ok のときだけ書き込む。Err ならそのまま返し、空のまま（ほかのスレッドが初期化できる）
+- `pub fn wait(&self) -> &T` — 初期化が終わるまで待って中身を返す
+- `pub fn into_inner(self) -> Option[T]`
+- `pub fn take(&mut self) -> Option[T]` — 中身を取り出して空に戻す
+- `fn init_with[F: FnOnce() -> T](&self, f: F)` — まだ誰も初期化していなければ f で初期化する（終われば DONE）
+- `fn finish(&self, v: T)`
+- `fn wait_running(&self)`
+
+**`impl[T] Default for OnceLock[T]`**
+
+- `fn default() -> OnceLock[T]`
+
+**`impl[T: Clone] Clone for OnceLock[T]`**
+
+- `fn clone(&self) -> OnceLock[T]`
+
+**`impl[T] From[T] for OnceLock[T]`**
+
+- `fn from(v: T) -> OnceLock[T]`
+
+**`impl[T: Eq] Eq for OnceLock[T]`**
+
+- `fn eq(&self, other: &OnceLock[T]) -> bool`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for OnceLock[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct LazyLock[T, F = fn() -> T]
+```
+初めて使うときに f で値を作る、スレッド間で共有できる入れ物。`static` に置ける （`static TABLE: LazyLock[Vec[u32]] = LazyLock.new(|| ...)`、F の既定は `fn() -> T`）。`Deref` で中身を読める
+
+**`impl[T, F: FnOnce() -> T] LazyLock[T, F]`**
+
+- `pub fn new(f: F) -> LazyLock[T, F]`
+- `pub fn force(this: &LazyLock[T, F]) -> &T` — 値を作っていなければ作り（ほかのスレッドが作っていれば待ち）、中身を返す
+- `pub fn into_inner(this: LazyLock[T, F]) -> Result[T, F]` — 作った値を Ok で、まだ作っていなければ初期化の関数を Err で返す
+
+**`impl[T, F: FnOnce() -> T] std.ops.Deref for LazyLock[T, F]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl[T: std.fmt.Debug, F] std.fmt.Debug for LazyLock[T, F]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct Once
+```
+処理を1回だけ実行する（`static INIT: Once = Once.new()`）
+
+**`impl Once`**
+
+- `pub fn new() -> Once`
+- `pub fn call_once[F: FnOnce()](&self, f: F)` — まだ実行していなければ f を実行する。ほかのスレッドが実行中なら終わるまで待つ
+- `pub fn is_completed(&self) -> bool` — call_once の f が終わっているか
+
+**`impl std.fmt.Debug for Once`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 ## `std.sys`
 

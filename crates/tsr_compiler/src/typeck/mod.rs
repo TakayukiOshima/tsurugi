@@ -1839,7 +1839,9 @@ impl<'a> FnCtxt<'a> {
                             .fix(span, format!("unsafe {{ {} }}", self.tcx.sm.snippet(span)), "unsafe-call-requires-unsafe.fix"),
                     );
                 }
-                if self.comptime_floor.is_some() || self.tcx.def(self.owner).kind != DefKind::Fn && self.tcx.def(self.owner).kind != DefKind::AssocFn {
+                // 定数・static の初期値の中でも、クロージャの本体は実行時に呼ばれる（LazyLock.new(|| ...)）ので static を使える
+                let in_fn = matches!(self.tcx.def(self.owner).kind, DefKind::Fn | DefKind::AssocFn);
+                if self.comptime_floor.is_some() || !in_fn && self.closure_floor.is_none() {
                     self.err(Diagnostic::error("E5004", "typeck-static-in-const").arg("name", &def.name).span(span));
                 }
                 self.res.callees.insert(e, (d, empty_substs()));

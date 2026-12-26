@@ -988,3 +988,221 @@ impl[T: std.cmp.Ord] std.cmp.Ord for Arc[T] {
 impl[T: std.hash.Hash] std.hash.Hash for Arc[T] {
     fn hash(&self, h: &mut std.hash.Hasher) { std.hash.Hash.hash(&**self, h) }
 }
+
+// ---- OnceLock・LazyLock・Once（§7.12.10） ----
+
+const ONCE_EMPTY: u32 = 0
+const ONCE_RUNNING: u32 = 1
+const ONCE_DONE: u32 = 2
+
+/// 1回だけ書き込める、スレッド間で共有できる入れ物。`static` に置いて、実行時に1回だけ初期化する値に使う。
+/// 初期化中のスレッドがあれば、ほかのスレッドは終わるまで待つ
+pub struct OnceLock[T] {
+    state: AtomicU32
+    value: UnsafeCell[Option[T]]
+}
+
+// SAFETY: 中身は書き込みの後は変えず、書き込みは state の compare_exchange で1つのスレッドだけが行う。
+// 共有すると別のスレッドから &T を読み、別のスレッドで作った T を受け取るので、T: Send + Share が要る
+unsafe impl[T: Send + Share] Share for OnceLock[T] {}
+// SAFETY: 中身の所有権を移すだけ
+unsafe impl[T: Send] Send for OnceLock[T] {}
+
+impl[T] OnceLock[T] {
+    pub fn new() -> OnceLock[T] { OnceLock { state: AtomicU32.new(ONCE_EMPTY), value: UnsafeCell.new(None) } }
+    /// 初期化が終わっていれば中身
+    pub fn get(&self) -> Option[&T] {
+        if self.state.load(Ordering.Acquire) != ONCE_DONE { return None }
+        // SAFETY: DONE の後は中身を変えない
+        unsafe { (*self.value.get()).as_ref() }
+    }
+    pub fn get_mut(&mut self) -> Option[&mut T] { self.value.get_mut().as_mut() }
+    /// 空なら v を書き込んで Ok、既に書き込まれていれば（初期化中ならそれが終わるのを待ってから）Err(v)
+    pub fn set(&self, v: T) -> Result[(), T] {
+        let mut slot = Some(v)
+        self.init_with(|| slot.take().unwrap())
+        match slot {
+            None => Ok(())
+            Some(v) => Err(v)
+        }
+    }
+    /// 空なら f の結果を書き込み、中身を返す。ほかのスレッドが初期化中なら終わるまで待つ。
+    /// f の中で同じ OnceLock を初期化しようとするとデッドロックする
+    pub fn get_or_init[F: FnOnce() -> T](&self, f: F) -> &T {
+        if let Some(v) = self.get() { return v }
+        self.init_with(f)
+        self.get().unwrap()
+    }
+    /// 空なら f の結果が Ok のときだけ書き込む。Err ならそのまま返し、空のまま（ほかのスレッドが初期化できる）
+    pub fn get_or_try_init[E, F: FnOnce() -> Result[T, E]](&self, f: F) -> Result[&T, E] {
+        if let Some(v) = self.get() { return Ok(v) }
+        loop {
+            match self.state.compare_exchange(ONCE_EMPTY, ONCE_RUNNING, Ordering.Acquire, Ordering.Acquire) {
+                Ok(_) => {
+                    match f() {
+                        Ok(v) => {
+                            self.finish(v)
+                            return Ok(self.get().unwrap())
+                        }
+                        Err(e) => {
+                            self.state.store(ONCE_EMPTY, Ordering.Release)
+                            // SAFETY: state は self が生きている間有効な u32
+                            unsafe { std.sys.tsr_futex_wake(self.state.as_ptr(), 4294967295) }
+                            return Err(e)
+                        }
+                    }
+                }
+                Err(ONCE_DONE) => return Ok(self.get().unwrap())
+                Err(_) => self.wait_running()
+            }
+        }
+    }
+    /// 初期化が終わるまで待って中身を返す
+    pub fn wait(&self) -> &T {
+        loop {
+            if let Some(v) = self.get() { return v }
+            let s = self.state.load(Ordering.Acquire)
+            if s != ONCE_DONE {
+                // SAFETY: 同上
+                unsafe { std.sys.tsr_futex_wait(self.state.as_ptr(), s) }
+            }
+        }
+    }
+    pub fn into_inner(self) -> Option[T] { self.value.into_inner() }
+    /// 中身を取り出して空に戻す
+    pub fn take(&mut self) -> Option[T] {
+        self.state.store(ONCE_EMPTY, Ordering.Relaxed)
+        self.value.get_mut().take()
+    }
+
+    /// まだ誰も初期化していなければ f で初期化する（終われば DONE）
+    fn init_with[F: FnOnce() -> T](&self, f: F) {
+        loop {
+            match self.state.compare_exchange(ONCE_EMPTY, ONCE_RUNNING, Ordering.Acquire, Ordering.Acquire) {
+                Ok(_) => {
+                    let v = f()
+                    self.finish(v)
+                    return
+                }
+                Err(ONCE_DONE) => return
+                Err(_) => self.wait_running()
+            }
+        }
+    }
+    fn finish(&self, v: T) {
+        // SAFETY: state が RUNNING の間、中身に触れるのはこのスレッドだけ
+        unsafe { *self.value.get() = Some(v) }
+        self.state.store(ONCE_DONE, Ordering.Release)
+        // SAFETY: state は self が生きている間有効な u32
+        unsafe { std.sys.tsr_futex_wake(self.state.as_ptr(), 4294967295) }
+    }
+    fn wait_running(&self) {
+        // SAFETY: 同上。state が RUNNING の間だけ眠る
+        unsafe { std.sys.tsr_futex_wait(self.state.as_ptr(), ONCE_RUNNING) }
+    }
+}
+
+impl[T] Default for OnceLock[T] {
+    fn default() -> OnceLock[T] { OnceLock.new() }
+}
+impl[T: Clone] Clone for OnceLock[T] {
+    fn clone(&self) -> OnceLock[T] {
+        let c = OnceLock.new()
+        if let Some(v) = self.get() { let _ = c.set(v.clone()) }
+        c
+    }
+}
+impl[T] From[T] for OnceLock[T] {
+    fn from(v: T) -> OnceLock[T] { OnceLock { state: AtomicU32.new(ONCE_DONE), value: UnsafeCell.new(Some(v)) } }
+}
+impl[T: Eq] Eq for OnceLock[T] {
+    fn eq(&self, other: &OnceLock[T]) -> bool { self.get() == other.get() }
+}
+impl[T: std.fmt.Debug] std.fmt.Debug for OnceLock[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self.get() {
+            Some(v) => { f.write_str("OnceLock(")?; v.fmt(f)?; f.write_str(")") }
+            None => f.write_str("OnceLock(<uninit>)")
+        }
+    }
+}
+
+/// 初めて使うときに f で値を作る、スレッド間で共有できる入れ物。`static` に置ける
+/// （`static TABLE: LazyLock[Vec[u32]] = LazyLock.new(|| ...)`、F の既定は `fn() -> T`）。`Deref` で中身を読める
+pub struct LazyLock[T, F = fn() -> T] {
+    once: OnceLock[T]
+    init: UnsafeCell[Option[F]]
+}
+
+// SAFETY: init を取り出して呼ぶのは OnceLock の初期化を行う1つのスレッドだけ。中身の共有は OnceLock と同じ条件
+unsafe impl[T: Send + Share, F: Send] Share for LazyLock[T, F] {}
+// SAFETY: 所有権を移すだけ
+unsafe impl[T: Send, F: Send] Send for LazyLock[T, F] {}
+
+impl[T, F: FnOnce() -> T] LazyLock[T, F] {
+    pub fn new(f: F) -> LazyLock[T, F] { LazyLock { once: OnceLock.new(), init: UnsafeCell.new(Some(f)) } }
+    /// 値を作っていなければ作り（ほかのスレッドが作っていれば待ち）、中身を返す
+    pub fn force(this: &LazyLock[T, F]) -> &T {
+        this.once.get_or_init(|| {
+            // SAFETY: この関数を呼ぶのは初期化を行う1つのスレッドだけ
+            let f = unsafe { (*this.init.get()).take() }
+            match f {
+                Some(f) => f()
+                None => panic("LazyLock: reentrant init")
+            }
+        })
+    }
+    /// 作った値を Ok で、まだ作っていなければ初期化の関数を Err で返す
+    pub fn into_inner(this: LazyLock[T, F]) -> Result[T, F] {
+        let LazyLock { once, init } = this
+        match once.into_inner() {
+            Some(v) => Ok(v)
+            None => Err(init.into_inner().unwrap())
+        }
+    }
+}
+
+impl[T, F: FnOnce() -> T] std.ops.Deref for LazyLock[T, F] {
+    type Target = T
+    fn deref(&self) -> &T { LazyLock.force(self) }
+}
+impl[T: std.fmt.Debug, F] std.fmt.Debug for LazyLock[T, F] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self.once.get() {
+            Some(v) => { f.write_str("LazyLock(")?; v.fmt(f)?; f.write_str(")") }
+            None => f.write_str("LazyLock(<uninit>)")
+        }
+    }
+}
+
+/// 処理を1回だけ実行する（`static INIT: Once = Once.new()`）
+pub struct Once {
+    state: AtomicU32
+}
+
+impl Once {
+    pub fn new() -> Once { Once { state: AtomicU32.new(ONCE_EMPTY) } }
+    /// まだ実行していなければ f を実行する。ほかのスレッドが実行中なら終わるまで待つ
+    pub fn call_once[F: FnOnce()](&self, f: F) {
+        loop {
+            match self.state.compare_exchange(ONCE_EMPTY, ONCE_RUNNING, Ordering.Acquire, Ordering.Acquire) {
+                Ok(_) => {
+                    f()
+                    self.state.store(ONCE_DONE, Ordering.Release)
+                    // SAFETY: state は self が生きている間有効な u32
+                    unsafe { std.sys.tsr_futex_wake(self.state.as_ptr(), 4294967295) }
+                    return
+                }
+                Err(ONCE_DONE) => return
+                // SAFETY: 同上
+                Err(_) => unsafe { std.sys.tsr_futex_wait(self.state.as_ptr(), ONCE_RUNNING) }
+            }
+        }
+    }
+    /// call_once の f が終わっているか
+    pub fn is_completed(&self) -> bool { self.state.load(Ordering.Acquire) == ONCE_DONE }
+}
+
+impl std.fmt.Debug for Once {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("Once { .. }") }
+}

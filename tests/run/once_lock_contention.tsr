@@ -1,0 +1,27 @@
+// backends: native
+// LazyLock・OnceLock を多数のスレッドが同時に初期化しようとしても、初期化は1回だけ
+use std.sync.{OnceLock, LazyLock}
+use std.atomic.{AtomicUsize, Ordering}
+use std.thread
+use std.time.Duration
+static RUNS: AtomicUsize = AtomicUsize.new(0)
+static SLOW: LazyLock[u64] = LazyLock.new(|| {
+    RUNS.fetch_add(1, Ordering.SeqCst)
+    thread.sleep(Duration.from_millis(20))
+    7
+})
+static CELL: OnceLock[usize] = OnceLock.new()
+fn main() {
+    let mut hs = Vec.new()
+    for i in 0..16usize {
+        hs.push(thread.spawn(move || {
+            let a = *SLOW
+            let b = *CELL.get_or_init(|| { thread.sleep(Duration.from_millis(5)); i })
+            (a, b)
+        }))
+    }
+    let mut bs = Vec.new()
+    for h in hs { let (a, b) = h.join(); assert(a == 7); bs.push(b) }
+    let w = *CELL.wait()
+    println("runs={} same={}", RUNS.load(Ordering.SeqCst), bs.iter().all(|x| *x == w))
+}

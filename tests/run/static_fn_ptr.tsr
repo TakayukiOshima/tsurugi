@@ -1,0 +1,16 @@
+fn mk() -> u32 { 42 }
+fn twice[T: Copy + std.ops.Add[Output = T]](x: T) -> T { x + x }
+static A: fn() -> u32 = mk
+static B: fn() -> u32 = || 7
+static TABLE: [3]fn(u32) -> u32 = [twice[u32], |x| x * 10, twice]
+struct Op { name: &'static str, f: fn(i64) -> i64 }
+static OPS: [2]Op = [Op { name: "neg", f: |x| -x }, Op { name: "sq", f: |x| x * x }]
+const C: Option[fn() -> u32] = Some(mk)
+fn main() {
+    println("{} {}", A(), B())
+    for f in TABLE.iter() { print("{} ", f(5)) }
+    println("")
+    for o in OPS.iter() { print("{}={} ", o.name, (o.f)(-3)) }
+    println("")
+    println("{}", C.unwrap()())
+}

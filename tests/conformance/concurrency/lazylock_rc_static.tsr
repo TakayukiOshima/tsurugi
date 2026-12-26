@@ -1,0 +1,6 @@
+// expect: error E2068
+// LazyLock[Rc[T]] は Share でないので static に置けない
+use std.sync.LazyLock
+use std.rc.Rc
+static X: LazyLock[Rc[u32]] = LazyLock.new(|| Rc.new(1))
+fn main() { println("{}", **X) }

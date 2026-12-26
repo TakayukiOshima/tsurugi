@@ -6,7 +6,7 @@ use crate::ty::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum InstKind {
     Item(DefId),
     Closure(DefId, u32),
@@ -19,7 +19,7 @@ pub enum InstKind {
     LocShim(DefId),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Instance {
     pub kind: InstKind,
     pub substs: Substs,
@@ -586,6 +586,24 @@ pub fn collect(tcx: &Tcx, roots: Vec<Instance>) -> MonoItems {
                 let i = Instance { kind: InstKind::Closure(*d, *e), substs: norm_substs(tcx, &erase_regions_substs(&subst_substs(cs, &s))) };
                 if seen.insert(i.clone()) {
                     queue.push_back(i);
+                }
+            }
+            // 定数・static の値に含まれる関数ポインタ：その関数も必要
+            ConstKind::StaticAddr(_) | ConstKind::Item(..) | ConstKind::Value(_) => {
+                let cv = match &c.kind {
+                    ConstKind::StaticAddr(d) => crate::interp::eval_const_item(tcx, *d, &empty_substs()).ok(),
+                    ConstKind::Item(d, cs) => crate::interp::eval_const_item(tcx, *d, &erase_regions_substs(&subst_substs(cs, &s))).ok(),
+                    ConstKind::Value(v) => Some((**v).clone()),
+                    _ => None,
+                };
+                if let Some(cv) = cv {
+                    let mut fns = vec![];
+                    cv.alloc.collect_fns(&mut fns);
+                    for i in fns {
+                        if seen.insert(i.clone()) {
+                            queue.push_back(i);
+                        }
+                    }
                 }
             }
             _ => {}

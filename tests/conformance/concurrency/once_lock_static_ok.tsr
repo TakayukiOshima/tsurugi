@@ -1,0 +1,17 @@
+// expect: ok
+// OnceLock・LazyLock・Once は static に置け、LazyLock の初期化クロージャの中では別の static を使える
+use std.sync.{OnceLock, LazyLock, Once}
+use std.atomic.{AtomicU32, Ordering}
+use std.collections.HashMap
+static HITS: AtomicU32 = AtomicU32.new(0)
+static CFG: OnceLock[String] = OnceLock.new()
+static MAP: LazyLock[HashMap[String, u32]] = LazyLock.new(|| {
+    HITS.fetch_add(1, Ordering.Relaxed)
+    HashMap.new()
+})
+static START: Once = Once.new()
+fn main() {
+    START.call_once(|| {})
+    let _ = CFG.set(String.from("x"))
+    let _n = MAP.len()
+}

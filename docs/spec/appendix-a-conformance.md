@@ -62,6 +62,7 @@
 | §4.7 | 長さの式の表示（定数の係数を前に・括弧） | ui/len_display |
 | §4.7 | 長さの式の不一致で宣言の型注釈を指す | ui/len_decl_label、len_no_solution |
 | §3.1・§9.3 | `@must_use` の警告（関数・型・トレイトのメソッド・理由の注記）と未知の属性の警告 | ui/must_use、unknown_attr |
+| §3.5a | static・const の値の関数ポインタ（関数名・クロージャ・配列・構造体・Option） | run/static_fn_ptr、items/static_fn_ptr_ok |
 | §5.4.3 | 型の違う値の比較（`String == &str`、`Vec[T] == [N]T`、`Box[T] == T`、`&T == T`）と、そろわない型の E2001 | run/cmp_mixed_types、types/cmp_mixed_no_common |
 | §15.1.4 | null ポインタ最適化（`Option[Box[T]]`・`Rc`・`Arc`・`Box[dyn Tr]`・それらを持つ構造体とタプル、drop） | run/option_box_niche |
 | §13.5 | 文字の性質（Alphabetic・Uppercase・Lowercase・White_Space・数字）と大文字・小文字の変換（`ß` → `SS`、語末のシグマ）、Unicode の空白での `trim`・`split_whitespace` | run/unicode_char |
@@ -119,6 +120,7 @@
 | §8.12.1 | 高階トレイト境界 for['a]（境界・where 節・dyn・関数ポインタ型、許されていない引数から戻り値を作る値の検査） | run/hrtb, conformance/ownership/hrtb_ok, conformance/ownership/hrtb_closure_flow, conformance/ownership/hrtb_fn_flow, conformance/ownership/hrtb_dyn_flow, conformance/ownership/hrtb_fn_ptr_flow, conformance/ownership/hrtb_forward_bound, ui/hrtb_flow |
 | §7.8 | 関数ポインタ・Fn 境界を持つ値の呼出しの戻り値をそのまま返すときのライフタイムの検査 | conformance/ownership/fn_ptr_call_static, conformance/ownership/fn_bound_call_static |
 | §7.12.6・§7.12.7 | recv_timeout・recv_deadline（Timeout・Disconnected・容量 0）、Condvar.wait_timeout・wait_timeout_while、Barrier（leader・複数回）、wait_timeout がガードをムーブすること、Duration 以外を渡すこと | run/sync_timeouts、run/barrier_rounds、concurrency/barrier_share_ok、ownership/wait_timeout_guard_moved、types/recv_timeout_not_duration |
+| §7.11.6・§7.12.10 | OnceCell・LazyCell・OnceLock・LazyLock・Once（static、多数のスレッドからの同時初期化、get_or_try_init の失敗、参照がセルより長く生きないこと、Share でない型の static） | run/once_lock、run/once_lock_contention、concurrency/once_lock_static_ok、concurrency/oncecell_not_share、concurrency/lazylock_rc_static、ownership/oncecell_ref_outlives、types/once_lock_set_wrong_type |
 | §8.13 | 引数・戻り値の位置の `impl Trait`（匿名の型引数、不透明な型の推論と境界、単相化） | run/impl_trait, conformance/generics/impl_trait_ok |
 | §8.13 | `impl Trait` を書けない位置、中身の型の再帰・境界の不足、境界外のメソッド、別の不透明な型、自動トレイトを漏らさない | conformance/generics/impl_trait_in_let, conformance/generics/impl_trait_in_trait, conformance/generics/impl_trait_recursive, conformance/generics/impl_trait_bound_unmet, conformance/generics/impl_trait_hidden_method, conformance/generics/impl_trait_distinct, conformance/generics/impl_trait_no_send_leak |
 | §8.13 | 不透明な型の生存期間（局所変数の借用、引数の借用の保持、境界のライフタイム） | conformance/ownership/impl_trait_borrows_local, conformance/ownership/impl_trait_captures_arg, conformance/ownership/impl_trait_bound_lifetime |
