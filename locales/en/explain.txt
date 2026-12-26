@@ -322,6 +322,24 @@ Wrong:
 Right:
     impl C for S { fn items(&self) -> impl Iterator[Item = i32] { self.v.clone().into_iter() } }
 
+## E2099
+When a trait with associated types (such as `Iterator`) is used as `dyn`, the value of every associated type of the
+trait and its supertraits must be written as `dyn Trait[Name = Type]` (§8.10.3). The values differ for each concrete
+type, so they cannot be omitted.
+Wrong:
+    fn numbers() -> Box[dyn Iterator] { Box.new(0..3) }
+Right:
+    fn numbers() -> Box[dyn Iterator[Item = i32]] { Box.new(0..3) }
+
+## E2100
+Trait methods that take `self` by value, take no `self`, or use `Self` in their parameters or return type are not in
+the vtable even when they have a default body, so they cannot be called on a trait object (§8.10.3). Methods with type
+parameters and methods returning `impl Trait` can be called; their default body runs with `Self = dyn Trait`.
+Wrong:
+    fn f(it: Box[dyn Source[Out = u32]]) -> Vec[u32] { it.into_vec() }   // into_vec(self)
+Right:
+    Call it on a value of a concrete type, or use a method that takes `&self`.
+
 ## E5007
 Reading a union field (including taking a reference to it or a compound assignment) requires an `unsafe` block (§3.4a):
 the compiler cannot check that the field holds a valid value. Assigning a field (`u.f = v`) is safe.

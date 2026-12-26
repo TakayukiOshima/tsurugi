@@ -1,0 +1,14 @@
+// expect: error E2100
+// §8.10.3：self を値で受け取る既定メソッドは vtable に載らず、dyn からは呼べない
+trait Source {
+    type Out
+    fn fetch(&mut self) -> Option[Self.Out]
+    fn into_vec(self) -> Vec[Self.Out] { Vec.new() }
+}
+struct C {}
+impl Source for C {
+    type Out = u32
+    fn fetch(&mut self) -> Option[u32] { None }
+}
+fn f(b: Box[dyn Source[Out = u32]]) -> usize { b.into_vec().len() }
+fn main() { let _ = f(Box.new(C {})) }

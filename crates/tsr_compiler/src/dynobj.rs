@@ -28,11 +28,108 @@ pub const VT_SIZE: u32 = 1;
 pub const VT_ALIGN: u32 = 2;
 
 impl Tcx {
-    /// dyn 型の（トレイト, Self を除いた引数）について、Self を self_ty にしたトレイト参照
+    /// dyn 型の（トレイト, Self を除いた引数）について、Self を self_ty にしたトレイト参照。
+    /// dyn 型の引数の後ろに並ぶ関連型の値（`dyn Iterator[Item = T]` の T）は除く
     pub fn dyn_trait_ref(&self, self_ty: &Ty, tr: DefId, substs: &Substs) -> TraitRef {
         let mut v = vec![GenericArg::Ty(self_ty.clone())];
-        v.extend(substs.iter().cloned());
+        let own = self.dyn_own_count(tr).min(substs.len());
+        v.extend(substs[..own].iter().cloned());
         TraitRef { def: tr, substs: v.into() }
+    }
+
+    /// dyn 型の引数のうち、トレイト自身の引数（Self を除く）の数。その後ろに関連型の値が並ぶ
+    pub fn dyn_own_count(&self, tr: DefId) -> usize {
+        self.trait_param_count(tr).saturating_sub(1)
+    }
+
+    /// dyn に書く関連型（§8.10.3）：主トレイトと上位トレイトの関連型を、上位トレイトの展開順・宣言順に並べたもの。
+    /// （関連型を持つトレイトの参照（Self は self_ty）, 関連型, 名前）。dyn 型の引数の後ろの値はこの順に並ぶ
+    pub fn dyn_assoc_list(&self, self_ty: &Ty, tr: DefId, substs: &Substs) -> Vec<(TraitRef, DefId, String)> {
+        if self.fn_trait_kind(tr).is_some() {
+            return vec![];
+        }
+        let mut traits = vec![self.dyn_trait_ref(self_ty, tr, substs)];
+        let mut seen: Vec<DefId> = vec![];
+        let mut out: Vec<(TraitRef, DefId, String)> = vec![];
+        let mut i = 0;
+        while i < traits.len() && i < 64 {
+            let cur = traits[i].clone();
+            i += 1;
+            if seen.contains(&cur.def) {
+                continue;
+            }
+            seen.push(cur.def);
+            let Some(td) = self.traits.get(&cur.def) else { continue };
+            for (n, ad) in &td.assoc_tys {
+                // ジェネリックな関連型は dyn にできない（E2066）ので、値も書かない
+                if !self.generics_of(*ad).params.is_empty() {
+                    continue;
+                }
+                if !out.iter().any(|(_, a, _)| a == ad) {
+                    out.push((cur.clone(), *ad, n.clone()));
+                }
+            }
+            for sup in &td.supertraits {
+                traits.push(TraitRef { def: sup.def, substs: subst_substs(&sup.substs, &cur.substs) });
+            }
+        }
+        out
+    }
+
+    /// dyn 型の関連型の値：（関連型を持つトレイトの参照（Self は dyn 型自身）, 関連型, 値）
+    pub fn dyn_assoc_values(&self, dyn_ty: &Ty) -> Vec<(TraitRef, DefId, Ty)> {
+        let TyKind::Dyn(tr, s, ..) = dyn_ty.kind() else { return vec![] };
+        let own = self.dyn_own_count(*tr).min(s.len());
+        self.dyn_assoc_list(dyn_ty, *tr, s)
+            .into_iter()
+            .zip(s[own..].iter())
+            .filter_map(|((t, a, _), v)| match v {
+                GenericArg::Ty(v) => Some((t, a, v.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// メソッドが vtable に載る（dyn から呼べる）か：§8.10.3 の 2〜5 を満たすか。
+    /// 満たさなければ、その理由（メッセージ ID）
+    pub fn dyn_method_violation(&self, m: DefId) -> Option<&'static str> {
+        let sig = self.fn_sigs.get(&m)?;
+        match sig.self_kind {
+            None => return Some("typeck-not-object-safe.no-self"),
+            Some(SelfKind::Value) => return Some("typeck-not-object-safe.self-by-value"),
+            _ => {}
+        }
+        if self.generics_of(m).params.iter().any(|p| p.kind != GenericParamKind::Lifetime) {
+            return Some("typeck-not-object-safe.generic");
+        }
+        // 戻り値の `impl Trait`（§8.13.1）：中身の型が実装ごとに違うので、vtable で呼べない
+        if self.has_own_opaque(&sig.output, m) {
+            return Some("typeck-not-object-safe.impl-trait");
+        }
+        // Self を使う（関連型 `Self.Item` の中の Self は、dyn に書いた値で決まるのでよい）
+        struct StripSelfProj;
+        impl TyFolder for StripSelfProj {
+            fn fold_ty(&mut self, t: &Ty) -> Ty {
+                match t.kind() {
+                    TyKind::Projection(_, s, _) if matches!(s.first(), Some(GenericArg::Ty(x)) if matches!(x.kind(), TyKind::Param(0, _))) => Ty::unit(),
+                    _ => self.super_fold_ty(t),
+                }
+            }
+        }
+        let uses_self = |t: &Ty| {
+            let mut r = false;
+            StripSelfProj.fold_ty(t).walk(&mut |x| r |= matches!(x.kind(), TyKind::Param(0, _)));
+            r
+        };
+        if sig.inputs.iter().skip(1).chain(std::iter::once(&sig.output)).any(|t| uses_self(t)) {
+            return Some("typeck-not-object-safe.uses-self");
+        }
+        None
+    }
+
+    /// 既定の本体を持つメソッドか
+    pub fn has_default_body(&self, m: DefId) -> bool {
+        matches!(&self.def(m).ast, DefAst::Fn(f) if f.body.is_some())
     }
 
     /// vtable に並べるメソッド：(メソッド, そのメソッドを持つトレイトの引数)。self_ty を Self とする
@@ -43,6 +140,10 @@ impl Tcx {
         for t in all {
             if let Some(td) = self.traits.get(&t.def) {
                 for (_, m) in &td.methods {
+                    // dyn から呼べないメソッド（既定の本体を持つもの。§8.10.3）は vtable に載せない
+                    if self.fn_trait_kind(t.def).is_none() && self.dyn_method_violation(*m).is_some() {
+                        continue;
+                    }
                     out.push((*m, t.substs.clone()));
                 }
             }
@@ -65,10 +166,19 @@ impl Tcx {
         }
         let mut all = vec![];
         self.elaborate(&self.dyn_trait_ref(self_ty, *tr, s), &mut all, 0);
+        // 上位トレイトの dyn 型にも、元の dyn に書いた関連型の値を並べる（§8.10.3）
+        let va = self.dyn_assoc_values(dyn_ty);
         all.into_iter()
             .skip(1)
             .filter(|t| self.traits.contains_key(&t.def) && !self.is_lang(t.def, "Send") && !self.is_lang(t.def, "Share"))
-            .map(|t| Ty::new(TyKind::Dyn(t.def, erase_regions_substs(&t.substs.iter().skip(1).cloned().collect::<Vec<_>>().into()), 0, Region::Erased)))
+            .map(|t| {
+                let mut args: Vec<GenericArg> = t.substs.iter().skip(1).cloned().collect();
+                for (_, ad, _) in self.dyn_assoc_list(self_ty, t.def, &args.clone().into()) {
+                    let v = va.iter().find(|(_, a, _)| *a == ad).map(|(_, _, v)| v.clone()).unwrap_or_else(Ty::error);
+                    args.push(GenericArg::Ty(v));
+                }
+                Ty::new(TyKind::Dyn(t.def, erase_regions_substs(&args.into()), 0, Region::Erased))
+            })
             .collect()
     }
 
@@ -227,32 +337,21 @@ impl Tcx {
         self.elaborate(&TraitRef { def: tr, substs: self.identity_substs(tr) }, &mut all, 0);
         for t in all {
             let Some(td) = self.traits.get(&t.def) else { continue };
-            if let Some((n, _)) = td.assoc_tys.first() {
-                return Some(("typeck-not-object-safe.assoc-type", n.clone()));
+            // 関連型は dyn に値を書くのでよい（`dyn Iterator[Item = i32]`）。ジェネリックな関連型（§8.4.2）は書けない
+            for (n, ad) in &td.assoc_tys {
+                if !self.generics_of(*ad).params.is_empty() {
+                    return Some(("typeck-not-object-safe.assoc-type-generic", n.clone()));
+                }
             }
             if let Some((n, _)) = td.consts.first() {
                 return Some(("typeck-not-object-safe.assoc-const", n.clone()));
             }
             for (name, m) in &td.methods {
-                let Some(sig) = self.fn_sigs.get(m) else { continue };
-                match sig.self_kind {
-                    None => return Some(("typeck-not-object-safe.no-self", name.clone())),
-                    Some(SelfKind::Value) => return Some(("typeck-not-object-safe.self-by-value", name.clone())),
-                    _ => {}
-                }
-                if self.generics_of(*m).params.iter().any(|p| p.kind != GenericParamKind::Lifetime) {
-                    return Some(("typeck-not-object-safe.generic", name.clone()));
-                }
-                // 戻り値の `impl Trait`（§8.13.1）：中身の型が実装ごとに違うので、vtable で呼べない
-                if self.has_own_opaque(&sig.output, *m) {
-                    return Some(("typeck-not-object-safe.impl-trait", name.clone()));
-                }
-                let mut uses_self = false;
-                for ty in sig.inputs.iter().skip(1).chain(std::iter::once(&sig.output)) {
-                    ty.walk(&mut |x| uses_self |= matches!(x.kind(), TyKind::Param(0, _)));
-                }
-                if uses_self {
-                    return Some(("typeck-not-object-safe.uses-self", name.clone()));
+                // 条件を満たさないメソッドも、既定の本体を持てば vtable から除くだけでよい（dyn からは呼べない）
+                if let Some(why) = self.dyn_method_violation(*m) {
+                    if !self.has_default_body(*m) {
+                        return Some((why, name.clone()));
+                    }
                 }
             }
         }

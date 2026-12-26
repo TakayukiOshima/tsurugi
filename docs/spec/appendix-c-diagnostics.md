@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：177 コード、212 種類のメッセージ。
+収録数：179 コード、214 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -176,6 +176,8 @@
 | E2096 | `{ $b }` の判別値 `{ $value }` は `{ $a }` がすでに使っています | the discriminant `{ $value }` of `{ $b }` is already used by `{ $a }` | ✓ |
 | E2097 | `{ $variant }` の判別値 `{ $value }` は、`@repr(C)` の列挙型が使う C の `int` に収まりません | the discriminant `{ $value }` of `{ $variant }` does not fit in a C `int`, which `@repr(C)` enums use | ✓ |
 | E2098 | `{ $name }` の戻り値の型 `{ $ty }` は、トレイトの `impl Trait` の境界を満たしません | the return type `{ $ty }` of `{ $name }` does not satisfy the bounds of the trait's `impl Trait` | ✓ |
+| E2099 | `dyn { $trait }` に関連型 { $names } の値を書いていません | the value of the associated type { $names } must be specified in `dyn { $trait }` | ✓ |
+| E2100 | メソッド `{ $name }` はトレイトオブジェクト `{ $ty }` からは呼べません | the method `{ $name }` cannot be called on the trait object `{ $ty }` | ✓ |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

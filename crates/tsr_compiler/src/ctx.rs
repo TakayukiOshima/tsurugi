@@ -678,7 +678,8 @@ impl Tcx {
             let parent = self.def(a).parent.map(|p| self.all_generic_params(p).len()).unwrap_or(0);
             self.all_generic_params(a).len().saturating_sub(parent)
         };
-        format!("{}", TyDisplay { ty: t, names: &f, lits: &lits, opaque: &op, assoc_own: &own })
+        let da = |d: DefId, s: &Substs| (self.dyn_own_count(d), self.dyn_assoc_list(&Ty::error(), d, s).into_iter().map(|(_, _, n)| n).collect());
+        format!("{}", TyDisplay { ty: t, names: &f, lits: &lits, opaque: &op, assoc_own: &own, dyn_assoc: &da })
     }
 
     /// 不透明な型の表示：`impl Iterator[Item = i32] + Send`

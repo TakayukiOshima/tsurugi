@@ -447,6 +447,17 @@ impl['a, I: DoubleEndedIterator] DoubleEndedIterator for &'a mut I {
     fn next_back(&mut self) -> Option[I.Item] { (**self).next_back() }
 }
 
+/// 箱に入れた反復子も反復子（`Box[dyn Iterator[Item = T]]` を `map` などで使える。§8.10.3）
+impl[I: Iterator] Iterator for Box[I] {
+    fn size_hint(&self) -> (usize, Option[usize]) { (**self).size_hint() }
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] { (**self).next() }
+}
+
+impl[I: DoubleEndedIterator] DoubleEndedIterator for Box[I] {
+    fn next_back(&mut self) -> Option[I.Item] { (**self).next_back() }
+}
+
 /// 反復子の要素を1つずつ足して集まりを広げる（`partition`・`unzip` が使う）
 pub trait Extend[A] {
     fn extend_one(&mut self, item: A)

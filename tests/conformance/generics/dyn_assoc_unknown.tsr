@@ -1,0 +1,4 @@
+// expect: error E2013
+// §8.10.3：トレイトにない関連型の値は書けない
+fn f() -> Box[dyn Iterator[Item = i32, Itme = u8]] { Box.new(0..3) }
+fn main() {}

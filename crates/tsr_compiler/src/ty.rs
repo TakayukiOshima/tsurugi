@@ -1135,6 +1135,7 @@ pub struct TyDisplay<'a> {
     pub opaque: &'a dyn Fn(DefId, u32, &Substs) -> String,
     /// ジェネリックな関連型の自身の引数の数（§8.4.2。`L.Item['a]` と書く）
     pub assoc_own: &'a dyn Fn(DefId) -> usize,
+    pub dyn_assoc: &'a dyn Fn(DefId, &Substs) -> (usize, Vec<String>),
 }
 
 /// 表示に使う名前の表
@@ -1143,11 +1144,13 @@ pub struct Show<'a> {
     pub lits: &'a dyn Fn(DefId, usize, u64) -> Option<String>,
     pub opaque: &'a dyn Fn(DefId, u32, &Substs) -> String,
     pub assoc_own: &'a dyn Fn(DefId) -> usize,
+    /// dyn のトレイトの（自身の引数の数, 後ろに並ぶ関連型の名前）（§8.10.3。`dyn Iterator[Item = i32]` と書く）
+    pub dyn_assoc: &'a dyn Fn(DefId, &Substs) -> (usize, Vec<String>),
 }
 
 impl fmt::Display for TyDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_ty(f, self.ty, &Show { name: self.names, lits: self.lits, opaque: self.opaque, assoc_own: self.assoc_own })
+        write_ty(f, self.ty, &Show { name: self.names, lits: self.lits, opaque: self.opaque, assoc_own: self.assoc_own, dyn_assoc: self.dyn_assoc })
     }
 }
 
@@ -1389,7 +1392,40 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &Show<'_>) -> fmt::Re
                         write_ty(f, ret, names)?;
                     }
                 }
-                _ => write_substs(f, *d, s, names)?,
+                _ => {
+                    let (own, assoc) = (names.dyn_assoc)(*d, s);
+                    let own = own.min(s.len());
+                    if assoc.is_empty() || own + assoc.len() != s.len() {
+                        write_substs(f, *d, s, names)?
+                    } else {
+                        // `dyn Iterator[Item = i32]`、`dyn Tr[A, Out = u8]`
+                        let shown: Vec<&GenericArg> = s[..own].iter().filter(|a| !matches!(a, GenericArg::Region(Region::Erased | Region::Late(_)))).collect();
+                        write!(f, "[")?;
+                        let mut first = true;
+                        for a in shown {
+                            if !first {
+                                write!(f, ", ")?;
+                            }
+                            first = false;
+                            match a {
+                                GenericArg::Ty(t) => write_ty(f, t, names)?,
+                                GenericArg::Region(r) => write!(f, "{}", region_name(*r))?,
+                                GenericArg::Const(c) => write_const(f, c, Some(names))?,
+                            }
+                        }
+                        for (n, v) in assoc.iter().zip(s[own..].iter()) {
+                            if !first {
+                                write!(f, ", ")?;
+                            }
+                            first = false;
+                            write!(f, "{} = ", n)?;
+                            if let GenericArg::Ty(t) = v {
+                                write_ty(f, t, names)?;
+                            }
+                        }
+                        write!(f, "]")?;
+                    }
+                }
             }
             if a & AUTO_SEND != 0 {
                 write!(f, " + Send")?;
@@ -1408,6 +1444,6 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &Show<'_>) -> fmt::Re
 
 impl fmt::Debug for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_ty(f, self, &Show { name: &def_table::debug_name, lits: &|_, _, _| None, opaque: &|d, i, _| format!("impl#{}.{}", d.0, i), assoc_own: &|_| 0 })
+        write_ty(f, self, &Show { name: &def_table::debug_name, lits: &|_, _, _| None, opaque: &|d, i, _| format!("impl#{}.{}", d.0, i), assoc_own: &|_| 0, dyn_assoc: &|_, s| (s.len(), vec![]) })
     }
 }

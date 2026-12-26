@@ -337,6 +337,23 @@ static はプログラムの実行時に存在する変数です。コンパイ�
 正しい：
     impl C for S { fn items(&self) -> impl Iterator[Item = i32] { self.v.clone().into_iter() } }
 
+## E2099
+関連型を持つトレイト（`Iterator` など）を `dyn` にするときは、主トレイトと上位トレイトのすべての関連型の値を
+`dyn Trait[名前 = 型]` の形で書かなければなりません（§8.10.3）。値は具体的な型ごとに違うため、省略できません。
+誤り：
+    fn numbers() -> Box[dyn Iterator] { Box.new(0..3) }
+正しい：
+    fn numbers() -> Box[dyn Iterator[Item = i32]] { Box.new(0..3) }
+
+## E2100
+トレイトのメソッドのうち、`self` を値で受け取るもの・`self` を取らないもの・引数か戻り値に `Self` を使うものは、
+既定の本体があっても vtable に載らず、トレイトオブジェクトからは呼べません（§8.10.3）。型引数を持つメソッドと
+`impl Trait` を返すメソッドは、既定の本体を `Self = dyn Trait` として呼べます。
+誤り：
+    fn f(it: Box[dyn Source[Out = u32]]) -> Vec[u32] { it.into_vec() }   // into_vec(self)
+正しい：
+    具体的な型の値で呼ぶか、`&self` を受け取るメソッドを使ってください。
+
 ## E5007
 共用体のフィールドを読む（参照を取る・複合代入を含む）には `unsafe` ブロックが必要です（§3.4a）。
 そのフィールドが有効な値を持つことをコンパイラは確かめられません。フィールドへの代入（`u.f = v`）は安全です。
