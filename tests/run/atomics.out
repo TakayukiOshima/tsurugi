@@ -1,0 +1,21 @@
+-5 -2 -12
+-12 -12 -20
+2147483647 -2147483648
+Ok(-2147483648) Err(7)
+-1 15 -16
+-1
+250 4 4
+Ok(1)
+Err(10) 10
+-9223372036854775807 0
+4000 3999
+Ok(false) Err(true)
+true false true false
+false false
+false false
+old=10
+now=20 moved=true
+true
+null=true back_is_now=true
+true
+[exit 0]

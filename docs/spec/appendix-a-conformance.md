@@ -158,6 +158,7 @@
 | §13 | `std.mem.ManuallyDrop` | run/manually_drop、ownership/manually_drop_ok、manually_drop_into_inner_moves、manually_drop_move_out_of_deref、manually_drop_field_private、unsafe/manually_drop_drop_requires_unsafe、manually_drop_take_requires_unsafe |
 | §13.7 | 反復子（collect・rev・chain・sum・product、DoubleEndedIterator・FromIterator・Sum・Product） | run/iter_collect、run/iter_rev_chain_sum、run/collections_btree_rev、run/infer_range_item、generics/collect_needs_type、generics/sum_not_numeric、generics/rev_not_double_ended、generics/chain_item_mismatch、run/iter_adapters、ownership/peek_borrows_iter、generics/max_needs_ord、generics/flat_map_not_iterable、run/iter_rest、generics/copied_requires_copy_items、generics/cycle_requires_clone、ownership/by_ref_borrows_iter |
 | §13.9.3 | std.path（構成要素・親・ファイル名・拡張子・join/push/pop・比較とハッシュ・strip_prefix・ancestors）、AsRef[Path] を受け取る std.fs、Path.new の借用、unsized の構造体（§4.9） | run/path、run/path_fs、generics/path_asref_ok、generics/path_join_not_path、ownership/path_new_escape、types/unsized_newtype_ok |
+| §13.8a | 整数のアトミック型（各幅・符号付き・折り返し・fetch_max/min/nand/update）・AtomicBool・AtomicPtr、スレッド間での共有、不正なオーダーのパニック、compare_exchange の引数、値の型 | run/atomics、run/atomic_release_load_panic、concurrency/atomics_send_share_ok、types/compare_exchange_one_ordering、types/atomic_i32_wrong_value |
 | §14 | 診断の文面（日英） | ui/*.stderr.en・*.stderr.ja、tsr_diag の訳の欠落検出 |
 
 ## A.3 借用検査の反例集

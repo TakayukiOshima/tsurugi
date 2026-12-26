@@ -1,0 +1,76 @@
+// §13.8a：整数のアトミック型（符号付き・各幅）・AtomicBool・AtomicPtr の操作と、スレッド間での使用
+use std.atomic.{AtomicUsize, AtomicI32, AtomicI64, AtomicIsize, AtomicU8, AtomicI8, AtomicU16, AtomicBool, AtomicPtr, Ordering}
+use std.sync.Arc
+use std.thread
+
+fn main() {
+    // 符号付き：負の数・折り返し・最大・最小
+    let a = AtomicI32.new(-5)
+    println("{} {} {}", a.fetch_add(3, Ordering.SeqCst), a.fetch_sub(10, Ordering.AcqRel), a.load(Ordering.Acquire))
+    println("{} {} {}", a.fetch_max(-20, Ordering.SeqCst), a.fetch_min(-20, Ordering.SeqCst), a.load(Ordering.Relaxed))
+    a.store(i32.MAX, Ordering.Release)
+    println("{} {}", a.fetch_add(1, Ordering.Relaxed), a.load(Ordering.SeqCst))
+    println("{:?} {:?}", a.compare_exchange(i32.MIN, 7, Ordering.SeqCst, Ordering.Relaxed), a.compare_exchange(0, 1, Ordering.AcqRel, Ordering.Acquire))
+    let b = AtomicI8.new(-1)
+    println("{} {} {}", b.fetch_and(0x0f, Ordering.SeqCst), b.fetch_xor(-1, Ordering.SeqCst), b.fetch_nand(3, Ordering.SeqCst))
+    println("{:?}", b)
+    let c = AtomicU8.new(250)
+    println("{} {} {}", c.fetch_add(10, Ordering.SeqCst), c.fetch_max(3, Ordering.SeqCst), c.swap(9, Ordering.SeqCst))
+    let d = AtomicU16.new(1)
+    println("{:?}", d.fetch_update(Ordering.SeqCst, Ordering.SeqCst, |x| if x < 100 { Some(x * 10) } else { None }))
+    println("{:?} {}", d.fetch_update(Ordering.SeqCst, Ordering.SeqCst, |x| if x < 5 { Some(0) } else { None }), d.into_inner())
+    let mut e = AtomicI64.new(i64.MIN)
+    *e.get_mut() += 1
+    println("{} {:?}", e.load(Ordering.SeqCst), AtomicIsize.default())
+
+    // AtomicUsize：4 スレッドで数える
+    let n = Arc.new(AtomicUsize.new(0))
+    let peak = Arc.new(AtomicUsize.new(0))
+    let mut hs = Vec.new()
+    for t in 0..4usize {
+        let n = n.clone()
+        let peak = peak.clone()
+        hs.push(thread.spawn(move || {
+            for i in 0..1000usize {
+                n.fetch_add(1, Ordering.Relaxed)
+                peak.fetch_max(t * 1000 + i, Ordering.Relaxed)
+            }
+        }))
+    }
+    for h in hs { h.join() }
+    println("{} {}", n.load(Ordering.SeqCst), peak.load(Ordering.SeqCst))
+
+    // AtomicBool
+    let f = AtomicBool.new(false)
+    println("{:?} {:?}", f.compare_exchange(false, true, Ordering.Acquire, Ordering.Relaxed), f.compare_exchange(false, true, Ordering.Acquire, Ordering.Relaxed))
+    println("{} {} {} {}", f.fetch_not(Ordering.SeqCst), f.fetch_or(true, Ordering.SeqCst), f.fetch_nand(true, Ordering.SeqCst), f.load(Ordering.SeqCst))
+    println("{} {}", f.fetch_and(false, Ordering.SeqCst), f.fetch_xor(true, Ordering.SeqCst))
+    let mut g = AtomicBool.from(true)
+    *g.get_mut() = false
+    println("{:?} {}", g, AtomicBool.default().into_inner())
+
+    // AtomicPtr：スレッドが中身を差し替え、元の値を読む
+    let first = Box.into_raw(Box.new(10))
+    let p = Arc.new(AtomicPtr.new(first))
+    let p2 = p.clone()
+    let h = thread.spawn(move || {
+        let second = Box.into_raw(Box.new(20))
+        let cur = p2.load(Ordering.Acquire)
+        match p2.compare_exchange(cur, second, Ordering.AcqRel, Ordering.Acquire) {
+            Ok(old) => unsafe { *old }
+            Err(_) => -1
+        }
+    })
+    println("old={}", h.join())
+    let now = p.load(Ordering.Acquire)
+    println("now={} moved={}", unsafe { *now }, now != first)
+    println("{:?}", p.compare_exchange(first, first, Ordering.SeqCst, Ordering.SeqCst).is_err())
+    let back = p.swap(std.ptr.null_mut[i32](), Ordering.SeqCst)
+    println("null={} back_is_now={}", p.load(Ordering.SeqCst).is_null(), back == now)
+    unsafe {
+        std.mem.drop(Box.from_raw(first))
+        std.mem.drop(Box.from_raw(back))
+    }
+    let q: AtomicPtr[u8] = AtomicPtr.default()
+    println("{}", q.into_inner().is_null())
+}

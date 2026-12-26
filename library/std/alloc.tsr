@@ -294,7 +294,7 @@ impl[A] Counting[A] {
         let now = self.live.fetch_add(n, std.atomic.Ordering.Relaxed) + n
         let mut p = self.peak.load(std.atomic.Ordering.Relaxed)
         while now > p {
-            match self.peak.compare_exchange(p, now, std.atomic.Ordering.Relaxed) {
+            match self.peak.compare_exchange(p, now, std.atomic.Ordering.Relaxed, std.atomic.Ordering.Relaxed) {
                 Ok(_) => { return }
                 Err(x) => { p = x }
             }

@@ -1,0 +1,7 @@
+// expect: error E2001
+// §13.8a：AtomicI32 は i32 の値だけを扱う
+use std.atomic.{AtomicI32, Ordering}
+fn main() {
+    let a = AtomicI32.new(0)
+    a.store(5u64, Ordering.SeqCst)
+}

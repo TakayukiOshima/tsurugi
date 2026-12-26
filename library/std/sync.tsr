@@ -115,7 +115,7 @@ impl[T] Arc[T] {
     }
     /// 強参照が this だけなら中身を取り出す。そうでなければ this をそのまま返す
     pub fn try_unwrap(this: Arc[T]) -> Result[T, Arc[T]] {
-        if this.inner().strong.compare_exchange(1, 0, Ordering.Acquire).is_err() { return Err(this) }
+        if this.inner().strong.compare_exchange(1, 0, Ordering.Acquire, Ordering.Acquire).is_err() { return Err(this) }
         let p = this.ptr
         std.intrinsics.forget(this)
         unsafe {
@@ -183,7 +183,7 @@ impl[T] Weak[T] {
         loop {
             // 0 からは増やさない（中身はもう drop された、または drop の途中）
             if n == 0 { return None }
-            match i.strong.compare_exchange(n, n + 1, Ordering.Acquire) {
+            match i.strong.compare_exchange(n, n + 1, Ordering.Acquire, Ordering.Acquire) {
                 Ok(_) => return Some(Arc { ptr: self.ptr })
                 Err(cur) => n = cur
             }
@@ -267,7 +267,7 @@ impl[T] Mutex[T] {
     /// ロックを取る。他のスレッドが持っていれば、外れるまで待つ。
     /// 同じスレッドで2回ロックすると、永久に待つ（デッドロック）
     pub fn lock['a](&'a self) -> MutexGuard['a, T] {
-        if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering.Acquire).is_err() {
+        if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering.Acquire, Ordering.Acquire).is_err() {
             self.lock_contended()
         }
         MutexGuard { m: self }
@@ -283,7 +283,7 @@ impl[T] Mutex[T] {
 
     /// ロックが空いていれば取る。空いていなければ None
     pub fn try_lock['a](&'a self) -> Option[MutexGuard['a, T]] {
-        match self.state.compare_exchange(UNLOCKED, LOCKED, Ordering.Acquire) {
+        match self.state.compare_exchange(UNLOCKED, LOCKED, Ordering.Acquire, Ordering.Acquire) {
             Ok(_) => Some(MutexGuard { m: self })
             Err(_) => None
         }
@@ -528,7 +528,7 @@ impl[T] RwLock[T] {
         loop {
             let s = self.state.load(Ordering.Relaxed)
             if s & (RW_WRITER | RW_WAITING) == 0 && s & RW_READERS != RW_READERS {
-                if self.state.compare_exchange(s, s + 1, Ordering.Acquire).is_ok() {
+                if self.state.compare_exchange(s, s + 1, Ordering.Acquire, Ordering.Acquire).is_ok() {
                     return RwLockReadGuard { l: self }
                 }
             } else {
@@ -541,7 +541,7 @@ impl[T] RwLock[T] {
     /// 読みロックが取れれば取る
     pub fn try_read['a](&'a self) -> Option[RwLockReadGuard['a, T]] {
         let s = self.state.load(Ordering.Relaxed)
-        if s & (RW_WRITER | RW_WAITING) == 0 && s & RW_READERS != RW_READERS && self.state.compare_exchange(s, s + 1, Ordering.Acquire).is_ok() {
+        if s & (RW_WRITER | RW_WAITING) == 0 && s & RW_READERS != RW_READERS && self.state.compare_exchange(s, s + 1, Ordering.Acquire, Ordering.Acquire).is_ok() {
             return Some(RwLockReadGuard { l: self })
         }
         None
@@ -553,11 +553,11 @@ impl[T] RwLock[T] {
             let s = self.state.load(Ordering.Relaxed)
             if s & !RW_WAITING == 0 {
                 // 待っていた他の書き手は、外したときにすべて起こされているので、待ちの印は消してよい
-                if self.state.compare_exchange(s, RW_WRITER, Ordering.Acquire).is_ok() {
+                if self.state.compare_exchange(s, RW_WRITER, Ordering.Acquire, Ordering.Acquire).is_ok() {
                     return RwLockWriteGuard { l: self }
                 }
             } else if s & RW_WAITING == 0 {
-                let _ = self.state.compare_exchange(s, s | RW_WAITING, Ordering.Relaxed)
+                let _ = self.state.compare_exchange(s, s | RW_WAITING, Ordering.Relaxed, Ordering.Relaxed)
             } else {
                 // SAFETY: 同上
                 unsafe { std.sys.tsr_futex_wait(self.state.as_ptr(), s) }
@@ -567,7 +567,7 @@ impl[T] RwLock[T] {
 
     /// 書きロックが取れれば取る
     pub fn try_write['a](&'a self) -> Option[RwLockWriteGuard['a, T]] {
-        match self.state.compare_exchange(0, RW_WRITER, Ordering.Acquire) {
+        match self.state.compare_exchange(0, RW_WRITER, Ordering.Acquire, Ordering.Acquire) {
             Ok(_) => Some(RwLockWriteGuard { l: self })
             Err(_) => None
         }

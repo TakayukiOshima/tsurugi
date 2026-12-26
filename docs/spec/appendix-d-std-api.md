@@ -6441,7 +6441,7 @@ pub struct IntoIter[T, comptime N: usize]
 
 ## `std.atomic`
 
-アトミック型（LR-04）。SMP のカーネルやユーザ空間ランタイムでの同期に使う。 アトミック型は「共有参照（&self）を通じた変更」が許される唯一の型である。参照実装は &T に readonly や noalias を付けないため、 内部の値は常にアトミック命令でのみ読み書きする（通常の読み書きと混ぜない）。
+アトミック型（LR-04、§13.8a）。SMP のカーネルやユーザ空間ランタイムでの同期に使う。 アトミック型は「共有参照（&self）を通じた変更」が許される唯一の型である。参照実装は &T に readonly や noalias を付けないため、 内部の値は常にアトミック命令でのみ読み書きする（通常の読み書きと混ぜない）。  このファイルは scripts/gen_atomic.py が生成する（直接編集しない）。
 
 ```tsurugi
 @derive(Clone, Copy, Eq, Debug)
@@ -6450,57 +6450,471 @@ pub enum Ordering
 メモリオーダリング（C++ / LLVM と同じ意味）
 
 ```tsurugi
-pub struct AtomicU64
+pub struct AtomicU8
 ```
-64 ビットのアトミック整数
+8 ビットの符号なしアトミック整数
+
+**`impl AtomicU8`**
+
+- `pub fn new(v: u8) -> AtomicU8`
+- `fn ptr(&self) -> *mut u8`
+- `@track_caller pub fn load(&self, o: Ordering) -> u8` — 値を読む（オーダーは Relaxed・Acquire・SeqCst）
+- `@track_caller pub fn store(&self, v: u8, o: Ordering)` — 値を書く（オーダーは Relaxed・Release・SeqCst）
+- `pub fn swap(&self, v: u8, o: Ordering) -> u8` — v に置き換え、直前の値を返す
+- `@track_caller pub fn compare_exchange(&self, current: u8, new: u8, success: Ordering, failure: Ordering) -> Result[u8, u8]` — 値が current なら new に置き換えて Ok(直前の値)、違えば置き換えずに Err(今の値)。 success は置き換えたときの、failure は置き換えなかったとき（読み出し）のオーダー
+- `@track_caller pub fn compare_exchange_weak(&self, current: u8, new: u8, success: Ordering, failure: Ordering) -> Result[u8, u8]` — compare_exchange と同じ（この処理系では見かけの失敗をしない）
+- `@track_caller pub fn fetch_update[F: FnMut(u8) -> Option[u8]](&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result[u8, u8]` — f が Some(新しい値) を返す間、置き換えを試みる。置き換えたら Ok(直前の値)、f が None なら Err(今の値)
+- `pub fn get_mut(&mut self) -> &mut u8` — 排他的に借りているので、アトミック命令なしで中身を変えられる
+- `pub fn into_inner(self) -> u8`
+- `pub fn as_ptr(&self) -> *mut u8` — 中身へのポインタ（futex などの OS の呼出しに渡す）
+- `pub fn fetch_add(&self, v: u8, o: Ordering) -> u8` — v を足し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_sub(&self, v: u8, o: Ordering) -> u8` — v を引し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_and(&self, v: u8, o: Ordering) -> u8` — v とのビット積にし、直前の値を返す
+- `pub fn fetch_or(&self, v: u8, o: Ordering) -> u8` — v とのビット和にし、直前の値を返す
+- `pub fn fetch_xor(&self, v: u8, o: Ordering) -> u8` — v との排他的論理和にし、直前の値を返す
+- `pub fn fetch_nand(&self, v: u8, o: Ordering) -> u8` — !(値 & v) にし、直前の値を返す
+- `pub fn fetch_max(&self, v: u8, o: Ordering) -> u8` — 大きいほうにし、直前の値を返す
+- `pub fn fetch_min(&self, v: u8, o: Ordering) -> u8` — 小さいほうにし、直前の値を返す
+
+**`impl std.default.Default for AtomicU8`**
+
+- `fn default() -> AtomicU8`
+
+**`impl std.convert.From[u8] for AtomicU8`**
+
+- `fn from(v: u8) -> AtomicU8`
+
+**`impl std.fmt.Debug for AtomicU8`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct AtomicU16
+```
+16 ビットの符号なしアトミック整数
+
+**`impl AtomicU16`**
+
+- `pub fn new(v: u16) -> AtomicU16`
+- `fn ptr(&self) -> *mut u16`
+- `@track_caller pub fn load(&self, o: Ordering) -> u16` — 値を読む（オーダーは Relaxed・Acquire・SeqCst）
+- `@track_caller pub fn store(&self, v: u16, o: Ordering)` — 値を書く（オーダーは Relaxed・Release・SeqCst）
+- `pub fn swap(&self, v: u16, o: Ordering) -> u16` — v に置き換え、直前の値を返す
+- `@track_caller pub fn compare_exchange(&self, current: u16, new: u16, success: Ordering, failure: Ordering) -> Result[u16, u16]` — 値が current なら new に置き換えて Ok(直前の値)、違えば置き換えずに Err(今の値)。 success は置き換えたときの、failure は置き換えなかったとき（読み出し）のオーダー
+- `@track_caller pub fn compare_exchange_weak(&self, current: u16, new: u16, success: Ordering, failure: Ordering) -> Result[u16, u16]` — compare_exchange と同じ（この処理系では見かけの失敗をしない）
+- `@track_caller pub fn fetch_update[F: FnMut(u16) -> Option[u16]](&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result[u16, u16]` — f が Some(新しい値) を返す間、置き換えを試みる。置き換えたら Ok(直前の値)、f が None なら Err(今の値)
+- `pub fn get_mut(&mut self) -> &mut u16` — 排他的に借りているので、アトミック命令なしで中身を変えられる
+- `pub fn into_inner(self) -> u16`
+- `pub fn as_ptr(&self) -> *mut u16` — 中身へのポインタ（futex などの OS の呼出しに渡す）
+- `pub fn fetch_add(&self, v: u16, o: Ordering) -> u16` — v を足し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_sub(&self, v: u16, o: Ordering) -> u16` — v を引し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_and(&self, v: u16, o: Ordering) -> u16` — v とのビット積にし、直前の値を返す
+- `pub fn fetch_or(&self, v: u16, o: Ordering) -> u16` — v とのビット和にし、直前の値を返す
+- `pub fn fetch_xor(&self, v: u16, o: Ordering) -> u16` — v との排他的論理和にし、直前の値を返す
+- `pub fn fetch_nand(&self, v: u16, o: Ordering) -> u16` — !(値 & v) にし、直前の値を返す
+- `pub fn fetch_max(&self, v: u16, o: Ordering) -> u16` — 大きいほうにし、直前の値を返す
+- `pub fn fetch_min(&self, v: u16, o: Ordering) -> u16` — 小さいほうにし、直前の値を返す
+
+**`impl std.default.Default for AtomicU16`**
+
+- `fn default() -> AtomicU16`
+
+**`impl std.convert.From[u16] for AtomicU16`**
+
+- `fn from(v: u16) -> AtomicU16`
+
+**`impl std.fmt.Debug for AtomicU16`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 ```tsurugi
 pub struct AtomicU32
 ```
-32 ビットのアトミック整数
-
-```tsurugi
-pub struct AtomicBool
-```
-アトミックな真偽値（内部は u8）
-
-**`impl AtomicU64`**
-
-- `pub fn new(v: u64) -> AtomicU64`
-- `fn ptr(&self) -> *mut u64`
-- `pub fn load(&self, o: Ordering) -> u64`
-- `pub fn store(&self, v: u64, o: Ordering)`
-- `pub fn swap(&self, v: u64, o: Ordering) -> u64`
-- `pub fn compare_exchange(&self, current: u64, new: u64, o: Ordering) -> Result[u64, u64]` — 現在値が current なら new にする。成功なら Ok(直前の値)、失敗なら Err(現在値)
-- `pub fn fetch_add(&self, v: u64, o: Ordering) -> u64`
-- `pub fn fetch_sub(&self, v: u64, o: Ordering) -> u64`
-- `pub fn fetch_or(&self, v: u64, o: Ordering) -> u64`
-- `pub fn fetch_and(&self, v: u64, o: Ordering) -> u64`
+32 ビットの符号なしアトミック整数
 
 **`impl AtomicU32`**
 
 - `pub fn new(v: u32) -> AtomicU32`
 - `fn ptr(&self) -> *mut u32`
-- `pub fn load(&self, o: Ordering) -> u32`
-- `pub fn store(&self, v: u32, o: Ordering)`
-- `pub fn fetch_add(&self, v: u32, o: Ordering) -> u32`
-- `pub fn fetch_sub(&self, v: u32, o: Ordering) -> u32`
-- `pub fn swap(&self, v: u32, o: Ordering) -> u32`
-- `pub fn as_ptr(&self) -> *mut u32` — 中身への生ポインタ（futex による待機に使う）
-- `pub fn compare_exchange(&self, current: u32, new: u32, o: Ordering) -> Result[u32, u32]`
+- `@track_caller pub fn load(&self, o: Ordering) -> u32` — 値を読む（オーダーは Relaxed・Acquire・SeqCst）
+- `@track_caller pub fn store(&self, v: u32, o: Ordering)` — 値を書く（オーダーは Relaxed・Release・SeqCst）
+- `pub fn swap(&self, v: u32, o: Ordering) -> u32` — v に置き換え、直前の値を返す
+- `@track_caller pub fn compare_exchange(&self, current: u32, new: u32, success: Ordering, failure: Ordering) -> Result[u32, u32]` — 値が current なら new に置き換えて Ok(直前の値)、違えば置き換えずに Err(今の値)。 success は置き換えたときの、failure は置き換えなかったとき（読み出し）のオーダー
+- `@track_caller pub fn compare_exchange_weak(&self, current: u32, new: u32, success: Ordering, failure: Ordering) -> Result[u32, u32]` — compare_exchange と同じ（この処理系では見かけの失敗をしない）
+- `@track_caller pub fn fetch_update[F: FnMut(u32) -> Option[u32]](&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result[u32, u32]` — f が Some(新しい値) を返す間、置き換えを試みる。置き換えたら Ok(直前の値)、f が None なら Err(今の値)
+- `pub fn get_mut(&mut self) -> &mut u32` — 排他的に借りているので、アトミック命令なしで中身を変えられる
+- `pub fn into_inner(self) -> u32`
+- `pub fn as_ptr(&self) -> *mut u32` — 中身へのポインタ（futex などの OS の呼出しに渡す）
+- `pub fn fetch_add(&self, v: u32, o: Ordering) -> u32` — v を足し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_sub(&self, v: u32, o: Ordering) -> u32` — v を引し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_and(&self, v: u32, o: Ordering) -> u32` — v とのビット積にし、直前の値を返す
+- `pub fn fetch_or(&self, v: u32, o: Ordering) -> u32` — v とのビット和にし、直前の値を返す
+- `pub fn fetch_xor(&self, v: u32, o: Ordering) -> u32` — v との排他的論理和にし、直前の値を返す
+- `pub fn fetch_nand(&self, v: u32, o: Ordering) -> u32` — !(値 & v) にし、直前の値を返す
+- `pub fn fetch_max(&self, v: u32, o: Ordering) -> u32` — 大きいほうにし、直前の値を返す
+- `pub fn fetch_min(&self, v: u32, o: Ordering) -> u32` — 小さいほうにし、直前の値を返す
+
+**`impl std.default.Default for AtomicU32`**
+
+- `fn default() -> AtomicU32`
+
+**`impl std.convert.From[u32] for AtomicU32`**
+
+- `fn from(v: u32) -> AtomicU32`
+
+**`impl std.fmt.Debug for AtomicU32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct AtomicU64
+```
+64 ビットの符号なしアトミック整数
+
+**`impl AtomicU64`**
+
+- `pub fn new(v: u64) -> AtomicU64`
+- `fn ptr(&self) -> *mut u64`
+- `@track_caller pub fn load(&self, o: Ordering) -> u64` — 値を読む（オーダーは Relaxed・Acquire・SeqCst）
+- `@track_caller pub fn store(&self, v: u64, o: Ordering)` — 値を書く（オーダーは Relaxed・Release・SeqCst）
+- `pub fn swap(&self, v: u64, o: Ordering) -> u64` — v に置き換え、直前の値を返す
+- `@track_caller pub fn compare_exchange(&self, current: u64, new: u64, success: Ordering, failure: Ordering) -> Result[u64, u64]` — 値が current なら new に置き換えて Ok(直前の値)、違えば置き換えずに Err(今の値)。 success は置き換えたときの、failure は置き換えなかったとき（読み出し）のオーダー
+- `@track_caller pub fn compare_exchange_weak(&self, current: u64, new: u64, success: Ordering, failure: Ordering) -> Result[u64, u64]` — compare_exchange と同じ（この処理系では見かけの失敗をしない）
+- `@track_caller pub fn fetch_update[F: FnMut(u64) -> Option[u64]](&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result[u64, u64]` — f が Some(新しい値) を返す間、置き換えを試みる。置き換えたら Ok(直前の値)、f が None なら Err(今の値)
+- `pub fn get_mut(&mut self) -> &mut u64` — 排他的に借りているので、アトミック命令なしで中身を変えられる
+- `pub fn into_inner(self) -> u64`
+- `pub fn as_ptr(&self) -> *mut u64` — 中身へのポインタ（futex などの OS の呼出しに渡す）
+- `pub fn fetch_add(&self, v: u64, o: Ordering) -> u64` — v を足し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_sub(&self, v: u64, o: Ordering) -> u64` — v を引し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_and(&self, v: u64, o: Ordering) -> u64` — v とのビット積にし、直前の値を返す
+- `pub fn fetch_or(&self, v: u64, o: Ordering) -> u64` — v とのビット和にし、直前の値を返す
+- `pub fn fetch_xor(&self, v: u64, o: Ordering) -> u64` — v との排他的論理和にし、直前の値を返す
+- `pub fn fetch_nand(&self, v: u64, o: Ordering) -> u64` — !(値 & v) にし、直前の値を返す
+- `pub fn fetch_max(&self, v: u64, o: Ordering) -> u64` — 大きいほうにし、直前の値を返す
+- `pub fn fetch_min(&self, v: u64, o: Ordering) -> u64` — 小さいほうにし、直前の値を返す
+
+**`impl std.default.Default for AtomicU64`**
+
+- `fn default() -> AtomicU64`
+
+**`impl std.convert.From[u64] for AtomicU64`**
+
+- `fn from(v: u64) -> AtomicU64`
+
+**`impl std.fmt.Debug for AtomicU64`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct AtomicUsize
+```
+ポインタと同じ幅の符号なしアトミック整数
+
+**`impl AtomicUsize`**
+
+- `pub fn new(v: usize) -> AtomicUsize`
+- `fn ptr(&self) -> *mut usize`
+- `@track_caller pub fn load(&self, o: Ordering) -> usize` — 値を読む（オーダーは Relaxed・Acquire・SeqCst）
+- `@track_caller pub fn store(&self, v: usize, o: Ordering)` — 値を書く（オーダーは Relaxed・Release・SeqCst）
+- `pub fn swap(&self, v: usize, o: Ordering) -> usize` — v に置き換え、直前の値を返す
+- `@track_caller pub fn compare_exchange(&self, current: usize, new: usize, success: Ordering, failure: Ordering) -> Result[usize, usize]` — 値が current なら new に置き換えて Ok(直前の値)、違えば置き換えずに Err(今の値)。 success は置き換えたときの、failure は置き換えなかったとき（読み出し）のオーダー
+- `@track_caller pub fn compare_exchange_weak(&self, current: usize, new: usize, success: Ordering, failure: Ordering) -> Result[usize, usize]` — compare_exchange と同じ（この処理系では見かけの失敗をしない）
+- `@track_caller pub fn fetch_update[F: FnMut(usize) -> Option[usize]](&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result[usize, usize]` — f が Some(新しい値) を返す間、置き換えを試みる。置き換えたら Ok(直前の値)、f が None なら Err(今の値)
+- `pub fn get_mut(&mut self) -> &mut usize` — 排他的に借りているので、アトミック命令なしで中身を変えられる
+- `pub fn into_inner(self) -> usize`
+- `pub fn as_ptr(&self) -> *mut usize` — 中身へのポインタ（futex などの OS の呼出しに渡す）
+- `pub fn fetch_add(&self, v: usize, o: Ordering) -> usize` — v を足し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_sub(&self, v: usize, o: Ordering) -> usize` — v を引し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_and(&self, v: usize, o: Ordering) -> usize` — v とのビット積にし、直前の値を返す
+- `pub fn fetch_or(&self, v: usize, o: Ordering) -> usize` — v とのビット和にし、直前の値を返す
+- `pub fn fetch_xor(&self, v: usize, o: Ordering) -> usize` — v との排他的論理和にし、直前の値を返す
+- `pub fn fetch_nand(&self, v: usize, o: Ordering) -> usize` — !(値 & v) にし、直前の値を返す
+- `pub fn fetch_max(&self, v: usize, o: Ordering) -> usize` — 大きいほうにし、直前の値を返す
+- `pub fn fetch_min(&self, v: usize, o: Ordering) -> usize` — 小さいほうにし、直前の値を返す
+
+**`impl std.default.Default for AtomicUsize`**
+
+- `fn default() -> AtomicUsize`
+
+**`impl std.convert.From[usize] for AtomicUsize`**
+
+- `fn from(v: usize) -> AtomicUsize`
+
+**`impl std.fmt.Debug for AtomicUsize`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct AtomicI8
+```
+8 ビットの符号付きアトミック整数
+
+**`impl AtomicI8`**
+
+- `pub fn new(v: i8) -> AtomicI8`
+- `fn ptr(&self) -> *mut i8`
+- `@track_caller pub fn load(&self, o: Ordering) -> i8` — 値を読む（オーダーは Relaxed・Acquire・SeqCst）
+- `@track_caller pub fn store(&self, v: i8, o: Ordering)` — 値を書く（オーダーは Relaxed・Release・SeqCst）
+- `pub fn swap(&self, v: i8, o: Ordering) -> i8` — v に置き換え、直前の値を返す
+- `@track_caller pub fn compare_exchange(&self, current: i8, new: i8, success: Ordering, failure: Ordering) -> Result[i8, i8]` — 値が current なら new に置き換えて Ok(直前の値)、違えば置き換えずに Err(今の値)。 success は置き換えたときの、failure は置き換えなかったとき（読み出し）のオーダー
+- `@track_caller pub fn compare_exchange_weak(&self, current: i8, new: i8, success: Ordering, failure: Ordering) -> Result[i8, i8]` — compare_exchange と同じ（この処理系では見かけの失敗をしない）
+- `@track_caller pub fn fetch_update[F: FnMut(i8) -> Option[i8]](&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result[i8, i8]` — f が Some(新しい値) を返す間、置き換えを試みる。置き換えたら Ok(直前の値)、f が None なら Err(今の値)
+- `pub fn get_mut(&mut self) -> &mut i8` — 排他的に借りているので、アトミック命令なしで中身を変えられる
+- `pub fn into_inner(self) -> i8`
+- `pub fn as_ptr(&self) -> *mut i8` — 中身へのポインタ（futex などの OS の呼出しに渡す）
+- `pub fn fetch_add(&self, v: i8, o: Ordering) -> i8` — v を足し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_sub(&self, v: i8, o: Ordering) -> i8` — v を引し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_and(&self, v: i8, o: Ordering) -> i8` — v とのビット積にし、直前の値を返す
+- `pub fn fetch_or(&self, v: i8, o: Ordering) -> i8` — v とのビット和にし、直前の値を返す
+- `pub fn fetch_xor(&self, v: i8, o: Ordering) -> i8` — v との排他的論理和にし、直前の値を返す
+- `pub fn fetch_nand(&self, v: i8, o: Ordering) -> i8` — !(値 & v) にし、直前の値を返す
+- `pub fn fetch_max(&self, v: i8, o: Ordering) -> i8` — 大きいほうにし、直前の値を返す
+- `pub fn fetch_min(&self, v: i8, o: Ordering) -> i8` — 小さいほうにし、直前の値を返す
+
+**`impl std.default.Default for AtomicI8`**
+
+- `fn default() -> AtomicI8`
+
+**`impl std.convert.From[i8] for AtomicI8`**
+
+- `fn from(v: i8) -> AtomicI8`
+
+**`impl std.fmt.Debug for AtomicI8`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct AtomicI16
+```
+16 ビットの符号付きアトミック整数
+
+**`impl AtomicI16`**
+
+- `pub fn new(v: i16) -> AtomicI16`
+- `fn ptr(&self) -> *mut i16`
+- `@track_caller pub fn load(&self, o: Ordering) -> i16` — 値を読む（オーダーは Relaxed・Acquire・SeqCst）
+- `@track_caller pub fn store(&self, v: i16, o: Ordering)` — 値を書く（オーダーは Relaxed・Release・SeqCst）
+- `pub fn swap(&self, v: i16, o: Ordering) -> i16` — v に置き換え、直前の値を返す
+- `@track_caller pub fn compare_exchange(&self, current: i16, new: i16, success: Ordering, failure: Ordering) -> Result[i16, i16]` — 値が current なら new に置き換えて Ok(直前の値)、違えば置き換えずに Err(今の値)。 success は置き換えたときの、failure は置き換えなかったとき（読み出し）のオーダー
+- `@track_caller pub fn compare_exchange_weak(&self, current: i16, new: i16, success: Ordering, failure: Ordering) -> Result[i16, i16]` — compare_exchange と同じ（この処理系では見かけの失敗をしない）
+- `@track_caller pub fn fetch_update[F: FnMut(i16) -> Option[i16]](&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result[i16, i16]` — f が Some(新しい値) を返す間、置き換えを試みる。置き換えたら Ok(直前の値)、f が None なら Err(今の値)
+- `pub fn get_mut(&mut self) -> &mut i16` — 排他的に借りているので、アトミック命令なしで中身を変えられる
+- `pub fn into_inner(self) -> i16`
+- `pub fn as_ptr(&self) -> *mut i16` — 中身へのポインタ（futex などの OS の呼出しに渡す）
+- `pub fn fetch_add(&self, v: i16, o: Ordering) -> i16` — v を足し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_sub(&self, v: i16, o: Ordering) -> i16` — v を引し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_and(&self, v: i16, o: Ordering) -> i16` — v とのビット積にし、直前の値を返す
+- `pub fn fetch_or(&self, v: i16, o: Ordering) -> i16` — v とのビット和にし、直前の値を返す
+- `pub fn fetch_xor(&self, v: i16, o: Ordering) -> i16` — v との排他的論理和にし、直前の値を返す
+- `pub fn fetch_nand(&self, v: i16, o: Ordering) -> i16` — !(値 & v) にし、直前の値を返す
+- `pub fn fetch_max(&self, v: i16, o: Ordering) -> i16` — 大きいほうにし、直前の値を返す
+- `pub fn fetch_min(&self, v: i16, o: Ordering) -> i16` — 小さいほうにし、直前の値を返す
+
+**`impl std.default.Default for AtomicI16`**
+
+- `fn default() -> AtomicI16`
+
+**`impl std.convert.From[i16] for AtomicI16`**
+
+- `fn from(v: i16) -> AtomicI16`
+
+**`impl std.fmt.Debug for AtomicI16`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct AtomicI32
+```
+32 ビットの符号付きアトミック整数
+
+**`impl AtomicI32`**
+
+- `pub fn new(v: i32) -> AtomicI32`
+- `fn ptr(&self) -> *mut i32`
+- `@track_caller pub fn load(&self, o: Ordering) -> i32` — 値を読む（オーダーは Relaxed・Acquire・SeqCst）
+- `@track_caller pub fn store(&self, v: i32, o: Ordering)` — 値を書く（オーダーは Relaxed・Release・SeqCst）
+- `pub fn swap(&self, v: i32, o: Ordering) -> i32` — v に置き換え、直前の値を返す
+- `@track_caller pub fn compare_exchange(&self, current: i32, new: i32, success: Ordering, failure: Ordering) -> Result[i32, i32]` — 値が current なら new に置き換えて Ok(直前の値)、違えば置き換えずに Err(今の値)。 success は置き換えたときの、failure は置き換えなかったとき（読み出し）のオーダー
+- `@track_caller pub fn compare_exchange_weak(&self, current: i32, new: i32, success: Ordering, failure: Ordering) -> Result[i32, i32]` — compare_exchange と同じ（この処理系では見かけの失敗をしない）
+- `@track_caller pub fn fetch_update[F: FnMut(i32) -> Option[i32]](&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result[i32, i32]` — f が Some(新しい値) を返す間、置き換えを試みる。置き換えたら Ok(直前の値)、f が None なら Err(今の値)
+- `pub fn get_mut(&mut self) -> &mut i32` — 排他的に借りているので、アトミック命令なしで中身を変えられる
+- `pub fn into_inner(self) -> i32`
+- `pub fn as_ptr(&self) -> *mut i32` — 中身へのポインタ（futex などの OS の呼出しに渡す）
+- `pub fn fetch_add(&self, v: i32, o: Ordering) -> i32` — v を足し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_sub(&self, v: i32, o: Ordering) -> i32` — v を引し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_and(&self, v: i32, o: Ordering) -> i32` — v とのビット積にし、直前の値を返す
+- `pub fn fetch_or(&self, v: i32, o: Ordering) -> i32` — v とのビット和にし、直前の値を返す
+- `pub fn fetch_xor(&self, v: i32, o: Ordering) -> i32` — v との排他的論理和にし、直前の値を返す
+- `pub fn fetch_nand(&self, v: i32, o: Ordering) -> i32` — !(値 & v) にし、直前の値を返す
+- `pub fn fetch_max(&self, v: i32, o: Ordering) -> i32` — 大きいほうにし、直前の値を返す
+- `pub fn fetch_min(&self, v: i32, o: Ordering) -> i32` — 小さいほうにし、直前の値を返す
+
+**`impl std.default.Default for AtomicI32`**
+
+- `fn default() -> AtomicI32`
+
+**`impl std.convert.From[i32] for AtomicI32`**
+
+- `fn from(v: i32) -> AtomicI32`
+
+**`impl std.fmt.Debug for AtomicI32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct AtomicI64
+```
+64 ビットの符号付きアトミック整数
+
+**`impl AtomicI64`**
+
+- `pub fn new(v: i64) -> AtomicI64`
+- `fn ptr(&self) -> *mut i64`
+- `@track_caller pub fn load(&self, o: Ordering) -> i64` — 値を読む（オーダーは Relaxed・Acquire・SeqCst）
+- `@track_caller pub fn store(&self, v: i64, o: Ordering)` — 値を書く（オーダーは Relaxed・Release・SeqCst）
+- `pub fn swap(&self, v: i64, o: Ordering) -> i64` — v に置き換え、直前の値を返す
+- `@track_caller pub fn compare_exchange(&self, current: i64, new: i64, success: Ordering, failure: Ordering) -> Result[i64, i64]` — 値が current なら new に置き換えて Ok(直前の値)、違えば置き換えずに Err(今の値)。 success は置き換えたときの、failure は置き換えなかったとき（読み出し）のオーダー
+- `@track_caller pub fn compare_exchange_weak(&self, current: i64, new: i64, success: Ordering, failure: Ordering) -> Result[i64, i64]` — compare_exchange と同じ（この処理系では見かけの失敗をしない）
+- `@track_caller pub fn fetch_update[F: FnMut(i64) -> Option[i64]](&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result[i64, i64]` — f が Some(新しい値) を返す間、置き換えを試みる。置き換えたら Ok(直前の値)、f が None なら Err(今の値)
+- `pub fn get_mut(&mut self) -> &mut i64` — 排他的に借りているので、アトミック命令なしで中身を変えられる
+- `pub fn into_inner(self) -> i64`
+- `pub fn as_ptr(&self) -> *mut i64` — 中身へのポインタ（futex などの OS の呼出しに渡す）
+- `pub fn fetch_add(&self, v: i64, o: Ordering) -> i64` — v を足し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_sub(&self, v: i64, o: Ordering) -> i64` — v を引し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_and(&self, v: i64, o: Ordering) -> i64` — v とのビット積にし、直前の値を返す
+- `pub fn fetch_or(&self, v: i64, o: Ordering) -> i64` — v とのビット和にし、直前の値を返す
+- `pub fn fetch_xor(&self, v: i64, o: Ordering) -> i64` — v との排他的論理和にし、直前の値を返す
+- `pub fn fetch_nand(&self, v: i64, o: Ordering) -> i64` — !(値 & v) にし、直前の値を返す
+- `pub fn fetch_max(&self, v: i64, o: Ordering) -> i64` — 大きいほうにし、直前の値を返す
+- `pub fn fetch_min(&self, v: i64, o: Ordering) -> i64` — 小さいほうにし、直前の値を返す
+
+**`impl std.default.Default for AtomicI64`**
+
+- `fn default() -> AtomicI64`
+
+**`impl std.convert.From[i64] for AtomicI64`**
+
+- `fn from(v: i64) -> AtomicI64`
+
+**`impl std.fmt.Debug for AtomicI64`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct AtomicIsize
+```
+ポインタと同じ幅の符号付きアトミック整数
+
+**`impl AtomicIsize`**
+
+- `pub fn new(v: isize) -> AtomicIsize`
+- `fn ptr(&self) -> *mut isize`
+- `@track_caller pub fn load(&self, o: Ordering) -> isize` — 値を読む（オーダーは Relaxed・Acquire・SeqCst）
+- `@track_caller pub fn store(&self, v: isize, o: Ordering)` — 値を書く（オーダーは Relaxed・Release・SeqCst）
+- `pub fn swap(&self, v: isize, o: Ordering) -> isize` — v に置き換え、直前の値を返す
+- `@track_caller pub fn compare_exchange(&self, current: isize, new: isize, success: Ordering, failure: Ordering) -> Result[isize, isize]` — 値が current なら new に置き換えて Ok(直前の値)、違えば置き換えずに Err(今の値)。 success は置き換えたときの、failure は置き換えなかったとき（読み出し）のオーダー
+- `@track_caller pub fn compare_exchange_weak(&self, current: isize, new: isize, success: Ordering, failure: Ordering) -> Result[isize, isize]` — compare_exchange と同じ（この処理系では見かけの失敗をしない）
+- `@track_caller pub fn fetch_update[F: FnMut(isize) -> Option[isize]](&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result[isize, isize]` — f が Some(新しい値) を返す間、置き換えを試みる。置き換えたら Ok(直前の値)、f が None なら Err(今の値)
+- `pub fn get_mut(&mut self) -> &mut isize` — 排他的に借りているので、アトミック命令なしで中身を変えられる
+- `pub fn into_inner(self) -> isize`
+- `pub fn as_ptr(&self) -> *mut isize` — 中身へのポインタ（futex などの OS の呼出しに渡す）
+- `pub fn fetch_add(&self, v: isize, o: Ordering) -> isize` — v を足し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_sub(&self, v: isize, o: Ordering) -> isize` — v を引し、直前の値を返す（桁あふれは折り返す）
+- `pub fn fetch_and(&self, v: isize, o: Ordering) -> isize` — v とのビット積にし、直前の値を返す
+- `pub fn fetch_or(&self, v: isize, o: Ordering) -> isize` — v とのビット和にし、直前の値を返す
+- `pub fn fetch_xor(&self, v: isize, o: Ordering) -> isize` — v との排他的論理和にし、直前の値を返す
+- `pub fn fetch_nand(&self, v: isize, o: Ordering) -> isize` — !(値 & v) にし、直前の値を返す
+- `pub fn fetch_max(&self, v: isize, o: Ordering) -> isize` — 大きいほうにし、直前の値を返す
+- `pub fn fetch_min(&self, v: isize, o: Ordering) -> isize` — 小さいほうにし、直前の値を返す
+
+**`impl std.default.Default for AtomicIsize`**
+
+- `fn default() -> AtomicIsize`
+
+**`impl std.convert.From[isize] for AtomicIsize`**
+
+- `fn from(v: isize) -> AtomicIsize`
+
+**`impl std.fmt.Debug for AtomicIsize`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct AtomicBool
+```
+アトミックな真偽値（内部は u8 の 0 か 1）
 
 **`impl AtomicBool`**
 
 - `pub fn new(v: bool) -> AtomicBool`
 - `fn ptr(&self) -> *mut u8`
-- `pub fn load(&self, o: Ordering) -> bool`
-- `pub fn store(&self, v: bool, o: Ordering)`
+- `@track_caller pub fn load(&self, o: Ordering) -> bool` — 値を読む（オーダーは Relaxed・Acquire・SeqCst）
+- `@track_caller pub fn store(&self, v: bool, o: Ordering)` — 値を書く（オーダーは Relaxed・Release・SeqCst）
 - `pub fn swap(&self, v: bool, o: Ordering) -> bool` — v に置き換え、直前の値を返す（スピンロックの取得に使う）
+- `@track_caller pub fn compare_exchange(&self, current: bool, new: bool, success: Ordering, failure: Ordering) -> Result[bool, bool]` — 値が current なら new に置き換えて Ok(直前の値)、違えば Err(今の値)
+- `@track_caller pub fn compare_exchange_weak(&self, current: bool, new: bool, success: Ordering, failure: Ordering) -> Result[bool, bool]` — compare_exchange と同じ（この処理系では見かけの失敗をしない）
+- `pub fn fetch_and(&self, v: bool, o: Ordering) -> bool` — v との論理積にし、直前の値を返す
+- `pub fn fetch_or(&self, v: bool, o: Ordering) -> bool` — v との論理和にし、直前の値を返す
+- `pub fn fetch_xor(&self, v: bool, o: Ordering) -> bool` — v との排他的論理和にし、直前の値を返す
+- `pub fn fetch_nand(&self, v: bool, o: Ordering) -> bool` — !(値 && v) にし、直前の値を返す
+- `pub fn fetch_not(&self, o: Ordering) -> bool` — 反転し、直前の値を返す
+- `@track_caller pub fn fetch_update[F: FnMut(bool) -> Option[bool]](&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result[bool, bool]` — f が Some(新しい値) を返す間、置き換えを試みる。置き換えたら Ok(直前の値)、f が None なら Err(今の値)
+- `pub fn get_mut(&mut self) -> &mut bool` — 排他的に借りているので、アトミック命令なしで中身を変えられる
+- `pub fn into_inner(self) -> bool`
+- `pub fn as_ptr(&self) -> *mut bool`
+
+**`impl std.default.Default for AtomicBool`**
+
+- `fn default() -> AtomicBool`
+
+**`impl std.convert.From[bool] for AtomicBool`**
+
+- `fn from(v: bool) -> AtomicBool`
+
+**`impl std.fmt.Debug for AtomicBool`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct AtomicPtr[T]
+```
+アトミックな生ポインタ。指す先の所有や寿命は扱わない（読み書きは利用者が unsafe で行う）
+
+**`impl[T] AtomicPtr[T]`**
+
+- `pub fn new(p: *mut T) -> AtomicPtr[T]`
+- `fn ptr(&self) -> *mut *mut T`
+- `@track_caller pub fn load(&self, o: Ordering) -> *mut T` — 値を読む（オーダーは Relaxed・Acquire・SeqCst）
+- `@track_caller pub fn store(&self, v: *mut T, o: Ordering)` — 値を書く（オーダーは Relaxed・Release・SeqCst）
+- `pub fn swap(&self, v: *mut T, o: Ordering) -> *mut T` — v に置き換え、直前の値を返す
+- `@track_caller pub fn compare_exchange(&self, current: *mut T, new: *mut T, success: Ordering, failure: Ordering) -> Result[*mut T, *mut T]` — 値が current なら new に置き換えて Ok(直前の値)、違えば置き換えずに Err(今の値)。 success は置き換えたときの、failure は置き換えなかったとき（読み出し）のオーダー
+- `@track_caller pub fn compare_exchange_weak(&self, current: *mut T, new: *mut T, success: Ordering, failure: Ordering) -> Result[*mut T, *mut T]` — compare_exchange と同じ（この処理系では見かけの失敗をしない）
+- `@track_caller pub fn fetch_update[F: FnMut(*mut T) -> Option[*mut T]](&self, set_order: Ordering, fetch_order: Ordering, mut f: F) -> Result[*mut T, *mut T]` — f が Some(新しい値) を返す間、置き換えを試みる。置き換えたら Ok(直前の値)、f が None なら Err(今の値)
+- `pub fn get_mut(&mut self) -> &mut *mut T` — 排他的に借りているので、アトミック命令なしで中身を変えられる
+- `pub fn into_inner(self) -> *mut T`
+- `pub fn as_ptr(&self) -> *mut *mut T` — 中身へのポインタ（futex などの OS の呼出しに渡す）
+
+**`impl[T] std.default.Default for AtomicPtr[T]`**
+
+- `fn default() -> AtomicPtr[T]`
+
+**`impl[T] std.convert.From[*mut T] for AtomicPtr[T]`**
+
+- `fn from(p: *mut T) -> AtomicPtr[T]`
+
+**`impl[T] std.fmt.Debug for AtomicPtr[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 ```tsurugi
 pub fn fence(o: Ordering)
 ```
 メモリフェンス
+
+```tsurugi
+pub fn compiler_fence(o: Ordering)
+```
+コンパイラだけに対するフェンス（この処理系では fence と同じ）
 
 ```tsurugi
 pub unsafe fn read_volatile[T](p: *const T) -> T

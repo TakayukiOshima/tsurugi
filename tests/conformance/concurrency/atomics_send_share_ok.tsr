@@ -1,0 +1,18 @@
+// expect: ok
+// §13.8a：アトミック型（AtomicPtr も）は Send・Share で、Arc で共有してスレッドに渡せる
+use std.atomic.{AtomicI64, AtomicUsize, AtomicPtr, AtomicBool, Ordering}
+use std.sync.Arc
+use std.thread
+fn need[T: Send + Share](_x: &T) {}
+fn main() {
+    let a = Arc.new((AtomicI64.new(-1), AtomicUsize.new(0), AtomicPtr[u8].default(), AtomicBool.new(false)))
+    need(&*a)
+    let b = a.clone()
+    let h = thread.spawn(move || {
+        b.0.fetch_sub(1, Ordering.SeqCst)
+        b.1.fetch_add(2, Ordering.SeqCst)
+        b.3.store(true, Ordering.Release)
+    })
+    h.join()
+    println("{} {} {} {}", a.0.load(Ordering.SeqCst), a.1.load(Ordering.SeqCst), a.2.load(Ordering.SeqCst).is_null(), a.3.load(Ordering.Acquire))
+}

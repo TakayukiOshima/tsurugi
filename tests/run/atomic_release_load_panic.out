@@ -1,0 +1,4 @@
+1
+panic at atomic_release_load_panic.tsr:6:19: there is no such thing as a release load
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

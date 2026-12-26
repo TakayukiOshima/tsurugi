@@ -1,0 +1,7 @@
+// expect: error E2030
+// §13.8a：compare_exchange は成功時と失敗時の2つのオーダーを受け取る
+use std.atomic.{AtomicU32, Ordering}
+fn main() {
+    let a = AtomicU32.new(0)
+    let _r = a.compare_exchange(0, 1, Ordering.SeqCst)
+}
