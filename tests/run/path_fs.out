@@ -1,0 +1,6 @@
+true true true false
+hello
+["note.md"] true
+Some(1) None
+false
+[exit 0]

@@ -851,12 +851,12 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 Some(ty) => {
                     let mut attrs = String::new();
                     if let TyKind::Ref(_, Mutbl::Mut, p) = t.kind() {
-                        if !p.is_unsized() {
+                        if !self.tcx().is_unsized(p) {
                             let s = self.layout(p).size;
                             attrs = if s > 0 { format!(" noalias nonnull dereferenceable({})", s) } else { " noalias nonnull".into() };
                         }
                     } else if let TyKind::Ref(_, Mutbl::Not, p) = t.kind() {
-                        if !p.is_unsized() {
+                        if !self.tcx().is_unsized(p) {
                             let s = self.layout(p).size;
                             if s > 0 {
                                 attrs = format!(" nonnull dereferenceable({})", s);
@@ -973,7 +973,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
         match pr {
             Proj::Deref => {
                 let pointee = r.ty.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
-                if pointee.is_unsized() {
+                if self.tcx().is_unsized(&pointee) {
                     let ptr = self.load(Prim::Ptr, &r.ptr);
                     let mp = self.gep(&r.ptr, 8);
                     let meta = self.load(Prim::I64, &mp);
@@ -987,7 +987,9 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 let off = self.g.lcx.field_offset(self.tcx(), &r.ty, r.variant, *i);
                 let ptr = self.gep(&r.ptr, off);
                 let ft = self.field_ty(&r.ty, r.variant, *i).unwrap_or_else(|| self.mono(fty));
-                PRef { ptr, meta: None, ty: ft, variant: None }
+                // 大きさが実行時に決まる構造体のフィールド：長さを引き継ぐ
+                let meta = if ft.is_unsized() { r.meta.clone() } else { None };
+                PRef { ptr, meta, ty: ft, variant: None }
             }
             Proj::Index(l) => {
                 let et = match r.ty.kind() {
@@ -1308,7 +1310,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
             Rvalue::Ref(_, p) | Rvalue::AddrOf(_, p) => {
                 let r = self.place(p);
                 self.store(Prim::Ptr, &r.ptr, &dst.ptr);
-                if r.ty.is_unsized() {
+                if self.tcx().is_unsized(&r.ty) {
                     let mp = self.gep(&dst.ptr, 8);
                     let meta = r.meta.clone().unwrap_or_else(|| "0".into());
                     self.store(Prim::I64, &meta, &mp);

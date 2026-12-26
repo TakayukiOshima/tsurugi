@@ -1,0 +1,6 @@
+// expect: error E2020
+// §13.9.3：整数は AsRef[Path] を実装しない
+use std.path.Path
+fn main() {
+    let _b = Path.new("a").join(5i32)
+}

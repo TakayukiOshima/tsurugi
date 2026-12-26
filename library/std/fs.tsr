@@ -1,4 +1,7 @@
-//! ファイル入出力（v0.1 は全体の読み書きと、ディレクトリ・ファイルの基本操作）
+//! ファイル入出力（v0.1 は全体の読み書きと、ディレクトリ・ファイルの基本操作）。
+//! パスは `AsRef[Path]` を実装する値（`&str`・`String`・`Path`・`PathBuf` とその参照）で渡す（§13.9.3）
+
+use std.path.Path
 
 @derive(Debug, Clone, Eq)
 pub struct IoError {
@@ -12,7 +15,8 @@ impl std.fmt.Display for IoError {
     }
 }
 
-pub fn read_to_string(path: &str) -> Result[String, IoError] {
+pub fn read_to_string[P: AsRef[Path]](path: P) -> Result[String, IoError] {
+    let path: &str = path.as_ref().as_str()
     // SAFETY: ランタイムは成功時に malloc した len バイトの領域を返す。UTF-8 であることを前提とし、読み終えたら free する
     unsafe {
         let mut len = 0usize
@@ -25,7 +29,8 @@ pub fn read_to_string(path: &str) -> Result[String, IoError] {
     }
 }
 
-pub fn write(path: &str, data: &str) -> Result[(), IoError] {
+pub fn write[P: AsRef[Path]](path: P, data: &str) -> Result[(), IoError] {
+    let path: &str = path.as_ref().as_str()
     // SAFETY: path と data は有効なスライスで、ランタイムはそれぞれの長さだけを読む
     let r = unsafe { std.sys.tsr_write_file(path.as_ptr(), path.len(), data.as_ptr(), data.len()) }
     if r != 0 { return Err(IoError { path: String.from(path) }) }
@@ -33,7 +38,8 @@ pub fn write(path: &str, data: &str) -> Result[(), IoError] {
 }
 
 /// ファイル全体をバイト列として読む
-pub fn read(path: &str) -> Result[Vec[u8], IoError] {
+pub fn read[P: AsRef[Path]](path: P) -> Result[Vec[u8], IoError] {
+    let path: &str = path.as_ref().as_str()
     // SAFETY: ランタイムは成功時に malloc した len バイトの領域を返す。Vec にコピーしてから free する
     unsafe {
         let mut len = 0usize
@@ -47,7 +53,8 @@ pub fn read(path: &str) -> Result[Vec[u8], IoError] {
 }
 
 /// バイト列をファイルに書く（既存の内容は置き換える）
-pub fn write_bytes(path: &str, data: &[]u8) -> Result[(), IoError] {
+pub fn write_bytes[P: AsRef[Path]](path: P, data: &[]u8) -> Result[(), IoError] {
+    let path: &str = path.as_ref().as_str()
     // SAFETY: path と data は有効なスライスで、ランタイムはそれぞれの長さだけを読む
     let r = unsafe { std.sys.tsr_write_file(path.as_ptr(), path.len(), data.as_ptr(), data.len()) }
     if r != 0 { return Err(IoError { path: String.from(path) }) }
@@ -55,7 +62,8 @@ pub fn write_bytes(path: &str, data: &[]u8) -> Result[(), IoError] {
 }
 
 /// 所有者だけが読み書きできる権限（0600）でバイト列を書く
-pub fn write_private(path: &str, data: &[]u8) -> Result[(), IoError] {
+pub fn write_private[P: AsRef[Path]](path: P, data: &[]u8) -> Result[(), IoError] {
+    let path: &str = path.as_ref().as_str()
     // SAFETY: path と data は有効なスライスで、ランタイムはそれぞれの長さだけを読む
     let r = unsafe { std.sys.tsr_write_file_private(path.as_ptr(), path.len(), data.as_ptr(), data.len()) }
     if r != 0 { return Err(IoError { path: String.from(path) }) }
@@ -63,33 +71,39 @@ pub fn write_private(path: &str, data: &[]u8) -> Result[(), IoError] {
 }
 
 /// パスが存在するか
-pub fn exists(path: &str) -> bool {
+pub fn exists[P: AsRef[Path]](path: P) -> bool {
+    let path: &str = path.as_ref().as_str()
     // SAFETY: path は有効なスライスで、ランタイムは長さだけを読む
     unsafe { std.sys.tsr_path_kind(path.as_ptr(), path.len()) != 0 }
 }
 
 /// パスがディレクトリか
-pub fn is_dir(path: &str) -> bool {
+pub fn is_dir[P: AsRef[Path]](path: P) -> bool {
+    let path: &str = path.as_ref().as_str()
     // SAFETY: path は有効なスライスで、ランタイムは長さだけを読む
     unsafe { std.sys.tsr_path_kind(path.as_ptr(), path.len()) == 2 }
 }
 
 /// ディレクトリを親から順に作る（既にあれば何もしない）
-pub fn create_dir_all(path: &str) -> Result[(), IoError] {
+pub fn create_dir_all[P: AsRef[Path]](path: P) -> Result[(), IoError] {
+    let path: &str = path.as_ref().as_str()
     // SAFETY: path は有効なスライスで、ランタイムは長さだけを読む
     let r = unsafe { std.sys.tsr_create_dir_all(path.as_ptr(), path.len()) }
     if r != 0 { return Err(IoError { path: String.from(path) }) }
     Ok(())
 }
 
-pub fn remove_file(path: &str) -> Result[(), IoError] {
+pub fn remove_file[P: AsRef[Path]](path: P) -> Result[(), IoError] {
+    let path: &str = path.as_ref().as_str()
     // SAFETY: path は有効なスライスで、ランタイムは長さだけを読む
     let r = unsafe { std.sys.tsr_remove_file(path.as_ptr(), path.len()) }
     if r != 0 { return Err(IoError { path: String.from(path) }) }
     Ok(())
 }
 
-pub fn rename(from: &str, to: &str) -> Result[(), IoError] {
+pub fn rename[P: AsRef[Path], Q: AsRef[Path]](from: P, to: Q) -> Result[(), IoError] {
+    let from: &str = from.as_ref().as_str()
+    let to: &str = to.as_ref().as_str()
     // SAFETY: from と to は有効なスライスで、ランタイムはそれぞれの長さだけを読む
     let r = unsafe { std.sys.tsr_rename_file(from.as_ptr(), from.len(), to.as_ptr(), to.len()) }
     if r != 0 { return Err(IoError { path: String.from(from) }) }
@@ -106,7 +120,8 @@ pub struct DirEntry {
 fn cmp_entry(a: &DirEntry, b: &DirEntry) -> std.cmp.Ordering { a.name.cmp(&b.name) }
 
 /// ディレクトリの項目を名前順に返す（"." と ".." は含まない）
-pub fn read_dir(path: &str) -> Result[Vec[DirEntry], IoError] {
+pub fn read_dir[P: AsRef[Path]](path: P) -> Result[Vec[DirEntry], IoError] {
+    let path: &str = path.as_ref().as_str()
     let mut out = Vec.new()
     // SAFETY: ランタイムは成功時に malloc した len バイトの領域（種別＋名前＋NUL の並び）を返す。読み終えたら free する
     unsafe {
@@ -130,7 +145,8 @@ pub fn read_dir(path: &str) -> Result[Vec[DirEntry], IoError] {
 }
 
 /// ディレクトリを中身ごと削除する（存在しなければ何もしない）
-pub fn remove_dir_all(path: &str) -> Result[(), IoError] {
+pub fn remove_dir_all[P: AsRef[Path]](path: P) -> Result[(), IoError] {
+    let path: &str = path.as_ref().as_str()
     // SAFETY: path は有効なスライスで、ランタイムは長さだけを読む
     let r = unsafe { std.sys.tsr_remove_dir_all(path.as_ptr(), path.len()) }
     if r != 0 { return Err(IoError { path: String.from(path) }) }
@@ -158,14 +174,16 @@ pub struct File {
 
 impl File {
     /// 読込み用に開く
-    pub fn open(path: &str) -> Result[File, IoError] {
+    pub fn open[P: AsRef[Path]](path: P) -> Result[File, IoError] {
+        let path: &str = path.as_ref().as_str()
         // SAFETY: path は有効なスライスで、ランタイムは長さだけを読む
         let fd = unsafe { std.sys.tsr_file_open(path.as_ptr(), path.len(), 0) }
         if fd < 0 { return Err(IoError { path: String.from(path) }) }
         Ok(File { fd: fd, path: String.from(path) })
     }
     /// 読み書き用に開く（なければ所有者だけが読み書きできる権限で作る）
-    pub fn open_rw(path: &str) -> Result[File, IoError] {
+    pub fn open_rw[P: AsRef[Path]](path: P) -> Result[File, IoError] {
+        let path: &str = path.as_ref().as_str()
         // SAFETY: 同上
         let fd = unsafe { std.sys.tsr_file_open(path.as_ptr(), path.len(), 1) }
         if fd < 0 { return Err(IoError { path: String.from(path) }) }

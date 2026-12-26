@@ -305,6 +305,26 @@ pub struct AdtDef {
 }
 
 impl Tcx {
+    /// 大きさが実行時に決まる型（§4.9）：`str`・`[]T`・`dyn Trait` と、ただ1つのフィールドがそれらである構造体
+    /// （`struct Path { inner: str }`）。それへの参照・ポインタは長さ（メタデータ）を伴う太いポインタになる
+    pub fn is_unsized(&self, t: &Ty) -> bool {
+        if t.is_unsized() {
+            return true;
+        }
+        if let TyKind::Adt(d, s) = t.kind() {
+            if self.def(*d).kind != DefKind::Struct {
+                return false;
+            }
+            let a = self.adt(*d);
+            if a.is_enum || a.is_union || a.variants.len() != 1 || a.variants[0].fields.len() != 1 {
+                return false;
+            }
+            let ft = crate::ty::subst(&a.variants[0].fields[0].ty, s);
+            return ft.is_unsized();
+        }
+        false
+    }
+
     /// 型の識別子（§13.10a）：単相化した型（ライフタイムは消去）の正規の表記の 128 ビットの FNV-1a ハッシュ。
     /// 表記は定義の番号を含むので、名前が同じ別の型は別の値になる
     pub fn type_id_of(&self, t: &Ty) -> u128 {

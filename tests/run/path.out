@@ -1,0 +1,21 @@
+Some("libfoo.so.1") Some("libfoo.so") Some("1") Some("/usr/local/lib")
+/usr/local/lib/libfoo.so.1
+"src/main.tsr" false
+"src/main.rs"
+"/etc/hosts"
+[CurDir, Normal("a"), Normal("b"), ParentDir, Normal("c")]
+true
+Ok("b/c")
+false true
+["/x/y/z", "/x/y", "/x", "/"]
+"/home/u/img.png"
+"/" [true, true, true, false]
+Some(".bashrc") None
+None None Some("")
+None
+["/", "a", "b", "c.txt"]
+["a", "a/b", "a/y", "b/x"]
+a/z
+"usr/share/doc" 6
+true
+[exit 0]

@@ -1,0 +1,10 @@
+// expect: ok
+// §13.9.3：AsRef[Path] を受け取る関数には &str・String・&Path・PathBuf・&PathBuf を渡せる。&PathBuf は &Path に参照外しで変わる
+use std.path.{Path, PathBuf}
+fn depth[P: AsRef[Path]](p: P) -> usize { p.as_ref().components().count() }
+fn name_of(p: &Path) -> &str { p.file_name().unwrap_or("") }
+fn main() {
+    let owned = PathBuf.from("a/b/c.txt")
+    let n = depth("x") + depth(String.from("x/y")) + depth(Path.new("/")) + depth(&owned) + depth(owned.clone())
+    println("{} {}", n, name_of(&owned))
+}

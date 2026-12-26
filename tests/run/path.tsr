@@ -1,0 +1,41 @@
+// §13.9.3：std.path の Path・PathBuf（構成要素・親・ファイル名・拡張子・つなげる・比べる・ハッシュ）
+use std.path.{Path, PathBuf, Component}
+fn main() {
+    let p = Path.new("/usr/local/lib/libfoo.so.1")
+    println("{:?} {:?} {:?} {:?}", p.file_name(), p.file_stem(), p.extension(), p.parent())
+    println("{}", p.display())
+    let mut b = PathBuf.from("src")
+    b.push("main.tsr")
+    println("{:?} {}", b, b.is_absolute())
+    b.set_extension("rs")
+    println("{:?}", b)
+    println("{:?}", Path.new("a").join("b").join("/etc").join("hosts"))
+    let cs: Vec[Component] = Path.new("./a//b/../c/.").components().collect()
+    println("{:?}", cs)
+    println("{}", Path.new("a//b/") == Path.new("a/b"))
+    println("{:?}", Path.new("/a/b/c").strip_prefix("/a").map(|p| p.as_str()))
+    println("{} {}", Path.new("/a/bc").starts_with("/a/b"), Path.new("/a/b/c").ends_with("b/c"))
+    let anc: Vec[&str] = Path.new("/x/y/z").ancestors().map(|p| p.as_str()).collect()
+    println("{:?}", anc)
+    let mut q = PathBuf.from("/home/u/doc.tar.gz")
+    q.set_file_name("img.png")
+    println("{:?}", q)
+    let mut popped: Vec[bool] = Vec.new()
+    for _ in 0..4 { popped.push(q.pop()) }
+    println("{:?} {:?}", q, popped)
+    let hidden = Path.new("/h/.bashrc")
+    println("{:?} {:?}", hidden.file_stem(), hidden.extension())
+    println("{:?} {:?} {:?}", Path.new("a/..").file_name(), Path.new("/").parent(), Path.new("rel").parent())
+    println("{:?}", Path.new("").parent())
+    let parts: Vec[&str] = Path.new("/a/b/c.txt").iter().collect()
+    println("{:?}", parts)
+    let mut v = vec_of(["b/x", "a/y", "a", "a/b"])
+    v.sort()
+    println("{:?}", v)
+    println("{}", Path.new("a/b").with_extension("").with_file_name("z").display())
+    let built: PathBuf = ["usr", "share", "doc"].iter().copied().collect()
+    println("{:?} {}", built, takes_path(&built) + takes_path("x/y") + takes_path(String.from("/")))
+    println("{:?}", Path.new("/a/b").strip_prefix("/c").is_err())
+}
+fn vec_of(xs: [4]&str) -> Vec[PathBuf] { xs.iter().map(|s| PathBuf.from(*s)).collect() }
+fn takes_path[P: AsRef[Path]](p: P) -> usize { p.as_ref().components().count() }

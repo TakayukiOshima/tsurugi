@@ -1,0 +1,14 @@
+// expect: ok
+// §4.9：ただ1つのフィールドが str の構造体への参照は、&str と同じ太いポインタ
+struct Name { s: str }
+impl Name {
+    fn new(s: &str) -> &Name {
+        // SAFETY: Name は str だけを包む
+        unsafe { std.intrinsics.transmute[&str, &Name](s) }
+    }
+    fn get(&self) -> &str { &self.s }
+}
+fn main() {
+    let n = Name.new("tsurugi")
+    println("{} {}", n.get(), std.mem.size_of[&Name]())
+}
