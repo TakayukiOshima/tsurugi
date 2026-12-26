@@ -1,0 +1,10 @@
+// expect: error E2020
+// §8.10.1：Rc[T] → Rc[dyn Tr] には T: Tr が要る
+use std.rc.Rc
+trait Tr { fn v(&self) -> i32 }
+struct A {}
+fn main() {
+    let x = Rc.new(A {})
+    let r: Rc[dyn Tr] = x
+    println("{}", r.v())
+}

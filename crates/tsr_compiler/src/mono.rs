@@ -287,6 +287,21 @@ impl Tcx {
                         place = Place::local(r).deref();
                         t = inner;
                     }
+                    // Rc[dyn Fn…]・Arc[dyn Fn…]：中身への共有参照を通して呼ぶ（値で呼んだときは呼出し後に drop する）
+                    TyKind::Adt(d, s) if self.is_shared_ptr_adt(*d) => {
+                        let Some(GenericArg::Ty(inner)) = s.first() else { break };
+                        let inner = inner.clone();
+                        let ptr = place.field(0, Ty::new(TyKind::Ptr(Mutbl::Mut, inner.clone())));
+                        if last_ref.is_none() && self.may_need_drop(&t) {
+                            drop_after = Some(place.clone());
+                        }
+                        let r = b.locals.len() as Local;
+                        b.locals.push(LocalDecl { ty: Ty::mk_ref(Region::Erased, Mutbl::Not, inner.clone()), mutable: true, name: None, span, is_user: false });
+                        b.blocks[bi].stmts.push(Statement { kind: StmtKind::Assign(Place::local(r), Rvalue::Ref(BorrowKind::Shared, ptr.deref())), span });
+                        last_ref = Some(Place::local(r));
+                        place = Place::local(r).deref();
+                        t = inner;
+                    }
                     _ => break,
                 }
             }

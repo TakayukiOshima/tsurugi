@@ -5405,7 +5405,7 @@ pub struct Weak[T]
 **`impl[T] Arc[T]`**
 
 - `pub fn new(v: T) -> Arc[T]`
-- `fn inner(&self) -> &ArcInner[T]`
+- `fn inner(&self) -> &ArcHeader`
 - `pub fn strong_count(this: &Arc[T]) -> usize`
 - `pub fn weak_count(this: &Arc[T]) -> usize`
 - `pub fn downgrade(this: &Arc[T]) -> Weak[T]` — 弱参照を作る

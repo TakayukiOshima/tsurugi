@@ -326,6 +326,7 @@ fn main() {
 1. `clone()` で強参照の数を増やし、最後の強参照が drop されたときに中身を drop する。
 2. 中身へは共有参照でのみアクセスできる（`DerefMut` を実装しないため、`*r = v` や `r.push(…)` は E2059、§5.4.5）。共有したまま変更するには `Rc[RefCell[T]]`・`Rc[Cell[T]]` とする。
 3. `Rc.strong_count(&r)`・`Rc.weak_count(&r)`・`Rc.ptr_eq(&a, &b)`、他に参照がなければ中身を可変で得る `Rc.get_mut(&mut r)`（`Option`）、強参照が1つなら中身を取り出す `Rc.try_unwrap(r)`（`Result`）を持つ。
+4. `Rc[T]` は `Rc[dyn Trait]` に型強制できる（§8.10.2）。`Rc[dyn Fn…]` は呼べる（§8.10.6）。表現は中身へのポインタ1つ（`dyn` なら vtable との組）で、参照の数は同じ領域の中身の直前に置く。
 
 **条項 7.11.5（Weak）**：`std.rc.Weak[T]` は中身を生かさない弱参照である。
 
@@ -382,7 +383,7 @@ fn main() {
 2. スレッドの中でパニックすると、プロセス全体がパニックの終了コード（101）で終わる。
 3. このほか `sleep_ms(ms)`・`sleep_ns(ns)`・`yield_now()`・`available_parallelism()` を持つ。
 
-**条項 7.12.5（Arc）**：`std.sync.Arc[T]` は参照数をアトミックに数える `Rc`（§7.11.4）で、`T: Send + Share` なら `Send`・`Share` である。`Rc` と同じ操作（`clone`・`Deref`・`strong_count`・`weak_count`・`downgrade`・`ptr_eq`・`get_mut`・`try_unwrap`）と、弱参照 `std.sync.Weak[T]`（`upgrade`）を持つ。中身へは共有参照でのみアクセスでき、変更するには `Mutex`・アトミック型（`std.atomic`）と組み合わせる。
+**条項 7.12.5（Arc）**：`std.sync.Arc[T]` は参照数をアトミックに数える `Rc`（§7.11.4）で、`T: Send + Share` なら `Send`・`Share` である。`Rc` と同じ操作（`clone`・`Deref`・`strong_count`・`weak_count`・`downgrade`・`ptr_eq`・`get_mut`・`try_unwrap`）と、弱参照 `std.sync.Weak[T]`（`upgrade`）を持つ。中身へは共有参照でのみアクセスでき、変更するには `Mutex`・アトミック型（`std.atomic`）と組み合わせる。`Rc` と同じく `Arc[dyn Trait + Send + Share]` に型強制でき（§8.10.2）、スレッド間で共有するトレイトオブジェクトに使える。自動トレイトを書かない `Arc[dyn Trait]` は `Send` でない（E2020）。
 
 **条項 7.12.6（Mutex・Condvar）**：`std.sync.Mutex[T]` は中身への排他的なアクセスを与えるロックで、`T: Send` なら `Send`・`Share` である。
 

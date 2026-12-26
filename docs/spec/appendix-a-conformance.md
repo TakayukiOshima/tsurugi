@@ -124,6 +124,7 @@
 | §8.10.1・§8.10.2 | `dyn Tr + Send`・`+ Share`（自動トレイトの要求、減らす変換） | conformance/generics/dyn_send_ok、dyn_send_not_send、dyn_add_auto_trait、dyn_without_send_to_thread、ui/dyn_fn_errors |
 | §8.10.6 | `dyn Fn`・`dyn FnMut`・`dyn FnOnce`（呼出し・Box[dyn FnOnce] の消費・推論・ライフタイム） | run/dyn_fn、dyn_fn_threads、conformance/generics/dyn_fn_ok、dyn_fnonce_through_ref、dyn_fnmut_through_shared、dyn_fn_wrong_signature、dyn_fn_kind_too_weak、ui/dyn_fn_not_static、borrowck-reject/dyn_fn_captures_local、dyn_fn_ref_outlives |
 | §8.10.3 | 関連型の値を書く dyn（`Box[dyn Iterator[Item = T]]`・`&mut dyn Iterator`・`+ Send`・自作トレイトと上位トレイト・上位トレイトへの変換・既定の総称メソッドを dyn から呼ぶ、書き忘れ・値の不一致・知らない名前・dyn から呼べないメソッド・ジェネリックな関連型） | run/dyn_assoc_iterator、run/dyn_assoc_trait、generics/dyn_assoc_ok、generics/dyn_assoc_missing、generics/dyn_assoc_mismatch、generics/dyn_assoc_unknown、generics/dyn_method_unavailable、generics/dyn_not_object_safe_gat |
+| §8.10.2 | `Rc[T]`・`Arc[T]`・`Weak[T]` から `dyn Trait` への型強制・上位トレイトへの変換、`Rc[dyn Fn]`・`Arc[dyn Fn]` の呼出し、中身の drop と領域の解放 | run/rc_dyn、run/rc_dyn_fn、generics/rc_dyn_ok、generics/rc_dyn_fnmut_call、generics/rc_dyn_not_implemented、generics/arc_dyn_not_send、generics/rc_dyn_lifetime_escape |
 | §8.11 | トレイトの境界の充足、関連型の束縛からの推論 | conformance/generics/trait_bound_missing、generics/iterator_into_iterator、types/deref_pending_int、run/infer_range_item、generics/collect_needs_type、run/iter_adapters、generics/int_range_into_iter |
 | §9.2 | `?` と `From` の変換 | conformance/errors/try_conversion、run/errors_result |
 | §9.2 | `?` の時点で誤りの型が決まっていない `s.parse()?`（決まった後に From で変換する） | run/try_infer_err_type |

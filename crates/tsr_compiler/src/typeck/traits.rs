@@ -629,6 +629,18 @@ impl Tcx {
                 }
                 self.callable_sig(inf, env, &inner, depth + 1)
             }
+            // Rc[dyn Fn…]・Arc[dyn Fn…] は共有なので、Fn に限り呼べる
+            TyKind::Adt(d, s) if self.is_shared_ptr_adt(*d) => {
+                let Some(GenericArg::Ty(inner)) = s.first() else { return None };
+                let inner = inf.shallow(inner);
+                if !matches!(inner.kind(), TyKind::Dyn(..)) {
+                    return None;
+                }
+                match self.callable_sig(inf, env, &inner, depth + 1)? {
+                    (i, o, ClosureKind::Fn) => Some((i, o, ClosureKind::Fn)),
+                    _ => None,
+                }
+            }
             TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) => {
                 // 境界のうち最も制約の緩い呼出し方（Fn → FnMut → FnOnce の順）。不透明な型は自身の境界（§8.13）
                 let mut preds = env.preds.clone();
