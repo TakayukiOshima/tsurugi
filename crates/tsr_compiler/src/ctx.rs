@@ -260,6 +260,9 @@ pub struct FnSig {
     pub must_use: bool,
     /// パニックの位置として呼出し元の位置を報告する（隠れ引数で受け取る）
     pub track_caller: bool,
+    /// 呼出し元の位置を隠れ引数で受け取る（呼出し規約）。track_caller の関数と、実装のどれかが @track_caller の
+    /// トレイトのメソッドとそのすべての実装（トレイトのメソッドとして呼ぶ側が実装を知らなくても引数をそろえる）
+    pub loc_param: bool,
     /// 引数の型注釈の位置（self を含む。診断で宣言を指すのに使う）
     pub input_spans: Vec<Span>,
     /// 戻り値の型注釈の位置
@@ -445,6 +448,8 @@ pub struct Tcx {
     pub generics: HashMap<DefId, Generics>,
     pub predicates: HashMap<DefId, Vec<Predicate>>,
     pub fn_sigs: HashMap<DefId, FnSig>,
+    /// 宣言には @track_caller がないが、実装のどれかに付いているトレイトのメソッド（FnSig.loc_param）
+    pub loc_trait_methods: std::collections::HashSet<DefId>,
     /// 戻り値の位置の `impl Trait`：(関数, 番号) → 境界（§8.13）
     pub opaques: HashMap<(DefId, u32), OpaqueDef>,
     /// トレイトの関連型の境界 `type IntoIter: Iterator[Item = Self.Item]`：関連型 → 述語
@@ -506,6 +511,7 @@ impl Tcx {
             generics: HashMap::new(),
             predicates: HashMap::new(),
             fn_sigs: HashMap::new(),
+            loc_trait_methods: Default::default(),
             opaques: HashMap::new(),
             assoc_bounds: HashMap::new(),
             adts: HashMap::new(),

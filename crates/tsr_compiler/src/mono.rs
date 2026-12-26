@@ -14,6 +14,9 @@ pub enum InstKind {
     Intrinsic(DefId),
     /// `dyn Fn…` の vtable の呼出し口：(具体型, dyn 型)。dynobj.rs の fn_shim_body が本体を作る
     FnShim(Ty, Ty),
+    /// 呼出し元の位置を受け取る関数（@track_caller）を関数ポインタにしたときの入口：
+    /// 同じ引数を受け取り、関数自身の定義の位置を渡して呼ぶ（substs は呼ぶ関数の型引数）
+    LocShim(DefId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -112,6 +115,61 @@ impl Tcx {
         Instance::item(d, substs)
     }
 
+    /// 関数項目を関数ポインタにするときの実体。呼出し元の位置を受け取る関数なら、位置を補う入口（LocShim）
+    pub fn reify_instance(&self, d: DefId, substs: &Substs) -> Instance {
+        let i = self.resolve_instance(d, substs);
+        if let InstKind::Item(dd) = &i.kind {
+            if self.fn_sigs.get(dd).map(|s| s.loc_param).unwrap_or(false) {
+                return Instance { kind: InstKind::LocShim(*dd), substs: i.substs.clone() };
+            }
+        }
+        i
+    }
+
+    /// LocShim の本体：引数をそのまま渡し、最後に関数の定義の位置を加えて d を呼ぶ
+    fn loc_shim_body(&self, d: DefId, substs: &Substs) -> Body {
+        let sig = self.fn_sig(d);
+        let span = self.def(d).span;
+        let conc = |t: &Ty| self.normalize_concrete(&erase_regions(&subst(t, substs)));
+        let decl = |ty: Ty| LocalDecl { ty, mutable: true, name: None, span, is_user: false };
+        let mut locals = vec![decl(conc(&sig.output))];
+        for t in &sig.inputs {
+            locals.push(decl(conc(t)));
+        }
+        let n = sig.inputs.len();
+        let mut args: Vec<Operand> = (1..=n).map(|i| Operand::Move(Place::local(i as Local))).collect();
+        args.push(Operand::Const(Constant { kind: ConstKind::Loc(span), ty: Ty::str_ref() }));
+        let fty = Ty::new(TyKind::FnDef(d, substs.clone()));
+        let blocks = vec![
+            BlockData {
+                stmts: vec![],
+                term: Some(Terminator { kind: TermKind::Call { func: Operand::Const(Constant { kind: ConstKind::FnDef(d, substs.clone()), ty: fty }), args, dest: Place::local(0), target: Some(1) }, span }),
+                is_unsafe: false,
+            },
+            BlockData { stmts: vec![], term: Some(Terminator { kind: TermKind::Return, span }), is_unsafe: false },
+        ];
+        Body { owner: d, locals, blocks, arg_count: n, span, kind: BodyKind::Fn, elaborated: true, caller_loc: None }
+    }
+
+    /// 呼出し元の位置を受け取る関数を、位置の引数なしで呼んでいる呼出しに、位置を補う（処理系が作る本体用）
+    fn add_missing_locs(&self, b: &mut Body) {
+        let caller_loc = b.caller_loc;
+        for blk in b.blocks.iter_mut() {
+            let Some(term) = blk.term.as_mut() else { continue };
+            let span = term.span;
+            if let TermKind::Call { func: Operand::Const(Constant { kind: ConstKind::FnDef(d, _), .. }), args, .. } = &mut term.kind {
+                let Some(sig) = self.fn_sigs.get(d) else { continue };
+                if sig.loc_param && args.len() == sig.inputs.len() {
+                    args.push(match caller_loc {
+                        Some(l) => Operand::Copy(Place::local(l)),
+                        None if span.is_dummy() => Operand::Const(Constant { kind: ConstKind::Loc(self.def(*d).span), ty: Ty::str_ref() }),
+                        None => Operand::Const(Constant { kind: ConstKind::Loc(span), ty: Ty::str_ref() }),
+                    });
+                }
+            }
+        }
+    }
+
     /// 単相化した本体。クロージャ・Fn 境界を持つ値の呼出しは、具体的な型に応じた呼出しに置き換える
     pub fn instance_mir(&self, inst: &Instance) -> Option<Rc<Body>> {
         let raw = match &inst.kind {
@@ -121,11 +179,14 @@ impl Tcx {
                 if let Some(b) = self.mono_bodies.borrow().get(inst) {
                     return Some(b.clone());
                 }
-                let raw = Rc::new(self.fn_shim_body(c, dt));
+                let mut shim = self.fn_shim_body(c, dt);
+                self.add_missing_locs(&mut shim);
+                let raw = Rc::new(shim);
                 let b = self.mono_body(&raw, &empty_substs());
                 self.mono_bodies.borrow_mut().insert(inst.clone(), b.clone());
                 return Some(b);
             }
+            InstKind::LocShim(d) => return Some(Rc::new(self.loc_shim_body(*d, &inst.substs))),
             _ => None,
         }?;
         if let Some(b) = self.mono_bodies.borrow().get(inst) {
@@ -364,6 +425,16 @@ impl Tcx {
                 _ => continue,
             };
             new_args.extend(args.iter().cloned());
+            // 呼出し元の位置を受け取る関数（@track_caller）を Fn の値として呼ぶ：この呼出しの位置を渡す
+            // （この本体自身が位置を受け取っていれば、それを引き継ぐ）
+            if let TyKind::FnDef(d, _) = t.kind() {
+                if self.fn_sigs.get(d).map(|s| s.loc_param).unwrap_or(false) {
+                    new_args.push(match b.caller_loc {
+                        Some(l) => Operand::Copy(Place::local(l)),
+                        None => Operand::Const(Constant { kind: ConstKind::Loc(span), ty: Ty::str_ref() }),
+                    });
+                }
+            }
             let mut new_target = *target;
             if let (Some(p), Some(tgt)) = (drop_after, target) {
                 let nb = b.blocks.len() as BB;
@@ -413,6 +484,14 @@ impl Tcx {
                     h2 = h2.wrapping_mul(0x100000001b3);
                 }
                 format!("_Tfnshim$h{:x}", h2)
+            }
+            InstKind::LocShim(d) => {
+                let mut h2 = h ^ (d.0 as u64);
+                for b in self.def_path(*d).bytes() {
+                    h2 ^= b as u64;
+                    h2 = h2.wrapping_mul(0x100000001b3);
+                }
+                format!("_Tlocshim$h{:x}", h2)
             }
         }
     }
@@ -527,6 +606,13 @@ pub fn collect(tcx: &Tcx, roots: Vec<Instance>) -> MonoItems {
                     for o in ops {
                         if let Operand::Const(c) = o {
                             visit_const(c, &mut queue, &mut seen);
+                        }
+                    }
+                    // 関数ポインタへの変換：位置を補う入口が必要になることがある
+                    if let Rvalue::Cast(CastKind::ReifyFnPtr, Operand::Const(Constant { kind: ConstKind::FnDef(d, cs), .. }), _) = rv {
+                        let i = tcx.reify_instance(*d, &subst_substs(cs, &s));
+                        if seen.insert(i.clone()) {
+                            queue.push_back(i);
                         }
                     }
                     // トレイトオブジェクトへの変換：vtable のメソッドが必要になる

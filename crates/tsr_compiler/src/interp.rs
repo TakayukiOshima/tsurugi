@@ -423,6 +423,7 @@ impl<'a> Interp<'a> {
             InstKind::Closure(d, _) => format!("{}::{{closure}}", self.tcx.def_path(*d)),
             InstKind::DropGlue(t) => format!("drop<{}>", self.tcx.ty_str(t)),
             InstKind::FnShim(c, d) => format!("<{} as {}>::call", self.tcx.ty_str(c), self.tcx.ty_str(d)),
+            InstKind::LocShim(d) => format!("{}::{{reify shim}}", self.tcx.def_path(*d)),
         }
     }
 
@@ -1180,7 +1181,7 @@ impl<'a> Interp<'a> {
             }
             CastKind::ReifyFnPtr => {
                 if let TyKind::FnDef(d, s) = from.kind() {
-                    let inst = self.tcx.resolve_instance(*d, s);
+                    let inst = self.tcx.reify_instance(*d, s);
                     let p = self.fn_ptr(inst);
                     let mut b = Bytes::zeroed(8);
                     b.set_ptr(0, p);

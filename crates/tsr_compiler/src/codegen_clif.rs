@@ -1662,7 +1662,7 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
             }
             CastKind::ReifyFnPtr => {
                 if let TyKind::FnDef(d, s) = from.kind() {
-                    let inst = self.tcx().resolve_instance(*d, s);
+                    let inst = self.tcx().reify_instance(*d, s);
                     let f = self.g.inst_func(&inst);
                     let fr = self.fref(f);
                     let a = self.b.ins().func_addr(types::I64, fr);

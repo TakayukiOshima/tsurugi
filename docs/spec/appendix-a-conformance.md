@@ -133,6 +133,7 @@
 | §9.2 | `?` で Display を実装するエラーを std.error.Error に変換する（列挙型・構造体・型引数 `E: Display`・クロージャ・`map_err(Error.from_display)`、From を優先、Display も From もない誤り） | run/try_display_to_error、errors/try_display_to_error_ok、errors/try_no_display_to_error |
 | §9.3 | 未使用の Result | conformance/errors/unused_result、let_underscore_ok |
 | §9.5 | パニックとフック | run/panic_hook |
+| §9.5 | 実装のメソッドだけに付けた `@track_caller`（静的・総称・dyn・演算子の呼出し、付けていない実装は自分の位置）、Fn の値・関数ポインタ・`dyn Fn` として呼ぶ `@track_caller` の関数、Drop では効かないこと | run/track_caller_impl、run/track_caller_impl_panic、run/track_caller_untracked_impl_panic、run/track_caller_fn_ptr_panic、items/track_caller_impl_only_ok |
 | §10.2・§10.6 | コンパイル時評価・型の情報 | run/comptime_meta |
 | §10.3 | サンドボックス | conformance/comptime/no_io、runtime_local、step_limit、panic_at_compile_time |
 | §10.5 | 値引数 | run/comptime_params |

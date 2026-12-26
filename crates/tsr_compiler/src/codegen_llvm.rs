@@ -1597,7 +1597,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
             }
             CastKind::ReifyFnPtr => {
                 if let TyKind::FnDef(d, s) = from.kind() {
-                    let inst = self.tcx().resolve_instance(*d, s);
+                    let inst = self.tcx().reify_instance(*d, s);
                     let sym = self.g.fn_sym(&inst);
                     self.store(Prim::Ptr, &sym, &dst.ptr);
                 }
