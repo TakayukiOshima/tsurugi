@@ -1502,6 +1502,10 @@ impl<'a> Interp<'a> {
 
     fn extern_call(&mut self, d: DefId, args: &[Bytes], span: Span) -> R<Bytes> {
         let name = self.tcx.def(d).name.clone();
+        // libm の関数は副作用がないので、コンパイル時にも評価できる
+        if let Some(v) = libm_call(name.as_str(), args) {
+            return Ok(Bytes::from_u128(v.to_bits() as u128, 8));
+        }
         let allowed_comptime = matches!(name.as_str(), "malloc" | "realloc" | "free" | "tsr_fmt_f64" | "tsr_fmt_f64_spec" | "tsr_parse_f64" | "tsr_parse_f32" | "tsr_alloc_failed");
         if self.mode == Mode::Comptime && !allowed_comptime {
             return self.err(format!("`{}` performs I/O and cannot run at compile time", name), span);
@@ -2074,4 +2078,120 @@ fn fmt_f64_spec(v: f64, mode: u64, prec: u64) -> String {
         (false, _) => format!("{:.*e}", prec, v),
     };
     if mode == 2 { s.replace('e', "E") } else { s }
+}
+
+mod libm {
+    extern "C" {
+        pub fn exp(x: f64) -> f64;
+        pub fn log(x: f64) -> f64;
+        pub fn sin(x: f64) -> f64;
+        pub fn cos(x: f64) -> f64;
+        pub fn tan(x: f64) -> f64;
+        pub fn asin(x: f64) -> f64;
+        pub fn acos(x: f64) -> f64;
+        pub fn atan(x: f64) -> f64;
+        pub fn sinh(x: f64) -> f64;
+        pub fn cosh(x: f64) -> f64;
+        pub fn tanh(x: f64) -> f64;
+        pub fn asinh(x: f64) -> f64;
+        pub fn acosh(x: f64) -> f64;
+        pub fn atanh(x: f64) -> f64;
+        pub fn log2(x: f64) -> f64;
+        pub fn log10(x: f64) -> f64;
+        pub fn cbrt(x: f64) -> f64;
+        pub fn exp2(x: f64) -> f64;
+        pub fn expm1(x: f64) -> f64;
+        pub fn log1p(x: f64) -> f64;
+        pub fn pow(x: f64, y: f64) -> f64;
+        pub fn atan2(y: f64, x: f64) -> f64;
+        pub fn hypot(x: f64, y: f64) -> f64;
+        pub fn fma(x: f64, y: f64, z: f64) -> f64;
+    }
+}
+
+extern "C" {
+    fn dlopen(file: *const std::ffi::c_char, mode: i32) -> *mut std::ffi::c_void;
+    fn dlsym(handle: *mut std::ffi::c_void, name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+}
+
+/// ネイティブのプログラムがリンクする libm（libm.so.6）の関数。処理系自身にリンクされた同名の関数
+/// （Rust の compiler-builtins のものなど）は結果が最後の桁で異なることがあるため、共有ライブラリから直接引く
+fn system_libm(name: &str) -> Option<usize> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static HANDLE: OnceLock<usize> = OnceLock::new();
+    static SYMS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    // SAFETY: dlopen・dlsym には NUL 終端の文字列を渡す。得たハンドルは閉じずに使い続ける
+    let h = *HANDLE.get_or_init(|| unsafe { dlopen(c"libm.so.6".as_ptr(), 2) as usize });
+    if h == 0 {
+        return None;
+    }
+    let mut syms = SYMS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    if let Some(&p) = syms.get(name) {
+        return (p != 0).then_some(p);
+    }
+    let cname = std::ffi::CString::new(name).ok()?;
+    // SAFETY: h は dlopen が返した有効なハンドル
+    let p = unsafe { dlsym(h as *mut std::ffi::c_void, cname.as_ptr()) as usize };
+    syms.insert(name.to_string(), p);
+    (p != 0).then_some(p)
+}
+
+/// libm の関数（std.sys で宣言したもの）を、ネイティブのプログラムと同じ libm で評価する。libm の関数でなければ None
+fn libm_call(name: &str, args: &[Bytes]) -> Option<f64> {
+    const LIBM: [&str; 24] = ["exp", "log", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "log2", "log10", "cbrt", "exp2", "expm1", "log1p", "pow", "atan2", "hypot", "fma"];
+    if !LIBM.contains(&name) {
+        return None;
+    }
+    let f = |i: usize| f64::from_bits(args[i].to_u128() as u64);
+    if let Some(p) = system_libm(name) {
+        // SAFETY: p は libm の同名の関数で、std.sys の宣言どおり f64 を 1〜3 個受け取って f64 を返す。メモリに触れない
+        unsafe {
+            match name {
+                "pow" | "atan2" | "hypot" => {
+                    let g: extern "C" fn(f64, f64) -> f64 = std::mem::transmute(p);
+                    return Some(g(f(0), f(1)));
+                }
+                "fma" => {
+                    let g: extern "C" fn(f64, f64, f64) -> f64 = std::mem::transmute(p);
+                    return Some(g(f(0), f(1), f(2)));
+                }
+                "exp" | "log" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "log2" | "log10" | "cbrt" | "exp2" | "expm1" | "log1p" => {
+                    let g: extern "C" fn(f64) -> f64 = std::mem::transmute(p);
+                    return Some(g(f(0)));
+                }
+                _ => return None,
+            }
+        }
+    }
+    // SAFETY: libm の関数は任意の f64 を受け付け、メモリに触れない
+    Some(unsafe {
+        match name {
+            "exp" => libm::exp(f(0)),
+            "log" => libm::log(f(0)),
+            "sin" => libm::sin(f(0)),
+            "cos" => libm::cos(f(0)),
+            "tan" => libm::tan(f(0)),
+            "asin" => libm::asin(f(0)),
+            "acos" => libm::acos(f(0)),
+            "atan" => libm::atan(f(0)),
+            "sinh" => libm::sinh(f(0)),
+            "cosh" => libm::cosh(f(0)),
+            "tanh" => libm::tanh(f(0)),
+            "asinh" => libm::asinh(f(0)),
+            "acosh" => libm::acosh(f(0)),
+            "atanh" => libm::atanh(f(0)),
+            "log2" => libm::log2(f(0)),
+            "log10" => libm::log10(f(0)),
+            "cbrt" => libm::cbrt(f(0)),
+            "exp2" => libm::exp2(f(0)),
+            "expm1" => libm::expm1(f(0)),
+            "log1p" => libm::log1p(f(0)),
+            "pow" => libm::pow(f(0), f(1)),
+            "atan2" => libm::atan2(f(0), f(1)),
+            "hypot" => libm::hypot(f(0), f(1)),
+            "fma" => libm::fma(f(0), f(1), f(2)),
+            _ => return None,
+        }
+    })
 }

@@ -4701,6 +4701,15 @@ impl f64 {
     pub const MIN: f64 = -1.7976931348623157e308
     /// 1.0 と次に大きい値の差
     pub const EPSILON: f64 = 2.220446049250313e-16
+    /// 円周率 π
+    pub const PI: f64 = 3.141592653589793
+    /// 2π
+    pub const TAU: f64 = 6.283185307179586
+    /// ネイピア数 e
+    pub const E: f64 = 2.718281828459045
+    pub const SQRT_2: f64 = 1.4142135623730951
+    pub const LN_2: f64 = 0.6931471805599453
+    pub const LN_10: f64 = 2.302585092994046
     pub fn abs(self) -> f64 { if self < 0.0 { -self } else { self } }
     /// 小さいほう（片方が NaN ならもう片方）
     pub fn min(self, other: f64) -> f64 { if self.is_nan() || other < self { other } else { self } }
@@ -4749,6 +4758,66 @@ impl f64 {
     pub fn tanh(self) -> f64 { std.math.tanh(self as f64) as f64 }
     /// self の e 乗
     pub fn powf(self, e: f64) -> f64 { std.math.pow(self as f64, e as f64) as f64 }
+    /// 正接
+    pub fn tan(self) -> f64 { std.math.tan(self as f64) as f64 }
+    /// 逆正弦（|self| > 1 なら NaN）
+    pub fn asin(self) -> f64 { std.math.asin(self as f64) as f64 }
+    /// 逆余弦（|self| > 1 なら NaN）
+    pub fn acos(self) -> f64 { std.math.acos(self as f64) as f64 }
+    /// 逆正接
+    pub fn atan(self) -> f64 { std.math.atan(self as f64) as f64 }
+    /// 双曲線正弦
+    pub fn sinh(self) -> f64 { std.math.sinh(self as f64) as f64 }
+    /// 双曲線余弦
+    pub fn cosh(self) -> f64 { std.math.cosh(self as f64) as f64 }
+    /// 逆双曲線正弦
+    pub fn asinh(self) -> f64 { std.math.asinh(self as f64) as f64 }
+    /// 逆双曲線余弦
+    pub fn acosh(self) -> f64 { std.math.acosh(self as f64) as f64 }
+    /// 逆双曲線正接
+    pub fn atanh(self) -> f64 { std.math.atanh(self as f64) as f64 }
+    /// 2 を底とする対数
+    pub fn log2(self) -> f64 { std.math.log2(self as f64) as f64 }
+    /// 10 を底とする対数
+    pub fn log10(self) -> f64 { std.math.log10(self as f64) as f64 }
+    /// 立方根
+    pub fn cbrt(self) -> f64 { std.math.cbrt(self as f64) as f64 }
+    /// 2 の self 乗
+    pub fn exp2(self) -> f64 { std.math.exp2(self as f64) as f64 }
+    /// e の self 乗 - 1（self が 0 に近くても精度を失わない）
+    pub fn exp_m1(self) -> f64 { std.math.expm1(self as f64) as f64 }
+    /// ln(1 + self)（self が 0 に近くても精度を失わない）
+    pub fn ln_1p(self) -> f64 { std.math.log1p(self as f64) as f64 }
+    /// (sin, cos) の組
+    pub fn sin_cos(self) -> (f64, f64) { (self.sin(), self.cos()) }
+    /// 点 (other, self) の偏角（self が y、other が x。(-π, π]）
+    pub fn atan2(self, other: f64) -> f64 { std.math.atan2(self as f64, other as f64) as f64 }
+    /// sqrt(self² + other²)（途中で桁あふれしない）
+    pub fn hypot(self, other: f64) -> f64 { std.math.hypot(self as f64, other as f64) as f64 }
+    /// base を底とする対数
+    pub fn log(self, base: f64) -> f64 { (std.math.ln(self as f64) / std.math.ln(base as f64)) as f64 }
+    /// self * a + b を1回の丸めで計算する
+    pub fn mul_add(self, a: f64, b: f64) -> f64 { std.math.fma(self as f64, a as f64, b as f64) as f64 }
+    /// 小数部分（self - self.trunc()。符号は self と同じ）
+    pub fn fract(self) -> f64 { self - self.trunc() }
+    /// 逆数 1 / self
+    pub fn recip(self) -> f64 { 1.0 / self }
+    /// ラジアンを度に変換する
+    pub fn to_degrees(self) -> f64 { (self as f64 * (180.0 / std.math.PI)) as f64 }
+    /// 度をラジアンに変換する
+    pub fn to_radians(self) -> f64 { (self as f64 * (std.math.PI / 180.0)) as f64 }
+    /// 絶対値が self、符号が sign と同じ値
+    pub fn copysign(self, sign: f64) -> f64 { if self.is_sign_negative() == sign.is_sign_negative() { self } else { -self } }
+    /// ユークリッド除算の商（剰余が 0 以上になるように切り捨てる）
+    pub fn div_euclid(self, rhs: f64) -> f64 {
+        let q = (self / rhs).trunc()
+        if self % rhs < 0.0 { if rhs > 0.0 { q - 1.0 } else { q + 1.0 } } else { q }
+    }
+    /// ユークリッド除算の剰余（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: f64) -> f64 {
+        let r = self % rhs
+        if r < 0.0 { r + rhs.abs() } else { r }
+    }
     /// 整数乗（繰り返し二乗法。n が負なら逆数）
     pub fn powi(self, n: i32) -> f64 {
         let mut base = self
@@ -4831,6 +4900,15 @@ impl f32 {
     pub const MIN: f32 = -3.4028235e38
     /// 1.0 と次に大きい値の差
     pub const EPSILON: f32 = 1.1920929e-7
+    /// 円周率 π
+    pub const PI: f32 = 3.141592653589793
+    /// 2π
+    pub const TAU: f32 = 6.283185307179586
+    /// ネイピア数 e
+    pub const E: f32 = 2.718281828459045
+    pub const SQRT_2: f32 = 1.4142135623730951
+    pub const LN_2: f32 = 0.6931471805599453
+    pub const LN_10: f32 = 2.302585092994046
     pub fn abs(self) -> f32 { if self < 0.0 { -self } else { self } }
     /// 小さいほう（片方が NaN ならもう片方）
     pub fn min(self, other: f32) -> f32 { if self.is_nan() || other < self { other } else { self } }
@@ -4879,6 +4957,66 @@ impl f32 {
     pub fn tanh(self) -> f32 { std.math.tanh(self as f64) as f32 }
     /// self の e 乗
     pub fn powf(self, e: f32) -> f32 { std.math.pow(self as f64, e as f64) as f32 }
+    /// 正接
+    pub fn tan(self) -> f32 { std.math.tan(self as f64) as f32 }
+    /// 逆正弦（|self| > 1 なら NaN）
+    pub fn asin(self) -> f32 { std.math.asin(self as f64) as f32 }
+    /// 逆余弦（|self| > 1 なら NaN）
+    pub fn acos(self) -> f32 { std.math.acos(self as f64) as f32 }
+    /// 逆正接
+    pub fn atan(self) -> f32 { std.math.atan(self as f64) as f32 }
+    /// 双曲線正弦
+    pub fn sinh(self) -> f32 { std.math.sinh(self as f64) as f32 }
+    /// 双曲線余弦
+    pub fn cosh(self) -> f32 { std.math.cosh(self as f64) as f32 }
+    /// 逆双曲線正弦
+    pub fn asinh(self) -> f32 { std.math.asinh(self as f64) as f32 }
+    /// 逆双曲線余弦
+    pub fn acosh(self) -> f32 { std.math.acosh(self as f64) as f32 }
+    /// 逆双曲線正接
+    pub fn atanh(self) -> f32 { std.math.atanh(self as f64) as f32 }
+    /// 2 を底とする対数
+    pub fn log2(self) -> f32 { std.math.log2(self as f64) as f32 }
+    /// 10 を底とする対数
+    pub fn log10(self) -> f32 { std.math.log10(self as f64) as f32 }
+    /// 立方根
+    pub fn cbrt(self) -> f32 { std.math.cbrt(self as f64) as f32 }
+    /// 2 の self 乗
+    pub fn exp2(self) -> f32 { std.math.exp2(self as f64) as f32 }
+    /// e の self 乗 - 1（self が 0 に近くても精度を失わない）
+    pub fn exp_m1(self) -> f32 { std.math.expm1(self as f64) as f32 }
+    /// ln(1 + self)（self が 0 に近くても精度を失わない）
+    pub fn ln_1p(self) -> f32 { std.math.log1p(self as f64) as f32 }
+    /// (sin, cos) の組
+    pub fn sin_cos(self) -> (f32, f32) { (self.sin(), self.cos()) }
+    /// 点 (other, self) の偏角（self が y、other が x。(-π, π]）
+    pub fn atan2(self, other: f32) -> f32 { std.math.atan2(self as f64, other as f64) as f32 }
+    /// sqrt(self² + other²)（途中で桁あふれしない）
+    pub fn hypot(self, other: f32) -> f32 { std.math.hypot(self as f64, other as f64) as f32 }
+    /// base を底とする対数
+    pub fn log(self, base: f32) -> f32 { (std.math.ln(self as f64) / std.math.ln(base as f64)) as f32 }
+    /// self * a + b を1回の丸めで計算する
+    pub fn mul_add(self, a: f32, b: f32) -> f32 { std.math.fma(self as f64, a as f64, b as f64) as f32 }
+    /// 小数部分（self - self.trunc()。符号は self と同じ）
+    pub fn fract(self) -> f32 { self - self.trunc() }
+    /// 逆数 1 / self
+    pub fn recip(self) -> f32 { 1.0 / self }
+    /// ラジアンを度に変換する
+    pub fn to_degrees(self) -> f32 { (self as f64 * (180.0 / std.math.PI)) as f32 }
+    /// 度をラジアンに変換する
+    pub fn to_radians(self) -> f32 { (self as f64 * (std.math.PI / 180.0)) as f32 }
+    /// 絶対値が self、符号が sign と同じ値
+    pub fn copysign(self, sign: f32) -> f32 { if self.is_sign_negative() == sign.is_sign_negative() { self } else { -self } }
+    /// ユークリッド除算の商（剰余が 0 以上になるように切り捨てる）
+    pub fn div_euclid(self, rhs: f32) -> f32 {
+        let q = (self / rhs).trunc()
+        if self % rhs < 0.0 { if rhs > 0.0 { q - 1.0 } else { q + 1.0 } } else { q }
+    }
+    /// ユークリッド除算の剰余（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: f32) -> f32 {
+        let r = self % rhs
+        if r < 0.0 { r + rhs.abs() } else { r }
+    }
     /// 整数乗（繰り返し二乗法。n が負なら逆数）
     pub fn powi(self, n: i32) -> f32 {
         let mut base = self

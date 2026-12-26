@@ -62,6 +62,24 @@ extern "C" {
     pub fn cos(x: f64) -> f64
     pub fn tanh(x: f64) -> f64
     pub fn pow(x: f64, y: f64) -> f64
+    pub fn tan(x: f64) -> f64
+    pub fn asin(x: f64) -> f64
+    pub fn acos(x: f64) -> f64
+    pub fn atan(x: f64) -> f64
+    pub fn sinh(x: f64) -> f64
+    pub fn cosh(x: f64) -> f64
+    pub fn asinh(x: f64) -> f64
+    pub fn acosh(x: f64) -> f64
+    pub fn atanh(x: f64) -> f64
+    pub fn log2(x: f64) -> f64
+    pub fn log10(x: f64) -> f64
+    pub fn cbrt(x: f64) -> f64
+    pub fn exp2(x: f64) -> f64
+    pub fn expm1(x: f64) -> f64
+    pub fn log1p(x: f64) -> f64
+    pub fn atan2(y: f64, x: f64) -> f64
+    pub fn hypot(y: f64, x: f64) -> f64
+    pub fn fma(x: f64, y: f64, z: f64) -> f64
     pub fn tsr_read_dir(path: *const u8, path_len: usize, out_len: *mut usize) -> *mut u8
     pub fn tsr_remove_dir_all(path: *const u8, path_len: usize) -> i32
     pub fn tsr_getcwd(out_len: *mut usize) -> *mut u8

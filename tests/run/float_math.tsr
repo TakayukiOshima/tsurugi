@@ -1,0 +1,26 @@
+// §4.3 条項 8〜10：浮動小数点の数学関数・定数（3 つの実行方式で同じ libm の結果になる。const の初期化式でも使える）
+use std.math
+const HALF_PI: f64 = f64.PI / 2.0
+const S3: f64 = 2.0f64.sin()
+fn p(name: &str, v: f64) { println("{:<10} {:.12}", name, v) }
+fn main() {
+    let x = 0.5f64
+    p("tan", x.tan()); p("asin", x.asin()); p("acos", x.acos()); p("atan", x.atan())
+    p("atan2", 1.0f64.atan2(-1.0)); p("sinh", x.sinh()); p("cosh", x.cosh()); p("tanh", x.tanh())
+    p("asinh", x.asinh()); p("acosh", 2.0f64.acosh()); p("atanh", x.atanh())
+    p("log2", 8.0f64.log2()); p("log10", 1000.0f64.log10()); p("log3", 81.0f64.log(3.0))
+    p("hypot", 3.0f64.hypot(4.0)); p("cbrt", (-27.0f64).cbrt()); p("exp2", 10.0f64.exp2())
+    p("exp_m1", 1e-10f64.exp_m1()); p("ln_1p", 1e-10f64.ln_1p())
+    p("fract", (-3.75f64).fract()); p("recip", 4.0f64.recip())
+    p("deg", f64.PI.to_degrees()); p("rad", 180.0f64.to_radians())
+    p("mul_add", 2.0f64.mul_add(3.0, 4.0)); p("copysign", 3.0f64.copysign(-0.0))
+    p("rem_euc", (-7.0f64).rem_euclid(3.0)); p("div_euc", (-7.0f64).div_euclid(3.0))
+    p("div_euc2", 7.0f64.div_euclid(-3.0)); p("rem_euc2", 7.0f64.rem_euclid(-3.0))
+    let (s, c) = 1.0f64.sin_cos()
+    p("sin_cos", s + c); p("half_pi", HALF_PI); p("s3", S3)
+    p("sin", x.sin()); p("exp", x.exp()); p("powf", x.powf(2.5)); p("ln", x.ln())
+    p("consts", math.TAU + math.SQRT_2 + math.LN_2 + math.LN_10 + math.FRAC_PI_2 + math.LOG2_E)
+    let y = 0.5f32
+    println("{} {} {} {} {}", y.tan(), y.atan2(2.0), f32.PI, 2.0f32.log10(), 1.5f32.mul_add(2.0, 0.25))
+    println("{} {} {}", (2.0f64).asin().is_nan(), 0.0f64.log10(), (-1.0f64).sqrt().is_nan())
+}
