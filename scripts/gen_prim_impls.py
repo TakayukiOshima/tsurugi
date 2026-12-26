@@ -850,4 +850,33 @@ def from_impls():
     imp("u8", "char", "value as char")
     return "\n".join(r) + "\n"
 out.append(from_impls())
+
+def try_from_impls():
+    """整数どうしの TryFrom（§13.10b）。From がある組は From からの包括実装（誤りは Infallible）に任せ、
+    それ以外の組は、値が変換先の範囲に入らなければ TryFromIntError を返す。usize・isize は 64 ビット"""
+    ints = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"]
+    bits = {"8": 8, "16": 16, "32": 32, "64": 64, "128": 128}
+    has_from = set()
+    for a, an in bits.items():
+        for b, bn in bits.items():
+            if bn > an:
+                has_from |= {(f"u{a}", f"u{b}"), (f"i{a}", f"i{b}"), (f"u{a}", f"i{b}")}
+    has_from |= {("u8", "usize"), ("u16", "usize"), ("u8", "isize"), ("i8", "isize"), ("i16", "isize")}
+    r = []
+    for src in ints:
+        for dst in ints:
+            if src == dst or (src, dst) in has_from:
+                continue
+            ss, ds = src[0] == "i", dst[0] == "i"
+            if ss and ds:
+                ok = f"(value as i128) >= ({dst}.MIN as i128) && (value as i128) <= ({dst}.MAX as i128)"
+            elif ss and not ds:
+                ok = f"value >= 0 && (value as u128) <= ({dst}.MAX as u128)"
+            else:
+                ok = f"(value as u128) <= ({dst}.MAX as u128)"
+            r.append(f"impl std.convert.TryFrom[{src}] for {dst} {{ type Error = std.convert.TryFromIntError; "
+                     f"fn try_from(value: {src}) -> Result[{dst}, std.convert.TryFromIntError] {{ "
+                     f"if {ok} {{ Ok(value as {dst}) }} else {{ Err(std.convert.TryFromIntError {{}}) }} }} }}")
+    return "\n".join(r) + "\n"
+out.append(try_from_impls())
 print("\n".join(out))

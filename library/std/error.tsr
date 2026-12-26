@@ -33,6 +33,21 @@ impl std.fmt.Display for Error {
 impl std.convert.From[std.str.ParseIntError] for Error {
     fn from(e: std.str.ParseIntError) -> Error { Error { message: format("{}", e) } }
 }
+impl std.convert.From[std.convert.TryFromIntError] for Error {
+    fn from(e: std.convert.TryFromIntError) -> Error { Error { message: format("{}", e) } }
+}
+impl std.convert.From[std.convert.CharTryFromError] for Error {
+    fn from(e: std.convert.CharTryFromError) -> Error { Error { message: format("{}", e) } }
+}
+impl std.convert.From[std.convert.TryFromCharError] for Error {
+    fn from(e: std.convert.TryFromCharError) -> Error { Error { message: format("{}", e) } }
+}
+impl std.convert.From[std.convert.TryFromSliceError] for Error {
+    fn from(e: std.convert.TryFromSliceError) -> Error { Error { message: format("{}", e) } }
+}
+impl std.convert.From[std.convert.Infallible] for Error {
+    fn from(e: std.convert.Infallible) -> Error { match e {} }
+}
 impl std.convert.From[std.time.SystemTimeError] for Error {
     fn from(e: std.time.SystemTimeError) -> Error { Error { message: format("{}", e) } }
 }

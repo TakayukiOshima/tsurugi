@@ -51,6 +51,7 @@
 | §13.10a・§7.12.3 | 短い参照を dyn Any にする・Any を要求する関数に渡す・'static でない型引数 | conformance/generics/any_local_ref, conformance/generics/any_short_ref_coerce, conformance/generics/any_short_ref_bound, conformance/generics/any_param_not_static, ui/any_errors |
 | §13.10b | From から導く Into、自分自身・Box・Option への From、情報を失わない数値・文字の From | run/from_into, conformance/generics/into_from_ok |
 | §13.10b | 変換の誤り（情報を失いうる数値の into、From と Into の重なり、自分自身への From の重なり） | conformance/generics/into_lossy_int, conformance/generics/into_from_conflict, conformance/generics/from_reflexive_conflict |
+| §13.10b | TryFrom・TryInto（整数の縮小・符号の変換、From からの包括実装と Infallible、char、スライス・Vec から配列、利用者の型、? での変換）、誤りの型の違い・実装のない組・From との重なり・配列への参照の借用・Vec のムーブ、@derive(Debug) のフィールドのない構造体（§8.8） | run/try_from、run/derive_debug_empty、generics/try_from_ok、types/try_from_wrong_error_type、generics/try_into_no_impl、items/try_from_overlaps_from、ownership/try_into_array_ref_outlives、ownership/try_into_vec_moved、types/try_into_returns_result |
 | §13.10c・§7.8 | Cow・ToOwned（Borrowed・Owned・to_mut・into_owned・From）、借用元より長く生きる Cow、トレイトのメソッドの呼出しが実装の見出しのライフタイムを守ること（From・Into） | run/cow、types/cow_owned_wrong_type、ownership/cow_borrowed_outlives、ownership/trait_impl_lifetime_link、ownership/into_impl_lifetime_link |
 | §8.10.4 | dyn Trait の固有メソッド（定義したパッケージの外では E2031） | conformance/generics/dyn_inherent_impl, run/any |
 | §13.9.1 | 標準入出力 std.io（行・バイト単位の読込みの共有バッファ、空の入力、Read・Write、UTF-8 の誤り、コンパイル時の読込み） | run/stdin_io（標準入力は stdin_io.in）, run/stdin_empty, conformance/comptime/stdin_at_comptime |

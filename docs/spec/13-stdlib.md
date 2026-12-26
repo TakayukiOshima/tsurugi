@@ -22,7 +22,7 @@
 | 分類 | 名前 |
 |---|---|
 | 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
-| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `ToString` `From` `Into` `AsRef` `FromStr` `Hash` |
+| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `ToString` `From` `Into` `AsRef` `TryFrom` `TryInto` `FromStr` `Hash` |
 | 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `unreachable` `todo` |
 
 利用者の定義はプレリュードの名前を隠す（§3.10）。
@@ -624,6 +624,8 @@ fn main() {
 ```tsurugi
 trait From[T] { fn from(value: T) -> Self }
 trait Into[T] { fn into(self) -> T }
+trait TryFrom[T] { type Error; fn try_from(value: T) -> Result[Self, Self.Error] }
+trait TryInto[T] { type Error; fn try_into(self) -> Result[T, Self.Error] }
 ```
 
 **条項 13.10b**：
@@ -635,7 +637,12 @@ trait Into[T] { fn into(self) -> T }
    - 浮動小数点数へ：`i8`・`i16`・`u8`・`u16` → `f32`、それに `i32`・`u32`・`f32` を加えたもの → `f64`。
    - `bool` → 各整数型（`true` は 1）。`char` → `u32`・`u64`・`u128`（スカラー値）。`u8` → `char`。
 5. ほかに標準ライブラリが与える `From`：`&str` → `String`、`[N]T` → `Vec[T]`、`Vec` → 各コレクション（§13.6）、エラー型（§13.10）。
-6. `AsRef[T]`（`fn as_ref(&self) -> &T`、プレリュードにある）は安価な参照の変換である。標準の実装：`str`・`String` → `str`・`[]u8`、`[]T`・`Vec[T]` → `[]T`、`Path`・`PathBuf`・`str`・`String` → `Path`（§13.9.3）、`Path`・`PathBuf` → `str`。`T: AsRef[U]` なら `&T`・`&mut T` も `AsRef[U]` を実装する。
+6. **失敗しうる変換** `TryFrom`・`TryInto`（プレリュードにある）。`T: TryFrom[U]` なら `U: TryInto[T]`（`impl[T, U: TryFrom[T]] TryInto[U] for T`、誤りの型は `U.Error`）。`From` があれば `TryFrom` も使え、誤りの型は値を持たない `std.convert.Infallible`（決して失敗しない。`match e {}` で場合分けを終えられる）。そのため `From` を実装した組に `TryFrom` も実装すると重なりエラー（E2052）。標準の実装：
+   - 整数どうしで `From` のない組（縮小・符号の変わる変換。`usize`・`isize` は 64 ビットとして扱う）：値が変換先の範囲に入らなければ `TryFromIntError`。
+   - `u32` → `char`（サロゲート・範囲外は `CharTryFromError`）、`char` → `u8`・`u16`（`TryFromCharError`）。
+   - `&[]T` → `[N]T`（`T: Copy`）・`&[N]T`、`&mut []T` → `&mut [N]T`（長さが違えば `TryFromSliceError`）、`Vec[T]` → `[N]T`（長さが違えば元の `Vec` を `Err` で返す）。
+   - 誤りの型はどれも `Debug`・`Display`・`Clone`・`Copy`・`Eq` を実装し、`?` で `std.error.Error` に変換できる（§9.2）。
+7. `AsRef[T]`（`fn as_ref(&self) -> &T`、プレリュードにある）は安価な参照の変換である。標準の実装：`str`・`String` → `str`・`[]u8`、`[]T`・`Vec[T]` → `[]T`、`Path`・`PathBuf`・`str`・`String` → `Path`（§13.9.3）、`Path`・`PathBuf` → `str`。`T: AsRef[U]` なら `&T`・`&mut T` も `AsRef[U]` を実装する。
 
 ```tsurugi
 struct Meters { v: f64 }
@@ -648,6 +655,10 @@ fn main() {
     let b: Box[i32] = 3.into()
     let o: Option[String] = String.from("x").into()
     assert(*b == 3 && o.is_some())
+    let small: Result[u8, std.convert.TryFromIntError] = 300i32.try_into()
+    let c = char.try_from(0x41u32).unwrap()
+    let pair: [2]i32 = (&[7, 8][..]).try_into().unwrap()
+    assert(small.is_err() && c == 'A' && pair[1] == 8)
 }
 ```
 

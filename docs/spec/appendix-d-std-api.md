@@ -24,7 +24,7 @@ pub use std.cmp.{Eq, Ord, Ordering}
 pub use std.ops.{Drop, Fn, FnMut, FnOnce}
 pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, ExactSizeIterator, FromIterator}
 pub use std.fmt.{Display, Debug, ToString}
-pub use std.convert.{From, Into, AsRef}
+pub use std.convert.{From, Into, AsRef, TryFrom, TryInto}
 pub use std.str.FromStr
 pub use std.collections.HashMap
 pub use std.hash.Hash
@@ -516,6 +516,129 @@ pub trait Into[T]
 **`impl[T, U: From[T]] Into[U] for T`**
 
 - `fn into(self) -> U`
+
+```tsurugi
+pub trait TryFrom[T]
+```
+失敗しうる変換。失敗すれば `Err(Self.Error)`
+
+- `type Error`
+- `fn try_from(value: T) -> Result[Self, Self.Error]`
+
+```tsurugi
+pub trait TryInto[T]
+```
+TryFrom を変換元の側から呼ぶ形（`let b: u8 = x.try_into()?`）
+
+- `type Error`
+- `fn try_into(self) -> Result[T, Self.Error]`
+
+**`impl[T, U: TryFrom[T]] TryInto[U] for T`**
+
+- `type Error = U.Error`
+- `fn try_into(self) -> Result[U, U.Error]`
+
+**`impl[T, U: Into[T]] TryFrom[U] for T`**
+
+- `type Error = Infallible`
+- `fn try_from(value: U) -> Result[T, Infallible]`
+
+```tsurugi
+pub enum Infallible
+```
+値を1つも持たない型。決して起こらない誤りを表す（`Result[T, Infallible]` は常に Ok）
+
+**`impl Clone for Infallible`**
+
+- `fn clone(&self) -> Infallible`
+
+- `impl Copy for Infallible {}`
+**`impl Eq for Infallible`**
+
+- `fn eq(&self, _other: &Infallible) -> bool`
+
+**`impl Debug for Infallible`**
+
+- `fn fmt(&self, _f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl Display for Infallible`**
+
+- `fn fmt(&self, _f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct TryFromIntError
+```
+整数の変換で、値が変換先の範囲に入らなかった（`u8.try_from(300)`）
+
+**`impl Display for TryFromIntError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct CharTryFromError
+```
+u32 から char への変換で、値が Unicode スカラー値でなかった（サロゲート・0x10FFFF より大きい）
+
+**`impl Display for CharTryFromError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct TryFromCharError
+```
+char から u8・u16 への変換で、文字が範囲に入らなかった
+
+**`impl Display for TryFromCharError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct TryFromSliceError
+```
+スライスから配列への変換で、長さが違った
+
+**`impl Display for TryFromSliceError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl TryFrom[u32] for char`**
+
+- `type Error = CharTryFromError`
+- `fn try_from(v: u32) -> Result[char, CharTryFromError]`
+
+**`impl TryFrom[char] for u8`**
+
+- `type Error = TryFromCharError`
+- `fn try_from(c: char) -> Result[u8, TryFromCharError]`
+
+**`impl TryFrom[char] for u16`**
+
+- `type Error = TryFromCharError`
+- `fn try_from(c: char) -> Result[u16, TryFromCharError]`
+
+**`impl['a, T: Copy, comptime N: usize] TryFrom[&'a []T] for [N]T`**
+
+- `type Error = TryFromSliceError`
+- `fn try_from(s: &'a []T) -> Result[[N]T, TryFromSliceError]`
+
+**`impl['a, T, comptime N: usize] TryFrom[&'a []T] for &'a [N]T`**
+
+- `type Error = TryFromSliceError`
+- `fn try_from(s: &'a []T) -> Result[&'a [N]T, TryFromSliceError]`
+
+**`impl['a, T, comptime N: usize] TryFrom[&'a mut []T] for &'a mut [N]T`**
+
+- `type Error = TryFromSliceError`
+- `fn try_from(s: &'a mut []T) -> Result[&'a mut [N]T, TryFromSliceError]`
+
+**`impl[T, comptime N: usize] TryFrom[Vec[T]] for [N]T`**
+
+- `type Error = Vec[T]`
+- `fn try_from(mut v: Vec[T]) -> Result[[N]T, Vec[T]]`
 
 ```tsurugi
 pub trait AsRef[T]
@@ -3246,6 +3369,7 @@ pub struct Vec[T]
 - `pub fn is_empty(&self) -> bool`
 - `pub fn as_ptr(&self) -> *const T`
 - `pub fn as_mut_ptr(&mut self) -> *mut T`
+- `pub unsafe fn set_len(&mut self, n: usize)` — 長さを n にする（要素を drop も初期化もしない）。n は容量以下で、先頭の n 個は初期化済みでなければならない
 - `pub fn reserve(&mut self, additional: usize)`
 - `pub fn push(&mut self, value: T)`
 - `pub fn pop(&mut self) -> Option[T]`
@@ -5031,6 +5155,26 @@ pub struct Error
 **`impl std.convert.From[std.str.ParseIntError] for Error`**
 
 - `fn from(e: std.str.ParseIntError) -> Error`
+
+**`impl std.convert.From[std.convert.TryFromIntError] for Error`**
+
+- `fn from(e: std.convert.TryFromIntError) -> Error`
+
+**`impl std.convert.From[std.convert.CharTryFromError] for Error`**
+
+- `fn from(e: std.convert.CharTryFromError) -> Error`
+
+**`impl std.convert.From[std.convert.TryFromCharError] for Error`**
+
+- `fn from(e: std.convert.TryFromCharError) -> Error`
+
+**`impl std.convert.From[std.convert.TryFromSliceError] for Error`**
+
+- `fn from(e: std.convert.TryFromSliceError) -> Error`
+
+**`impl std.convert.From[std.convert.Infallible] for Error`**
+
+- `fn from(e: std.convert.Infallible) -> Error`
 
 **`impl std.convert.From[std.time.SystemTimeError] for Error`**
 

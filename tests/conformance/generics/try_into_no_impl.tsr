@@ -1,0 +1,5 @@
+// expect: error E2020
+// i32 から String への TryFrom はない
+fn main() {
+    let s: Result[String, i32] = 5i32.try_into()
+}

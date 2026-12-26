@@ -1,0 +1,23 @@
+// expect: ok
+// TryFrom・TryInto を境界にした汎用関数、利用者の型の TryFrom、Infallible の空の match
+use std.convert.Infallible
+struct Percent { v: u8 }
+impl TryFrom[i64] for Percent {
+    type Error = String
+    fn try_from(v: i64) -> Result[Percent, String] {
+        if v < 0 || v > 100 { Err(format("{} is not a percentage", v)) } else { Ok(Percent { v: v as u8 }) }
+    }
+}
+fn narrow[T: TryInto[u16]](x: T) -> u16 { x.try_into().ok().unwrap_or(0) }
+fn convert_all[T: TryFrom[i64]](xs: &[]i64) -> Vec[T] { xs.iter().filter_map(|x| T.try_from(*x).ok()).collect() }
+fn always(r: Result[u64, Infallible]) -> u64 {
+    match r {
+        Ok(v) => v
+        Err(e) => match e {}
+    }
+}
+fn main() {
+    let p: Result[Percent, String] = 42i64.try_into()
+    let ps: Vec[Percent] = convert_all(&[5, 500, 70])
+    let _ = (p.map(|x| x.v), ps.len(), narrow(70000u32), narrow(3i8), always(u64.try_from(5u8)))
+}

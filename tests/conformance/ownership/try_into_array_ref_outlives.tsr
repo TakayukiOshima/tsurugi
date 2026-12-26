@@ -1,0 +1,10 @@
+// expect: error E3003
+// スライスから作った配列への参照は、元の配列より長く生きられない
+fn main() {
+    let r: &[2]i32
+    {
+        let v = [1, 2]
+        r = (&v[..]).try_into().unwrap()
+    }
+    println("{:?}", r)
+}

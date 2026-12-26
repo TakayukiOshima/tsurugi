@@ -1,0 +1,16 @@
+Ok(255) Err(TryFromIntError) Err(TryFromIntError)
+Err(TryFromIntError) Ok(-128) Err(TryFromIntError)
+Err(TryFromIntError) Err(TryFromIntError) Err(TryFromIntError)
+Ok(70000) Err(TryFromIntError) out of range integral type conversion attempted
+Ok(7) Ok(9)
+Ok('A') true Ok(233)
+true 28450 converted integer out of range for `char`
+Ok([2, 3])
+[1, 2, 3, 4] Err(TryFromSliceError)
+[0, 7, 0, 0, 0, 0]
+["a", "b"] Err([1])
+4 Some(Odd { v: 5 })
+true
+Ok(8080) Err("out of range integral type conversion attempted") true
+None Some(3) Some(9)
+[exit 0]

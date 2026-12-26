@@ -1,0 +1,9 @@
+// expect: error E2052
+// From を実装した組に TryFrom も実装すると、From からの包括実装と重なる
+struct Meters { v: i32 }
+impl From[i32] for Meters { fn from(v: i32) -> Meters { Meters { v: v } } }
+impl TryFrom[i32] for Meters {
+    type Error = ()
+    fn try_from(v: i32) -> Result[Meters, ()] { Ok(Meters { v: v }) }
+}
+fn main() {}

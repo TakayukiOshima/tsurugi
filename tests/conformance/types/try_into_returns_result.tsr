@@ -1,0 +1,5 @@
+// expect: error E2001
+// try_into は Result を返す（値を取り出すには ? か unwrap）
+fn main() {
+    let b: u8 = 300i32.try_into()
+}
