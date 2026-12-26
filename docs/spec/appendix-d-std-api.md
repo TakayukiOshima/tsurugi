@@ -6104,6 +6104,9 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn is_ascii_lowercase(self) -> bool`
 - `pub fn is_ascii_hexdigit(self) -> bool`
 - `pub fn is_ascii_whitespace(self) -> bool` — ASCII の空白（空白・タブ・改行・改ページ・復帰）か
+- `fn char_succ(c: char) -> char` — 文字の範囲の反復（§13.5）：Unicode スカラー値の順に進み、サロゲート（U+D800〜U+DFFF）を飛ばす
+- `fn char_pred(c: char) -> char`
+- `fn char_dist(start: char, end: char) -> usize` — start 以上 end 未満の文字の数（start <= end のとき）
 
 ## `std.alloc`
 

@@ -1,0 +1,5 @@
+// expect: error E2039
+// §5.6 項 6a：浮動小数点の範囲は反復子ではない
+fn main() {
+    for x in 0.5..2.5 { println("{}", x) }
+}

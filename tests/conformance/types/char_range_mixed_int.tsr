@@ -1,0 +1,5 @@
+// expect: error E2001
+// §5.6 項 6a：端点の一方だけが char の範囲は型が合わない
+fn main() {
+    for c in 'a'..=5 { println("{}", c) }
+}

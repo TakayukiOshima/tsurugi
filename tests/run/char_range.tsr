@@ -1,0 +1,27 @@
+// §5.6 項 6a：文字の範囲の反復（サロゲートを飛ばす・逆順・size_hint・終わりのない範囲）
+fn main() {
+    let s: String = ('a'..='z').collect()
+    println("{}", s)
+    let v: Vec[char] = ('a'..'f').rev().collect()
+    println("{:?}", v)
+    println("{}", ('A'..='Z').count())
+    println("{:?}", ('a'..='z').size_hint())
+    // サロゲートの境目を飛ばす
+    let w: Vec[u32] = ('\u{D7FE}'..='\u{E001}').map(|c| c as u32).collect()
+    println("{:?}", w)
+    let r: Vec[u32] = ('\u{D7FE}'..'\u{E001}').rev().map(|c| c as u32).collect()
+    println("{:?}", r)
+    println("{:?}", ('\u{D7FF}'..'\u{E000}').size_hint())
+    println("{}", ('\u{0}'..='\u{10FFFF}').count())
+    let t: String = ('x'..).take(3).collect()
+    println("{}", t)
+    let mut e = 'b'..'a'
+    println("{:?}", e.next())
+    let mut one = 'q'..='q'
+    println("{:?} {:?}", one.next_back(), one.next())
+    let mut top = '\u{10FFFE}'..='\u{10FFFF}'
+    println("{:?} {:?} {:?}", top.next().map(|c| c as u32), top.next().map(|c| c as u32), top.next())
+    for (i, c) in ('α'..='ε').enumerate() { print("{}{} ", i, c) }
+    println("")
+    println("{}", ('a'..='z').contains(&'m'))
+}
