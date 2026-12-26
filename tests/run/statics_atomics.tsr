@@ -22,8 +22,8 @@ fn main() {
     unsafe { PAGE[3] = LIMIT }
     let a = AtomicU64.new(5)
     assert(a.fetch_add(3, Ordering.SeqCst) == 5)
-    assert(a.compare_exchange(8, 100, Ordering.AcqRel) == Ok(8))
-    assert(a.compare_exchange(8, 1, Ordering.AcqRel) == Err(100))
+    assert(a.compare_exchange(8, 100, Ordering.AcqRel, Ordering.Acquire) == Ok(8))
+    assert(a.compare_exchange(8, 1, Ordering.AcqRel, Ordering.Acquire) == Err(100))
     let b = AtomicBool.new(false)
     assert(!b.swap(true, Ordering.Acquire))
     atomic.fence(Ordering.SeqCst)

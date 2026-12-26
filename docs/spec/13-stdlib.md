@@ -436,7 +436,15 @@ fn main() {
 
 ## 13.8a アトミック型（std.atomic、core 層）
 
-`AtomicU64`・`AtomicU32`・`AtomicBool` は `&self` のメソッドで値を変えられる型で、`load`・`store`・`swap`・`compare_exchange`・`fetch_add` などに `Ordering`（`Relaxed`・`Release`・`Acquire`・`AcqRel`・`SeqCst`）を渡す。`static` に置いて共有できる。`fence(o)`、`read_volatile(p)`・`write_volatile(p, v)`（unsafe）も持つ。参照実装は `&T` に readonly・noalias を付けないため、アトミック型の内部はアトミック命令でのみ読み書きする。
+アトミック型は `&self` のメソッドで値を変えられる型で、各操作に `Ordering`（`Relaxed`・`Release`・`Acquire`・`AcqRel`・`SeqCst`）を渡す。`static` に置いて共有でき、どれも `Send`・`Share` である。参照実装は `&T` に readonly・noalias を付けないため、アトミック型の内部はアトミック命令でのみ読み書きする。
+
+**条項 13.8a**：
+1. 整数のアトミック型：`AtomicU8`・`AtomicU16`・`AtomicU32`・`AtomicU64`・`AtomicUsize`・`AtomicI8`・`AtomicI16`・`AtomicI32`・`AtomicI64`・`AtomicIsize`。`new`・`load`・`store`・`swap`・`compare_exchange`・`compare_exchange_weak`・`fetch_add`・`fetch_sub`（桁あふれは折り返す）・`fetch_and`・`fetch_or`・`fetch_xor`・`fetch_nand`・`fetch_max`・`fetch_min`（符号付きの型は符号付きで比べる）・`fetch_update`・`get_mut`・`into_inner`・`as_ptr` を持ち、`Default`（0）・`From[T]`・`Debug` を実装する。`fetch_*` は直前の値を返す。
+2. `AtomicBool` は `load`・`store`・`swap`・`compare_exchange`（`_weak`）・`fetch_and`・`fetch_or`・`fetch_xor`・`fetch_nand`・`fetch_not`・`fetch_update`・`get_mut`・`into_inner`・`as_ptr` を持つ。
+3. `AtomicPtr[T]` は生ポインタ `*mut T` を持つ。`load`・`store`・`swap`・`compare_exchange`（`_weak`）・`fetch_update`・`get_mut`・`into_inner`・`as_ptr` を持ち、`Default` は null である。指す先へのアクセスは利用者が `unsafe` で行う。`*mut T` と違い `Send`・`Share` である。
+4. `compare_exchange(current, new, success, failure)` は値が `current` なら `new` に置き換えて `Ok(直前の値)`、違えば `Err(今の値)` を返す。`success` は置き換えたとき、`failure` は置き換えなかったとき（読み出し）のオーダーである。`compare_exchange_weak` も、この処理系では見かけの失敗をしない。`fetch_update(set, fetch, f)` は `f` が `Some(新しい値)` を返す間置き換えを試み、`f` が `None` を返せば `Err(今の値)` である。
+5. 読み出し（`load`、`compare_exchange` の `failure`）に `Release`・`AcqRel` を、書込み（`store`）に `Acquire`・`AcqRel` を渡すとパニックする（呼出し元の位置を報告する）。
+6. `fence(o)`・`compiler_fence(o)`、`read_volatile(p)`・`write_volatile(p, v)`（unsafe）も持つ。
 
 ## 13.9 OS とのやり取り
 

@@ -1416,7 +1416,8 @@ impl<'a> Interp<'a> {
                     "atomic_fetch_and" => Some(a & b),
                     "atomic_fetch_or" => Some(a | b),
                     "atomic_fetch_xor" => Some(a ^ b),
-                    _ => if a == b { Some(args[2].to_u128()) } else { None },
+                    // ポインタは来歴（どの割当てか）も比べる
+                    _ => if a == b && old.prov == args[1].prov { Some(args[2].to_u128()) } else { None },
                 };
                 if let Some(nv) = new {
                     if name == "atomic_swap" || name == "atomic_cas" {

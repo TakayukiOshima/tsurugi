@@ -1,0 +1,7 @@
+// §13.8a：読み出しに Release は使えない（パニック）
+use std.atomic.{AtomicUsize, Ordering}
+fn main() {
+    let a = AtomicUsize.new(1)
+    println("{}", a.load(Ordering.Acquire))
+    println("{}", a.load(Ordering.Release))
+}
