@@ -1,0 +1,31 @@
+// backends: native
+// §7.12.6・§7.12.7：Barrier は何回でも使える（4 スレッドが 3 回そろう。各回の leader はちょうど1つ、回の順は崩れない）。
+// インタプリタは協調スレッドを入れ子に実行するため、同じスレッドが何度も待ち合わせる使い方は機械語のバックエンドだけで確かめる
+use std.sync.{Arc, Mutex, Barrier}
+use std.thread
+
+fn main() {
+    // Barrier：4 スレッドが 3 回そろう。各回の leader はちょうど1つ
+    let b = Arc.new(Barrier.new(4))
+    let leaders = Arc.new(Mutex.new(0u32))
+    let log = Arc.new(Mutex.new(Vec.new()))
+    let mut hs = Vec.new()
+    for i in 0..4u32 {
+        let b = b.clone()
+        let leaders = leaders.clone()
+        let log = log.clone()
+        hs.push(thread.spawn(move || {
+            for round in 0..3u32 {
+                log.lock().push(round)
+                if b.wait().is_leader() { *leaders.lock() += 1 }
+            }
+            i
+        }))
+    }
+    let mut sum = 0
+    for h in hs { sum += h.join() }
+    let v = log.lock().clone()
+    let mut ordered = true
+    for k in 1..v.len() { if v[k] < v[k - 1] { ordered = false } }
+    println("leaders={} sum={} entries={} rounds in order={}", *leaders.lock(), sum, v.len(), ordered)
+}

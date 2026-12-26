@@ -241,7 +241,7 @@ fn main() {
 | `std.cell.RefCell[T]` | 借用規則を実行時に検査する内部可変の入れ物（§7.11.3）。`borrow()`・`borrow_mut()` |
 | `std.cell.UnsafeCell[T]` | 内部可変性の土台（§7.11.1）。中身への `*mut T` を返す |
 | `std.sync.Arc[T]`・`std.sync.Weak[T]` | スレッド間で共有できる参照カウント（参照数をアトミックに数える、§7.12.5） |
-| `std.sync.Mutex[T]`・`Condvar` | 排他ロックと条件変数（§7.12.6）。`lock()` が `MutexGuard` を返す |
+| `std.sync.Mutex[T]`・`Condvar`・`Barrier` | 排他ロック・条件変数（時間切れつきの `wait_timeout` も）・待ち合わせ（§7.12.6）。`lock()` が `MutexGuard` を返す |
 | `std.sync.Sender[T]`・`Receiver[T]` | `std.sync.channel()` が作る、複数の送り手から1つの受け手への通路（§7.12.7） |
 | `std.task.Future[T]`・`Task[T]` | `async fn`・`async { … }` が作る未実行の計算と、`spawn` で実行を始めたタスク。`join`・`join_all`・`block_on`（§7.13） |
 | `std.task.Borrowed['a, T]`・`Waker` | 借用を引数に取る `async fn` の Future（借用した値より長く生きられない）と、待っているものが進んだときにタスクを起こす値（`waker(cx)`・`wake()`）（§7.13） |

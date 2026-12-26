@@ -389,13 +389,14 @@ fn main() {
 
 1. `m.lock()` はロックを取り（他のスレッドが持っていれば待ち）、`MutexGuard['a, T]` を返す。ガードは `Deref`・`DerefMut` を実装し、drop されるとロックが外れる。ガードは `Mutex` より長く生存できない（E3003）。`try_lock()` は待たずに `Option` を返す。
 2. 同じスレッドで2回ロックするとデッドロックする。ロック中のパニックはプロセスを終えるため、ロックの「毒」状態はない。
-3. `std.sync.Condvar` は、条件が成り立つまでロックを手放して待つ。`cv.wait(guard)` はロックを外して通知を待ち、取り直したガードを返す（通知がなくても戻りうる）。`cv.wait_while(guard, f)` は `f(&mut 中身)` が true の間待つ。`notify_one()`・`notify_all()` で起こす。
+3. `std.sync.Condvar` は、条件が成り立つまでロックを手放して待つ。`cv.wait(guard)` はロックを外して通知を待ち、取り直したガードを返す（通知がなくても戻りうる）。`cv.wait_while(guard, f)` は `f(&mut 中身)` が true の間待つ。`notify_one()`・`notify_all()` で起こす。`cv.wait_timeout(guard, dur)` は通知か時間切れ（`std.time.Duration`）まで待ち、取り直したガードと `WaitTimeoutResult` の組を返す。戻ったときに `dur` が過ぎていれば `timed_out()` が true である。`cv.wait_timeout_while(guard, dur, f)` は `f` が true の間、時間切れまで待ち、時間切れのときにまだ `f` が true なら `timed_out()` が true である。
 4. `std.sync.RwLock[T]` は、複数の読み手か1つの書き手にアクセスを与えるロックで、`T: Send` なら `Send`、`T: Send + Share` なら `Share` である。`l.read()` は `RwLockReadGuard`（`Deref`）を、`l.write()` は `RwLockWriteGuard`（`Deref`・`DerefMut`）を返し、`try_read()`・`try_write()` は待たずに `Option` を返す。書き手が待っている間は新しい読み手を入れない（書き手は飢えない）。読みロックを持ったまま同じスレッドで書きロックを取るとデッドロックする。`get_mut()`・`into_inner()` はロックせずに中身を返す。
+5. `std.sync.Barrier.new(n)` は n 個のスレッドの待ち合わせである。`b.wait()` は n 個のスレッドが `wait` にそろうまで待ち、そろうと全員が進む。各回でちょうど1つのスレッド（最後に来たもの）の `BarrierWaitResult.is_leader()` が true になる。同じ `Barrier` は次の回にもそのまま使える。n が 0 か 1 なら待たない。
 
 **条項 7.12.7（チャネル）**：`std.sync.channel[T]()` は送り手 `Sender[T]` と受け手 `Receiver[T]` の組を返す。`Sender` は複製でき、複数のスレッドから送れる。
 
 1. `tx.send(v)` は値を送る（待たない）。受け手が drop されていれば `Err(SendError { value })` で値を返す。
-2. `rx.recv()` は値が来るまで待って受け取る。すべての送り手が drop され、残りの値もなければ `Err(RecvError)` を返す。`try_recv()` は待たずに `Result[T, TryRecvError]` を返す。
+2. `rx.recv()` は値が来るまで待って受け取る。すべての送り手が drop され、残りの値もなければ `Err(RecvError)` を返す。`try_recv()` は待たずに `Result[T, TryRecvError]` を返す。`recv_timeout(dur)` は最長 `dur` 待ち、`recv_deadline(t)` は時刻 `t`（`std.time.Instant`）まで待つ。値が来なければ `Err(RecvTimeoutError.Timeout)`、すべての送り手が drop されて残りの値もなければ `Err(RecvTimeoutError.Disconnected)` を返す。容量 0 のチャネルでも、待っている間は送り手に受け手がいるものとして扱う。
 3. 1つの送り手が送った値は送った順に受け取られる。`for v in rx`・`rx.iter()` は、すべての送り手が drop されるまで値を順に返す。
 4. 仕事（クロージャ）を別のスレッドへ送るには `Box[dyn FnOnce() + Send]`（§8.10.6）を値として送る。`+ Send` がなければ Box は `Send` でなく、チャネルを別のスレッドへ渡せない（E2020）。
 5. 容量に上限のあるチャネル：`std.sync.sync_channel[T](n)` は `SyncSender[T]` と `Receiver[T]` の組を返す。受け取られていない値が n 個あると、`tx.send(v)` は受け手が取り出すまで待つ。`tx.try_send(v)` は待たずに、いっぱいなら `Err(TrySendError.Full(v))`、受け手がいなければ `Err(TrySendError.Disconnected(v))` を返す。n が 0 なら、受け手が `recv` で待っているときにだけ値を渡す（待ち合わせ）。受け手が drop されると、待っている送り手は `Err(SendError { value })` で戻る。
@@ -499,7 +500,7 @@ fn main() {
 }
 ```
 
-> **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。コンパイル時実行（§10）ではスレッドを作れない。容量に上限のあるチャネルで、送り手がいっぱいのチャネルを待つ処理もインタプリタではデッドロックとして報告される。
+> **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。同じスレッドが `Barrier` で何回も待ち合わせる処理も同じである（1回だけの待ち合わせは動く）。時間切れつきの待機（`wait_timeout`・`recv_timeout`）で起こせるスレッドがなければ、待つ時間だけ単調時計を進めて時間切れにする。コンパイル時実行（§10）ではスレッドを作れない。容量に上限のあるチャネルで、送り手がいっぱいのチャネルを待つ処理もインタプリタではデッドロックとして報告される。
 
 ## 7.13 非同期処理と構造化並行性
 

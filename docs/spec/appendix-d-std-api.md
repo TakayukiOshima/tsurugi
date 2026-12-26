@@ -5647,12 +5647,45 @@ pub struct Condvar
 - `pub fn new() -> Condvar`
 - `pub fn wait['a, T](&self, guard: MutexGuard['a, T]) -> MutexGuard['a, T]` — ガードのロックを外して通知を待ち、ロックを取り直して返す
 - `pub fn wait_while['a, T, F: FnMut(&mut T) -> bool](&self, guard: MutexGuard['a, T], mut cond: F) -> MutexGuard['a, T]` — cond が true の間、待ち続ける。戻ったときは cond が false でロックを持っている
+- `pub fn wait_timeout['a, T](&self, guard: MutexGuard['a, T], dur: Duration) -> (MutexGuard['a, T], WaitTimeoutResult)` — ガードのロックを外して、通知か時間切れ（dur）を待ち、ロックを取り直して返す。 戻ったときに dur が過ぎていれば `timed_out()` が true（通知がなくても戻ることがあるので、条件はループで確かめる）
+- `pub fn wait_timeout_while['a, T, F: FnMut(&mut T) -> bool](&self, guard: MutexGuard['a, T], dur: Duration, mut cond: F) -> (MutexGuard['a, T], WaitTimeoutResult)` — cond が true の間、時間切れ（dur）まで待ち続ける。時間切れのときにまだ cond が true なら `timed_out()` が true
+- `fn wait_deadline['a, T](&self, guard: MutexGuard['a, T], deadline: Option[Instant]) -> (MutexGuard['a, T], WaitTimeoutResult)` — 期限 deadline（None なら期限なし）まで待つ
 - `pub fn notify_one(&self)` — 待っているスレッドを1つ起こす
 - `pub fn notify_all(&self)` — 待っているスレッドをすべて起こす
 
 **`impl Default for Condvar`**
 
 - `fn default() -> Condvar`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct WaitTimeoutResult
+```
+`Condvar.wait_timeout` の結果：時間切れで戻ったか
+
+**`impl WaitTimeoutResult`**
+
+- `pub fn timed_out(&self) -> bool`
+
+```tsurugi
+pub struct Barrier
+```
+n 個のスレッドが `wait` にそろうまで待ち合わせる。そろうと全員が進み、次の回に使える
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct BarrierWaitResult
+```
+`Barrier.wait` の結果。各回でちょうど1つのスレッドが leader になる
+
+**`impl BarrierWaitResult`**
+
+- `pub fn is_leader(&self) -> bool`
+
+**`impl Barrier`**
+
+- `pub fn new(n: usize) -> Barrier` — n 個のスレッドで待ち合わせる（n が 0 か 1 なら wait は待たない）
+- `pub fn wait(&self) -> BarrierWaitResult` — ほかのスレッドがそろうまで待つ。最後に来たスレッドが leader
 
 ```tsurugi
 pub struct RwLock[T]
@@ -5760,6 +5793,16 @@ pub struct RecvError
 
 ```tsurugi
 @derive(Debug, Clone, Copy, Eq)
+pub enum RecvTimeoutError
+```
+`recv_timeout` が値を返せなかった理由
+
+**`impl std.fmt.Display for RecvTimeoutError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
 pub enum TryRecvError
 ```
 `try_recv` が値を返せなかった理由
@@ -5820,6 +5863,9 @@ pub fn sync_channel[T](cap: usize) -> (SyncSender[T], Receiver[T])
 **`impl[T] Receiver[T]`**
 
 - `pub fn recv(&self) -> Result[T, RecvError]` — 値が来るまで待って受け取る。すべての送り手が drop されていて、残っている値もなければ Err
+- `pub fn recv_timeout(&self, dur: Duration) -> Result[T, RecvTimeoutError]` — 値が来るまで、最長 dur 待って受け取る
+- `pub fn recv_deadline(&self, deadline: Instant) -> Result[T, RecvTimeoutError]` — 値が来るまで、期限 deadline まで待って受け取る
+- `fn recv_until(&self, deadline: Option[Instant]) -> Result[T, RecvTimeoutError]`
 - `pub fn try_recv(&self) -> Result[T, TryRecvError]` — 待たずに受け取る
 - `pub fn iter['a](&'a self) -> Iter['a, T]` — すべての送り手が drop されるまで、来た値を順に返す反復子
 

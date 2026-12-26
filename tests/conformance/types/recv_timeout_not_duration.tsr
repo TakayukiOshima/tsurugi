@@ -1,0 +1,6 @@
+// expect: error E2001
+// §7.12.6・§7.12.7：recv_timeout は Duration を受け取る（ミリ秒の整数ではない）
+fn main() {
+    let (_tx, rx) = std.sync.channel[i32]()
+    let _r = rx.recv_timeout(100u64)
+}

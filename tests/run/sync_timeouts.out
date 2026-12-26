@@ -1,0 +1,14 @@
+Err(Timeout)
+waited >= 30ms: true
+Ok(7)
+Ok(8)
+Err(Disconnected)
+timed out waiting on channel
+Err(Timeout)
+true
+timed_out=true flag=false
+timed_out=false flag=true
+timed_out=true flag=true
+leaders=1 seen=[4, 4, 4, 4]
+true
+[exit 0]
