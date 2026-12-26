@@ -46,6 +46,7 @@ typeck-field-twice = field `{ $name }` specified more than once
 typeck-missing-fields = missing field(s) { $fields } in initializer of `{ $ty }`
 typeck-not-iterable = `{ $ty }` is not an iterator and does not implement `IntoIterator`
 typeck-try-convert = `?` cannot convert error type `{ $from }` into `{ $to }`
+typeck-try-convert.note = write `impl From[{ $from }] for { $to }`; if the function returns `std.error.Error`, implementing `Display` for `{ $from }` is enough (§9.2)
     .note = implement `From[{ $from }] for { $to }` to enable automatic conversion
 typeck-try-wrong-return = `?` can only be used in a function returning `Result` or `Option` (this returns `{ $ty }`)
 typeck-try-on-non-result = `?` cannot be applied to type `{ $ty }`

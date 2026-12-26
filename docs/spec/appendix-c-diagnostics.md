@@ -106,7 +106,7 @@
 | E2038 | パターンに `{ $ty }` のフィールド { $fields } がありません | pattern does not mention field(s) { $fields } of `{ $ty }` |  |
 | E2039 | `{ $ty }` は反復子ではなく、`IntoIterator` も実装していません | `{ $ty }` is not an iterator and does not implement `IntoIterator` |  |
 | E2040 | 変数 `{ $name }` がこのパターンのすべての選択肢で束縛されていません | variable `{ $name }` is not bound in all alternatives of this pattern |  |
-| E2041 | `?` はエラー型 `{ $from }` を `{ $to }` に変換できません | `?` cannot convert error type `{ $from }` into `{ $to }` |  |
+| E2041 | `?` はエラー型 `{ $from }` を `{ $to }` に変換できません | `?` cannot convert error type `{ $from }` into `{ $to }` | ✓ |
 | E2042 | `let` のパターンが値を網羅していません: `{ $pat }` が漏れています | refutable pattern in `let`: `{ $pat }` not covered |  |
 | E2043 | 範囲パターンは整数と `char` にのみ使えます（`{ $ty }` には使えません） | range patterns are only allowed for integers and `char`, not `{ $ty }` |  |
 | E2044 | このパターンのフィールドは { $found } 個ですが、型のフィールドは { $expected } 個です | this pattern has { $found } field(s), but the type has { $expected } |  |

@@ -508,7 +508,7 @@ fn main() {
 
 ## 13.10 エラー型
 
-`std.error.Error` はメッセージを持つ汎用のエラー型で、`&str`・`String`・`ParseIntError`・`IoError` から `From` で変換できる。`Result.context` の結果の型である（§9.4）。
+`std.error.Error` はメッセージを持つ汎用のエラー型で、`&str`・`String`・`ParseIntError`・`IoError` などから `From` で変換できる。`Result.context` の結果の型である（§9.4）。`Error.from_display(e)` は `Display` を実装する任意の値を、その表示をメッセージとする `Error` にする（`r.map_err(Error.from_display)`）。`?` は `From` の実装がなければこれで変換する（§9.2）。
 
 ## 13.10a 実行時の型の識別（std.any）
 

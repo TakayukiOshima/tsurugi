@@ -1,0 +1,9 @@
+// expect: error E2041
+// §9.2：Display も From もないエラー型は std.error.Error に変換できない
+struct Opaque {}
+fn f() -> Result[i32, Opaque] { Err(Opaque {}) }
+fn g() -> Result[i32, std.error.Error] {
+    let x = f()?
+    Ok(x)
+}
+fn main() { let _ = g() }
