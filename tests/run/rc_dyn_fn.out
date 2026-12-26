@@ -1,0 +1,13 @@
+pochi 4 2
+12 15 9
+11 10
+2
+Some("pochi")
+RefCell { value: [2] }
+Dog { n: "x" }
+[1, "two", 3.5]
+2 true
+Some(5) true 0
+true
+Some(8)
+[exit 0]

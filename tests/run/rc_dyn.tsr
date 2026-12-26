@@ -1,0 +1,38 @@
+// §8.10.1：Rc[dyn Tr]・Arc[dyn Tr]・Weak[dyn Tr]（中身の大きさ・整列・drop は vtable から）
+use std.rc.Rc
+use std.sync.Arc
+use std.fmt.Display
+trait Shape { fn area(&self) -> f64; fn name(&self) -> String { String.from("shape") } }
+struct Sq { s: f64 }
+struct Big { v: [16]u64, tag: String }
+impl Shape for Sq { fn area(&self) -> f64 { self.s * self.s } fn name(&self) -> String { String.from("sq") } }
+impl Shape for Big { fn area(&self) -> f64 { self.v[3] as f64 } }
+impl Drop for Big { fn drop(&mut self) { println("drop {}", self.tag) } }
+@align(32)
+struct Wide { x: u8 }
+impl Shape for Wide { fn area(&self) -> f64 { self.x as f64 } }
+fn main() {
+    let a: Rc[dyn Shape] = Rc.new(Sq { s: 2.0 })
+    let b = a.clone()
+    println("{} {} {}", a.area(), b.name(), Rc.strong_count(&a))
+    let w = Rc.downgrade(&a)
+    std.mem.drop(a)
+    println("{:?}", w.upgrade().map(|r| r.area()))
+    std.mem.drop(b)
+    println("{}", w.upgrade().is_none())
+    let mut v: Vec[Rc[dyn Shape]] = Vec.new()
+    v.push(Rc.new(Big { v: [7; 16], tag: String.from("big") }))
+    v.push(Rc.new(Wide { x: 9 }))
+    v.push(Rc.new(Sq { s: 1.5 }))
+    let total: f64 = v.iter().map(|s| s.area()).sum()
+    println("{}", total)
+    std.mem.drop(v)
+    let d: Rc[dyn Display] = Rc.new(42)
+    println("[{}] [{:>5}]", d, d)
+    let s: Arc[dyn Shape + Send + Share] = Arc.new(Sq { s: 3.0 })
+    let s2 = s.clone()
+    let h = std.thread.spawn(move || s2.area())
+    println("{} {}", h.join(), Arc.strong_count(&s))
+    let x = Rc.new(5)
+    println("{:?} {}", Rc.try_unwrap(x), std.mem.size_of[Rc[dyn Shape]]())
+}

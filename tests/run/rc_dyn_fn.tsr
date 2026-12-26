@@ -1,0 +1,68 @@
+// §8.10.1・§8.10.6：Rc[dyn Tr] の上位トレイトへの変換、Rc・Arc の dyn Fn の呼出し、Weak[dyn Tr]
+use std.rc.{Rc, Weak}
+use std.sync.Arc
+use std.cell.RefCell
+use std.fmt.Debug
+trait Named { fn name(&self) -> String }
+trait Animal: Named { fn legs(&self) -> u32 }
+@derive(Debug)
+struct Dog { n: String }
+impl Named for Dog { fn name(&self) -> String { self.n.clone() } }
+impl Animal for Dog { fn legs(&self) -> u32 { 4 } }
+struct Holder { a: Rc[dyn Animal] }
+fn make() -> Rc[dyn Animal] { Rc.new(Dog { n: String.from("pochi") }) }
+fn show(n: Rc[dyn Named]) -> String { n.name() }
+fn arc_of(x: Arc[dyn Debug + Send + Share]) -> String { format("{:?}", x) }
+fn call_twice(f: &Rc[dyn Fn(i32) -> i32]) -> i32 { f(1) + f(2) }
+fn main() {
+    let a = make()
+    let h = Holder { a: a.clone() }
+    let up: Rc[dyn Named] = h.a.clone()
+    println("{} {} {}", show(up), a.legs(), Rc.strong_count(&a))
+    let f: Rc[dyn Fn(i32) -> i32] = Rc.new(|x| x * 3)
+    let g = f.clone()
+    println("{} {} {}", f(4), g(5), call_twice(&f))
+    let cnt = Rc.new(std.cell.Cell.new(0))
+    let c2 = cnt.clone()
+    let inc: Arc[dyn Fn() -> i32 + Send + Share] = Arc.new(|| 10)
+    let inc2 = inc.clone()
+    let t = std.thread.spawn(move || inc2() + 1)
+    println("{} {}", t.join(), inc())
+    let k: Rc[dyn Fn()] = Rc.new(move || (*c2).set((*c2).get() + 1))
+    k(); k()
+    println("{}", (*cnt).get())
+    let w: Weak[dyn Animal] = Rc.downgrade(&a)
+    println("{:?}", w.upgrade().map(|x| x.name()))
+    let shared: Rc[RefCell[Vec[i32]]] = Rc.new(RefCell.new(Vec.new()))
+    shared.borrow_mut().push(2)
+    println("{:?}", shared)
+    println("{}", arc_of(Arc.new(Dog { n: String.from("x") })))
+    let mut v: Vec[Rc[dyn Debug]] = Vec.new()
+    v.push(Rc.new(1))
+    v.push(Rc.new("two"))
+    v.push(Rc.new(3.5))
+    println("{:?}", v)
+    let c = Rc.new(Dog { n: String.from("c") })
+    let d: Rc[dyn Animal] = c.clone()
+    println("{} {}", Rc.strong_count(&c), Rc.ptr_eq(&d, &(c as Rc[dyn Animal])))
+    weak_dyn()
+}
+
+
+
+trait Tr2 { fn v(&self) -> i32 }
+struct WA { x: i32 }
+impl Tr2 for WA { fn v(&self) -> i32 { self.x } }
+fn weak_dyn() {
+    let r = Rc.new(WA { x: 5 })
+    let w: Weak[WA] = Rc.downgrade(&r)
+    let wd: Weak[dyn Tr2] = w.clone()
+    let empty: Weak[dyn Tr2] = Weak[WA].new()
+    println("{:?} {} {}", wd.upgrade().map(|t| t.v()), empty.upgrade().is_none(), empty.strong_count())
+    std.mem.drop(r)
+    println("{}", wd.upgrade().is_none())
+    let a = Arc.new(WA { x: 8 })
+    let aw0 = Arc.downgrade(&a)
+    let aw: std.sync.Weak[dyn Tr2 + Send + Share] = aw0
+    println("{:?}", aw.upgrade().map(|t| t.v()))
+}

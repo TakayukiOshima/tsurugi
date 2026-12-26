@@ -1,0 +1,19 @@
+// expect: ok
+// §8.10.1：Rc[T]・Arc[T]・Weak[T] は Rc[dyn Tr]・Arc[dyn Tr]・Weak[dyn Tr] に型強制できる。上位トレイトへの変換もできる
+use std.rc.{Rc, Weak}
+use std.sync.Arc
+trait Named { fn name(&self) -> String }
+trait Animal: Named { fn legs(&self) -> u32 }
+struct Dog {}
+impl Named for Dog { fn name(&self) -> String { String.from("dog") } }
+impl Animal for Dog { fn legs(&self) -> u32 { 4 } }
+fn take(a: Rc[dyn Animal]) -> u32 { a.legs() }
+fn main() {
+    let d = Rc.new(Dog {})
+    let a: Rc[dyn Animal] = d.clone()
+    let n: Rc[dyn Named] = a.clone()
+    let w: Weak[dyn Animal] = Rc.downgrade(&a)
+    let s: Arc[dyn Named + Send + Share] = Arc.new(Dog {})
+    let f: Rc[dyn Fn(i32) -> i32] = Rc.new(|x| x + 1)
+    println("{} {} {} {} {}", take(d), n.name(), w.strong_count(), s.name(), f(1))
+}

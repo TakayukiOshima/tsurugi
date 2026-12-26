@@ -453,7 +453,7 @@ fn main() {
 
 **条項 8.10.1（型と表現）**
 
-1. `dyn Trait` は unsized（§4.14）であり、ポインタの後ろにのみ置ける：`&dyn Trait`・`&mut dyn Trait`・`Box[dyn Trait]`・`*const dyn Trait`・`*mut dyn Trait`。総称型の引数にもなる（`Vec[Box[dyn Trait]]`、`Option[&dyn Trait]`）。
+1. `dyn Trait` は unsized（§4.14）であり、ポインタの後ろにのみ置ける：`&dyn Trait`・`&mut dyn Trait`・`Box[dyn Trait]`・`Rc[dyn Trait]`・`Arc[dyn Trait]`・`std.rc.Weak[dyn Trait]`・`std.sync.Weak[dyn Trait]`・`*const dyn Trait`・`*mut dyn Trait`。総称型の引数にもなる（`Vec[Box[dyn Trait]]`、`Option[&dyn Trait]`）。
 2. `Trait` は型引数を持ってよい（`dyn Visitor[i64]`）。`dyn` の後に書ける主トレイトは1つだけである（`dyn A + B` は E2019）。上位トレイトのメソッドも呼べるので、複数のトレイトが必要なら、それらを上位トレイトに持つトレイトを定義する。
 3. 主トレイトに加えて、自動トレイト `Send`・`Share`（§7.12）と、ライフタイム境界を1つ `+` でつないで書ける：`dyn Trait + Send`、`dyn Fn() + Send + Share`、`dyn Trait + 'static`、`dyn Trait + 'a`、`dyn Trait + '_`。ライフタイム境界は、具体型に含まれる参照の生存期間の下限である（条項 8.10.5）。ライフタイム境界を2つ以上書くと E2019。自動トレイトだけの `dyn Send` も書け、このとき主トレイトは `Send` である。
 4. `dyn Trait + Send` は `Trait` と `Send` を実装する型として扱う（`Share` も同様）。自動トレイトの順序は意味を持たない（`dyn T + Send + Share` と `dyn T + Share + Send` は同じ型）。自動トレイトの集合が異なる `dyn` は異なる型である。
@@ -466,6 +466,8 @@ fn main() {
 | `&T`・`&mut T` | `&dyn Trait` |
 | `&mut T` | `&mut dyn Trait` |
 | `Box[T]` | `Box[dyn Trait]` |
+| `Rc[T]`・`Arc[T]` | `Rc[dyn Trait]`・`Arc[dyn Trait]` |
+| `std.rc.Weak[T]`・`std.sync.Weak[T]` | `std.rc.Weak[dyn Trait]`・`std.sync.Weak[dyn Trait]` |
 
 期待される型が `dyn Trait + Send` のように自動トレイトを持つなら、`T` はそれらも実装しなければならない（E2020）。
 
@@ -473,7 +475,7 @@ fn main() {
 
 `&T` から `&mut dyn Trait` には変換できない（E2001）。
 
-**上位トレイトへの変換（upcasting）**：`B` が `A` の上位トレイト（推移的に。引数も一致する）なら、`&dyn A` → `&dyn B`、`&mut dyn A` → `&mut dyn B`、`Box[dyn A]` → `Box[dyn B]`、生ポインタの同様の変換を期待される型が明らかな位置で行う。自動トレイトは減らすことだけができる（`Box[dyn A + Send]` → `Box[dyn B + Send]`・`Box[dyn B]`）。データへのポインタはそのままで、vtable を上位トレイトのものに替える。関数のトレイト（`dyn Fn…`）どうしの変換はない。
+**上位トレイトへの変換（upcasting）**：`B` が `A` の上位トレイト（推移的に。引数も一致する）なら、`&dyn A` → `&dyn B`、`&mut dyn A` → `&mut dyn B`、`Box[dyn A]` → `Box[dyn B]`、`Rc`・`Arc`・`Weak`・生ポインタの同様の変換を期待される型が明らかな位置で行う。自動トレイトは減らすことだけができる（`Box[dyn A + Send]` → `Box[dyn B + Send]`・`Box[dyn B]`）。データへのポインタはそのままで、vtable を上位トレイトのものに替える。関数のトレイト（`dyn Fn…`）どうしの変換はない。
 
 ```tsurugi
 trait Named { fn name(&self) -> String }
@@ -528,7 +530,7 @@ fn main() {
 
 1. `x: &dyn Trait`（`&mut dyn Trait`・`Box[dyn Trait]` も同様）に対する `x.m(…)` は、`Trait` とその上位トレイトのメソッド `m` を vtable から引いて呼ぶ。既定メソッドを上書きしていない型では既定メソッドが呼ばれる。探索順（§5.7）では、`dyn` のメソッドは固有メソッドの次に探す。
 2. `dyn Trait` は `Trait` と上位トレイトを実装する型として扱われるので、`T: Trait` を要求する総称関数の `&T` の引数に `&dyn Trait` を渡せる（`T = dyn Trait`）。
-3. `Box[dyn Trait]` を drop すると、vtable の解放処理で具体型を drop（§7.3）してから領域を解放する。
+3. `Box[dyn Trait]` を drop すると、vtable の解放処理で具体型を drop（§7.3）してから領域を解放する。`Rc[dyn Trait]`・`Arc[dyn Trait]` は最後の強参照の drop で具体型を drop し、弱参照もなくなったときに領域を解放する。領域の大きさ・整列は vtable から得る。
 4. トレイトを定義したパッケージは、`impl dyn Trait { … }` で `dyn Trait` に固有メソッドを加えられる（`std.any` の `downcast_ref` など、§13.10a）。ほかのパッケージでは E2031。`dyn Trait + Send` は `dyn Trait` とは別の型として固有メソッドを持てる。
 
 **条項 8.10.5（ライフタイム）**：トレイトオブジェクトは具体型を忘れるため、具体型に含まれる参照の生存期間の下限をライフタイム境界として型に持つ。満たさなければ E3003・E3004 などの借用検査のエラーになる。
@@ -590,7 +592,7 @@ fn main() {
 ```
 
 1. 変換：具体型 `T` が `Fn(A…) -> R`（`FnMut`・`FnOnce` も同様、§8.12 の組込みの実装による）を実装すれば、条項 8.10.2 の型強制で `&dyn Fn(A…) -> R`・`&mut dyn FnMut(A…) -> R`・`Box[dyn FnOnce(A…) -> R]` などにできる。`T` はクロージャ・関数項目・関数ポインタ、それらへの参照のどれでもよい。引数・戻り値の型が合わない、または呼出し方が足りない（`FnOnce` にしかならないクロージャを `dyn Fn` にする）ときは E2020。
-2. 呼出し：`f(a…)` で呼ぶ。呼出し方の規則は §5.11.2 と同じで、`dyn Fn` は `&`・`&mut`・`Box` を通して、`dyn FnMut` は `&mut`・`Box` を通して呼べる（`&dyn FnMut` を通すと E2055）。`dyn FnOnce` は `Box[dyn FnOnce…]` を値で渡して呼ぶ（参照を通すと E2056）。呼出しで Box の中の値は取り出されて呼ばれ、Box の領域は解放される。
+2. 呼出し：`f(a…)` で呼ぶ。呼出し方の規則は §5.11.2 と同じで、`dyn Fn` は `&`・`&mut`・`Box`・`Rc`・`Arc` を通して、`dyn FnMut` は `&mut`・`Box` を通して呼べる（`&dyn FnMut` を通すと E2055。中身を共有する `Rc[dyn FnMut…]`・`Arc[dyn FnMut…]`・`Rc[dyn FnOnce…]` は呼べず E2021）。`dyn FnOnce` は `Box[dyn FnOnce…]` を値で渡して呼ぶ（参照を通すと E2056）。呼出しで Box の中の値は取り出されて呼ばれ、Box の領域は解放される。
 3. `Box[dyn Fn…]` は中身と同じ関数のトレイトを実装する。したがって `F: Fn(i64) -> i64` を要求する総称関数に `&dyn Fn(i64) -> i64` や `Box[dyn Fn(i64) -> i64]` を渡せる。`Box[dyn Fn…]`・`Box[dyn FnMut…]` を値で呼ぶ（`FnOnce` として使う）と、呼出しの後で Box を解放する。
 4. 推論：クロージャの引数・戻り値の型を書かないとき、期待される型が `dyn Fn(A…) -> R` を含めば（`&dyn Fn…`、`Box.new(…)` の結果が `Box[dyn Fn…]` として期待される場合など）、そこから推論する（§5.11）。
 5. 引数・戻り値の型の中で省略した参照（`dyn Fn(&str) -> usize`）は、関数ポインタ型（§4.11）と同じく、呼出しごとに決まる生存期間を表す。構造体のフィールドにもライフタイム引数なしで書ける。

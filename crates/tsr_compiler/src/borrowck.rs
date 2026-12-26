@@ -658,7 +658,7 @@ fn peel_callable(t: &Ty, tcx: &Tcx) -> Ty {
     for _ in 0..8 {
         let next = match t.kind() {
             TyKind::Ref(_, _, i) => i.clone(),
-            TyKind::Adt(d, s) if Some(*d) == tcx.lang("Box") => match s.first() {
+            TyKind::Adt(d, s) if Some(*d) == tcx.lang("Box") || tcx.is_shared_ptr_adt(*d) => match s.first() {
                 Some(GenericArg::Ty(i)) => i.clone(),
                 _ => break,
             },

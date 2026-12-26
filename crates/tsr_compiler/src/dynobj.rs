@@ -205,11 +205,21 @@ impl Tcx {
         }
     }
 
-    /// `&T`・`*T`・`Box[T]` の T
+    /// 中身へのポインタを1つだけ持ち、`T → dyn Tr` の型強制ができる構造体（`Box`・`Rc`・`Arc` とそれぞれの `Weak`。§8.10.1）
+    pub fn is_dyn_ptr_adt(&self, d: DefId) -> bool {
+        ["Box", "Rc", "Arc", "RcWeak", "ArcWeak"].iter().any(|n| self.lang(n) == Some(d))
+    }
+
+    /// 中身を共有する所有ポインタ（`Rc`・`Arc`）。`dyn Fn` を中身に持てば呼べる（§8.10.6）
+    pub fn is_shared_ptr_adt(&self, d: DefId) -> bool {
+        ["Rc", "Arc"].iter().any(|n| self.lang(n) == Some(d))
+    }
+
+    /// `&T`・`*T`・`Box[T]`・`Rc[T]`・`Arc[T]` の T
     fn ptr_pointee(&self, t: &Ty) -> Option<Ty> {
         match t.kind() {
             TyKind::Ref(_, _, x) | TyKind::Ptr(_, x) => Some(x.clone()),
-            TyKind::Adt(d, s) if Some(*d) == self.lang("Box") => match s.first() {
+            TyKind::Adt(d, s) if self.is_dyn_ptr_adt(*d) => match s.first() {
                 Some(GenericArg::Ty(x)) => Some(x.clone()),
                 _ => None,
             },
@@ -316,7 +326,7 @@ impl Tcx {
         let pointee = |t: &Ty| -> Option<Ty> {
             match t.kind() {
                 TyKind::Ref(_, _, x) | TyKind::Ptr(_, x) => Some(x.clone()),
-                TyKind::Adt(d, s) if Some(*d) == self.lang("Box") => match s.first() {
+                TyKind::Adt(d, s) if self.is_dyn_ptr_adt(*d) => match s.first() {
                     Some(GenericArg::Ty(x)) => Some(x.clone()),
                     _ => None,
                 },

@@ -1,0 +1,8 @@
+// expect: error E2020
+// §8.10.4：Arc[dyn Tr] は Send・Share を書かなければ他のスレッドへ送れない
+use std.sync.Arc
+use std.fmt.Debug
+fn main() {
+    let r: Arc[dyn Debug] = Arc.new(1)
+    std.thread.spawn(move || println("{:?}", r)).join()
+}

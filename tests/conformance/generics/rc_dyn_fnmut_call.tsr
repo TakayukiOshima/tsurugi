@@ -1,0 +1,8 @@
+// expect: error E2021
+// §8.10.6：Rc・Arc の中身は共有されるので、Rc[dyn FnMut()] は呼べない（Fn に限る）
+use std.rc.Rc
+fn main() {
+    let mut n = 0
+    let f: Rc[dyn FnMut()] = Rc.new(move || n += 1)
+    f()
+}

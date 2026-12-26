@@ -1203,7 +1203,7 @@ impl<'a> FnCtxt<'a> {
                 self.demand_eq(self.span(e), &t, &s);
             }
             // Box[T] → Box[dyn Tr]（T: Tr）
-            (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db && Some(*da) == self.tcx.lang("Box") => {
+            (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db && self.tcx.is_dyn_ptr_adt(*da) => {
                 let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(b))) = (sa.first(), sb.first()) else { return };
                 let (a_s, b_s) = (self.shallow(a), self.shallow(b));
                 if let TyKind::Dyn(tr, ds, autos, ..) = b_s.kind() {
