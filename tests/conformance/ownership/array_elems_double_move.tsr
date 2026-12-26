@@ -1,0 +1,6 @@
+// expect: error E3001
+// 配列の要素で同じ値を2度ムーブできない（[s, s]）
+struct P { a: String, b: String }
+fn f(a: String, b: String) {}
+fn vec2(a: String, b: String) -> i32 { 0 }
+fn main() { let s = String.from("a"); let t = [s, s]; }

@@ -2360,10 +2360,8 @@ impl<'a> Checker<'a> {
             let t = blk.term();
             match &t.kind {
                 TermKind::Call { func, args, dest, .. } => {
-                    self.check_operand_use(func, &s, md, &move_sites, t.span);
-                    for a in args {
-                        self.check_operand_use(a, &s, md, &move_sites, t.span);
-                    }
+                    let ops: Vec<Operand> = std::iter::once(func).chain(args.iter()).cloned().collect();
+                    self.check_operands_seq(&ops, &s, md, &move_sites, t.span);
                     self.check_assign_target(dest, &s, md, t.span);
                 }
                 TermKind::SwitchInt { discr, .. } => self.check_operand_use(discr, &s, md, &move_sites, t.span),
@@ -2391,9 +2389,27 @@ impl<'a> Checker<'a> {
                 }
             }
             Rvalue::Len(p) | Rvalue::Discriminant(p) => self.check_place_init(p, s, md, ms, span, false),
-            _ => visit_rvalue_ops(rv, &mut |o| {
+            _ => {
+                let mut ops = vec![];
+                visit_rvalue_ops(rv, &mut |o| ops.push(o.clone()));
+                self.check_operands_seq(&ops, s, md, ms, span);
+            }
+        }
+    }
+
+    /// 1つの式（集成値・呼出し）の被演算子を左から順に調べる。前の被演算子でムーブした場所を
+    /// 後ろで再び使えば誤り（`(s, s)`・`f(s, s)`）
+    fn check_operands_seq(&mut self, ops: &[Operand], s: &InitState, md: &mut MoveData, ms: &HashMap<usize, Span>, span: Span) {
+        if ops.iter().filter(|o| matches!(o, Operand::Move(_))).count() == 0 || ops.len() < 2 {
+            for o in ops {
                 self.check_operand_use(o, s, md, ms, span);
-            }),
+            }
+            return;
+        }
+        let mut cur = s.clone();
+        for o in ops {
+            self.check_operand_use(o, &cur, md, ms, span);
+            InitAnalysis { md: &mut *md }.operand(&mut cur, o);
         }
     }
 

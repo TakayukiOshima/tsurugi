@@ -1,0 +1,6 @@
+// expect: error E3001
+// 呼出しの引数で同じ値を2度ムーブできない（f(s, s)）
+struct P { a: String, b: String }
+fn f(a: String, b: String) {}
+fn vec2(a: String, b: String) -> i32 { 0 }
+fn main() { let s = String.from("a"); f(s, s); }

@@ -1,0 +1,3 @@
+// expect: error E3001
+// 同じ式の中で2度ムーブした値は使えない（右辺の組 (s, s)）
+fn main() { let s = String.from("a"); let mut a = String.new(); let mut b = String.new(); (a, b) = (s, s); println("{}{}", a, b) }

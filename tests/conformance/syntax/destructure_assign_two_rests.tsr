@@ -1,0 +1,3 @@
+// expect: error E0015
+// 分割代入の左辺の .. は1つまで
+fn main() { let mut a = 0; let mut b = 0; (a, .., b, ..) = (1, 2, 3); println("{} {}", a, b) }

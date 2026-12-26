@@ -1,0 +1,3 @@
+// expect: error E2023
+// 複合代入（+=）の左辺は分割できない
+fn main() { let mut a = 0; let mut b = 0; (a, b) += (1, 2) }

@@ -1,0 +1,3 @@
+// expect: error E3010
+// 分割代入の代入先も、mut でない変数には2度目の代入ができない
+fn main() { let a = 0; let mut b = 0; (a, b) = (1, 2); println("{} {}", a, b) }

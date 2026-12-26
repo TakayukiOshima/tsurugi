@@ -1,0 +1,3 @@
+// expect: error E0010
+// _ は代入の左辺でだけ式として書ける
+fn main() { let x = _ }

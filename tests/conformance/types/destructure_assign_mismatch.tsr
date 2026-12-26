@@ -1,0 +1,3 @@
+// expect: error E2001
+// 分割代入の各要素の型は代入先の型と一致しなければならない
+fn main() { let mut a = 0; let mut b = ""; (a, b) = (1, 2); println("{} {}", a, b) }
