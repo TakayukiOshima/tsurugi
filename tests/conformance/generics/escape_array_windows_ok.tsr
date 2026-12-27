@@ -1,0 +1,27 @@
+// expect: ok
+// §13.5a・§13.5b：エスケープの反復子は Iterator[Item = char]・ExactSizeIterator・Display、array_windows・array_chunks は &[N]T を返し、
+// N は明示か使い方（型注釈）から決まる。get_disjoint_mut は [N]&mut T を返す
+use std.char.{EscapeDebug, EscapeDefault, EscapeUnicode}
+use std.slice.GetDisjointMutError
+use std.array.{ArrayWindows, ArrayChunks}
+fn count[I: ExactSizeIterator + Iterator[Item = char]](i: I) -> usize { i.len() }
+fn show[D: std.fmt.Display](d: D) -> String { format("{}", d) }
+fn main() {
+    let a: EscapeDebug = 'x'.escape_debug()
+    let b: EscapeDefault = '\n'.escape_default()
+    let c: EscapeUnicode = 'y'.escape_unicode()
+    println("{} {} {} {}", count(a.clone()), show(a), show(b), count(c))
+    let s: String = "a\tb".escape_debug().collect()
+    let t: std.str.EscapeDefault = "q".escape_default()
+    let v = [1u8, 2, 3, 4]
+    let w: ArrayWindows[u8, 2] = v.as_slice().array_windows()
+    let firsts: Vec[u8] = w.map(|p: &[2]u8| p[0]).collect()
+    let ch: ArrayChunks[u8, 3] = v.as_slice().array_chunks()
+    let rest: &[]u8 = ch.remainder()
+    let (h, r): (&[][2]u8, &[]u8) = v.as_slice().as_chunks()
+    let mut m = [1, 2, 3]
+    let r2: Result[[2]&mut i32, GetDisjointMutError] = m.as_mut_slice().get_disjoint_mut([0, 2])
+    match r2 { Ok([x, y]) => { *x += *y }, Err(_) => {} }
+    std.thread.sleep_until(std.time.Instant.now())
+    println("{} {} {:?} {:?} {} {} {:?}", s, t, firsts, rest, h.len(), r.len(), m)
+}
