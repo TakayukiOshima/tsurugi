@@ -1,0 +1,7 @@
+// expect: error E2001
+// §13.9.4：SeekFrom.End・Current の位置は i64（負で手前に動かす）、Start だけが u64
+use std.io.SeekFrom
+fn main() {
+    let p = SeekFrom.End(5u64)
+    println("{:?}", p)
+}

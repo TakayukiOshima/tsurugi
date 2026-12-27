@@ -1,0 +1,16 @@
+Ok("Jello world")
+Ok(6) Ok(6)
+world
+Err(InvalidInput)
+Ok(11)
+Err(AlreadyExists)
+Err(InvalidInput)
+Err(InvalidInput)
+Err(NotFound)
+Ok(0)
+Ok([0, 0, 0])
+"one\n" pos Ok(4)
+"three\n"
+Ok("ONE\ntwo\nThree\n")
+true Err(NotFound)
+[exit 0]

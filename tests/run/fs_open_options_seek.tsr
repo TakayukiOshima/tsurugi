@@ -1,0 +1,40 @@
+// backends: native
+// §13.9.4：OpenOptions（read・write・append・truncate・create・create_new と組合せの誤り）、File.create_new・set_len、
+// io.Seek と SeekFrom（File・BufReader・BufWriter、rewind・stream_position・stream_len）、fs.canonicalize
+use std.fs.{File, OpenOptions}
+use std.io.{Read, Write, Seek, SeekFrom, BufReader, BufRead, BufWriter, ErrorKind}
+fn main() {
+    let _ = std.fs.remove_dir_all("fs_oo_seek.d")
+    std.fs.create_dir("fs_oo_seek.d").unwrap()
+    let mut f = OpenOptions.new().write(true).create(true).open("fs_oo_seek.d/a.txt").unwrap()
+    f.write_all(b"hello").unwrap()
+    let mut g = OpenOptions.new().append(true).open("fs_oo_seek.d/a.txt").unwrap()
+    g.write_all(b" world").unwrap()
+    f.seek(SeekFrom.Start(0)).unwrap(); f.write_all(b"J").unwrap()
+    println("{:?}", std.fs.read_to_string("fs_oo_seek.d/a.txt"))
+    let mut r = File.open("fs_oo_seek.d/a.txt").unwrap()
+    println("{:?} {:?}", r.seek(SeekFrom.End(-5)), Seek.stream_position(&mut r))
+    let mut s = String.new(); r.read_to_string(&mut s).unwrap(); println("{}", s)
+    println("{:?}", r.seek(SeekFrom.Current(-100)).map_err(|e| e.kind()))
+    r.rewind().unwrap(); println("{:?}", r.stream_len())
+    println("{:?}", File.create_new("fs_oo_seek.d/a.txt").map(|_| 0).map_err(|e| e.kind()))
+    println("{:?}", OpenOptions.new().open("fs_oo_seek.d/a.txt").map(|_| 0).map_err(|e| e.kind()))
+    println("{:?}", OpenOptions.new().read(true).create(true).open("fs_oo_seek.d/b.txt").map(|_| 0).map_err(|e| e.kind()))
+    println("{:?}", OpenOptions.new().write(true).open("fs_oo_seek.d/none").map(|_| 0).map_err(|e| e.kind()))
+    let t = OpenOptions.new().write(true).truncate(true).open("fs_oo_seek.d/a.txt").unwrap()
+    println("{:?}", t.len())
+    t.set_len(3).unwrap(); println("{:?}", std.fs.read("fs_oo_seek.d/a.txt"))
+    // BufReader / BufWriter seek
+    std.fs.write("fs_oo_seek.d/l.txt", "one\ntwo\nthree\n").unwrap()
+    let mut br = BufReader.new(File.open("fs_oo_seek.d/l.txt").unwrap())
+    let mut line = String.new(); br.read_line(&mut line).unwrap()
+    println("{:?} pos {:?}", line, br.stream_position())
+    br.seek(SeekFrom.Current(4)).unwrap(); line.clear(); br.read_line(&mut line).unwrap(); println("{:?}", line)
+    let mut bw = BufWriter.new(OpenOptions.new().read(true).write(true).open("fs_oo_seek.d/l.txt").unwrap())
+    bw.write_all(b"ONE").unwrap(); bw.seek(SeekFrom.Start(8)).unwrap(); bw.write_all(b"T").unwrap(); std.mem.drop(bw)
+    println("{:?}", std.fs.read_to_string("fs_oo_seek.d/l.txt"))
+    let c = std.fs.canonicalize("fs_oo_seek.d/../fs_oo_seek.d/./l.txt").unwrap()
+    let cwd = std.env.current_dir().unwrap()
+    println("{} {:?}", c.as_str() == format("{}/fs_oo_seek.d/l.txt", cwd).as_str(), std.fs.canonicalize("fs_oo_seek.d/zz").map_err(|e| e.kind()))
+    std.fs.remove_dir_all("fs_oo_seek.d").unwrap()
+}

@@ -1,0 +1,8 @@
+// expect: error E2020
+// §13.9.4：標準入力は Seek を実装しない
+use std.io.Seek
+fn back[S: Seek](s: &mut S) -> u64 { s.rewind().unwrap(); 0 }
+fn main() {
+    let mut i = std.io.stdin()
+    println("{}", back(&mut i))
+}

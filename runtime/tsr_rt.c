@@ -482,6 +482,27 @@ int32_t tsr_file_open(const uint8_t *path, size_t path_len, int32_t mode) {
     return mode == 0 ? open(p, O_RDONLY) : open(p, O_RDWR | O_CREAT, 0600);
 }
 
+/* OpenOptions で開く（§13.9.4）。flags：1 読込み、2 書込み、4 なければ作る、8 必ず新しく作る、16 空にする */
+int32_t tsr_file_open_ex(const uint8_t *path, size_t path_len, int32_t flags) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) { errno = ENAMETOOLONG; return -1; }
+    int o = (flags & 1) && (flags & 2) ? O_RDWR : (flags & 2) ? O_WRONLY : O_RDONLY;
+    if (flags & 8) o |= O_CREAT | O_EXCL;
+    else if (flags & 4) o |= O_CREAT;
+    if (flags & 16) o |= O_TRUNC;
+    return open(p, o | O_CLOEXEC, 0644);
+}
+
+/* 正規の絶対パス（§13.9.4）：シンボリックリンク・`.`・`..` を解決する。なければ NULL */
+uint8_t *tsr_realpath(const uint8_t *path, size_t path_len, size_t *out_len) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) { errno = ENAMETOOLONG; return NULL; }
+    char *r = realpath(p, NULL);
+    if (!r) return NULL;
+    *out_len = strlen(r);
+    return (uint8_t *)r;
+}
+
 int64_t tsr_file_read_at(int32_t fd, uint8_t *buf, size_t len, uint64_t off) {
     size_t done = 0;
     while (done < len) {
@@ -501,6 +522,11 @@ int64_t tsr_file_write_at(int32_t fd, const uint8_t *buf, size_t len, uint64_t o
         done += (size_t)n;
     }
     return (int64_t)done;
+}
+
+/* 長さを変える（File.set_len、§13.9.4） */
+int32_t tsr_file_set_len(int32_t fd, uint64_t size) {
+    return ftruncate(fd, (off_t)size) == 0 ? 0 : -1;
 }
 
 int64_t tsr_file_len(int32_t fd) {
