@@ -25,4 +25,23 @@ impl[T] *mut T {
 pub fn null[T]() -> *const T { 0usize as *const T }
 pub fn null_mut[T]() -> *mut T { 0usize as *mut T }
 /// 確保していない、整列済みのダミーポインタ（長さ0の Vec 用）
+/// 先頭 p と要素数 len からスライスへの生ポインタを作る（`Box[[]T]`・`Rc[[]T]` を組み立てるのに使う）
+pub fn slice_from_raw_parts_mut[T](p: *mut T, len: usize) -> *mut []T {
+    // SAFETY: 参照を作るだけで読み書きはしない。生ポインタにしてすぐ手放す
+    unsafe { std.intrinsics.slice_from_raw_parts_mut(p, len) as *mut []T }
+}
 pub fn dangling[T]() -> *mut T { std.intrinsics.align_of[T]() as *mut T }
+
+/// `drop_in_place` をスライス（`Box[[]T]`・`Rc[[]T]` の中身など）に使ったときに呼ばれる：要素を順に drop する。
+///
+/// # Safety
+/// p から len 個の T が初期化済みで、以後使われないこと
+@lang("drop_slice")
+pub unsafe fn drop_slice[T](p: *mut T, len: usize) {
+    let mut i = 0usize
+    while i < len {
+        // SAFETY: 呼出し側の保証による
+        unsafe { std.intrinsics.drop_in_place(std.intrinsics.ptr_offset_mut(p, i)) }
+        i += 1
+    }
+}

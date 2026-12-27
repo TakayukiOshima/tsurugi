@@ -213,3 +213,55 @@ impl[T: std.cmp.Ord] std.cmp.Ord for Rc[T] {
 impl[T: std.hash.Hash] std.hash.Hash for Rc[T] {
     fn hash(&self, h: &mut std.hash.Hasher) { std.hash.Hash.hash(&**self, h) }
 }
+
+// ---- スライス・str を指す Rc（§7.11） ----
+
+/// n 個の T を置く領域を参照数つきで確保し、中身の先頭を返す（参照数は strong・weak とも 1。要素は未初期化）
+fn alloc_slice_with_header[T](n: usize) -> *mut T {
+    let align = std.intrinsics.align_of[T]()
+    let off = value_offset(align)
+    let size = off + n * std.intrinsics.size_of[T]()
+    let a = if align > 8 { align } else { 8 }
+    let base = std.alloc.alloc_raw(size, a)
+    unsafe {
+        // SAFETY: base は size バイト・整列 a の新しい領域。中身は off の位置、参照数はその直前の 16 バイト
+        if base.is_null() { std.sys.tsr_alloc_failed(size) }
+        let p = (base as usize + off) as *mut T
+        std.intrinsics.ptr_write(header(p), RcHeader { strong: 1, weak: 1 })
+        p
+    }
+}
+
+/// Vec の要素を新しい領域へ移す（Vec の領域は解放する）
+fn rc_slice_from_vec[T](mut v: Vec[T]) -> *mut []T {
+    let n = v.len()
+    let p = alloc_slice_with_header[T](n)
+    unsafe {
+        // SAFETY: p は n 個分の新しい領域。要素を写した後で v の長さを 0 にするので、要素は二重に drop されない
+        std.intrinsics.copy_nonoverlapping(v.as_ptr(), p, n)
+        v.set_len(0)
+    }
+    std.ptr.slice_from_raw_parts_mut(p, n)
+}
+
+impl[T] std.convert.From[Vec[T]] for Rc[[]T] {
+    fn from(v: Vec[T]) -> Rc[[]T] { Rc { ptr: rc_slice_from_vec(v) } }
+}
+impl['a, T: std.clone.Clone] std.convert.From[&'a []T] for Rc[[]T] {
+    fn from(s: &'a []T) -> Rc[[]T] { Rc { ptr: rc_slice_from_vec(s.to_vec()) } }
+}
+impl[T] std.convert.From[Box[[]T]] for Rc[[]T] {
+    fn from(b: Box[[]T]) -> Rc[[]T] { Rc { ptr: rc_slice_from_vec(b.into_vec()) } }
+}
+impl['a] std.convert.From[&'a str] for Rc[str] {
+    fn from(s: &'a str) -> Rc[str] { Rc { ptr: rc_slice_from_vec(s.as_bytes().to_vec()) as *mut str } }
+}
+impl std.convert.From[String] for Rc[str] {
+    fn from(s: String) -> Rc[str] { Rc { ptr: rc_slice_from_vec(s.into_bytes()) as *mut str } }
+}
+impl[T] std.iter.FromIterator[T] for Rc[[]T] {
+    fn from_iter[I: std.iter.IntoIterator[Item = T]](it: I) -> Rc[[]T] {
+        let v: Vec[T] = it.into_iter().collect()
+        Rc { ptr: rc_slice_from_vec(v) }
+    }
+}

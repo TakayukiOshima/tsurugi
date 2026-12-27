@@ -1,0 +1,4 @@
+// expect: error E2020
+// Rc[str] は整数からは作れない
+use std.rc.Rc
+fn main() { let r: Rc[str] = Rc.from(5) }

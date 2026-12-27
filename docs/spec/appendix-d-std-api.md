@@ -1805,9 +1805,18 @@ pub fn null_mut[T]() -> *mut T
 ```
 
 ```tsurugi
+pub fn slice_from_raw_parts_mut[T](p: *mut T, len: usize) -> *mut []T
+```
+確保していない、整列済みのダミーポインタ（長さ0の Vec 用） 先頭 p と要素数 len からスライスへの生ポインタを作る（`Box[[]T]`・`Rc[[]T]` を組み立てるのに使う）
+
+```tsurugi
 pub fn dangling[T]() -> *mut T
 ```
-確保していない、整列済みのダミーポインタ（長さ0の Vec 用）
+
+```tsurugi
+pub unsafe fn drop_slice[T](p: *mut T, len: usize)
+```
+`drop_in_place` をスライス（`Box[[]T]`・`Rc[[]T]` の中身など）に使ったときに呼ばれる：要素を順に drop する。  # Safety p から len 個の T が初期化済みで、以後使われないこと
 
 ## `std.intrinsics`
 
@@ -3019,6 +3028,10 @@ pub struct String
 - `pub fn truncate(&mut self, n: usize)` — 長さを n バイトに縮める。n が文字の境界でなければパニック
 - `pub fn split_off(&mut self, at: usize) -> String` — at バイト目以降を切り離して返す。at が文字の境界でなければパニック
 - `pub fn into_bytes(self) -> Vec[u8]`
+- `pub unsafe fn from_utf8_unchecked(v: Vec[u8]) -> String` — UTF-8 の検査をせずにバイト列から作る。  # Safety v は正しい UTF-8 であること
+- `pub fn shrink_to_fit(&mut self)` — 容量を長さまで縮める
+- `pub fn into_boxed_str(self) -> Box[str]` — 容量を長さに縮めて `Box[str]` にする
+- `pub fn leak['a](self) -> &'a mut str` — 領域を解放せずに手放し、文字列への可変参照を返す
 - `pub fn capacity(&self) -> usize`
 - `pub fn reserve(&mut self, additional: usize)`
 - `pub fn pop(&mut self) -> Option[char]` — 末尾の文字を取り除いて返す
@@ -3161,6 +3174,10 @@ pub struct Vec[T]
 - `pub fn as_ptr(&self) -> *const T`
 - `pub fn as_mut_ptr(&mut self) -> *mut T`
 - `pub unsafe fn set_len(&mut self, n: usize)` — 長さを n にする（要素を drop も初期化もしない）。n は容量以下で、先頭の n 個は初期化済みでなければならない
+- `pub unsafe fn from_raw_parts(p: *mut T, len: usize, cap: usize) -> Vec[T]` — 先頭・長さ・容量から Vec を作り直す。  # Safety p は（容量が 0 でなければ）Vec と同じ確保の仕方で cap 個分確保した領域で、先頭の len 個が初期化済みであること
+- `pub fn shrink_to_fit(&mut self)` — 容量を長さまで縮める
+- `pub fn into_boxed_slice(mut self) -> Box[[]T]` — 容量を長さに縮めて `Box[[]T]` にする（§13.6）
+- `pub fn leak['a](self) -> &'a mut []T` — 領域を解放せずに手放し、要素への可変参照を返す（プログラムの終わりまで生きる値に使う）
 - `pub fn reserve(&mut self, additional: usize)`
 - `pub fn push(&mut self, value: T)`
 - `pub fn pop(&mut self) -> Option[T]`
@@ -3480,6 +3497,42 @@ pub unsafe fn box_free_moved[T](p: *mut T)
 
 - `fn hash(&self, h: &mut std.hash.Hasher)`
 
+**`impl[T] Box[[]T]`**
+
+- `pub fn into_vec(self) -> Vec[T]` — 領域をそのまま使って Vec にする（複写しない）
+
+**`impl Box[str]`**
+
+- `pub fn into_string(self) -> String` — 領域をそのまま使って String にする（複写しない）
+
+**`impl[T] std.convert.From[Vec[T]] for Box[[]T]`**
+
+- `fn from(v: Vec[T]) -> Box[[]T]`
+
+**`impl['a, T: std.clone.Clone] std.convert.From[&'a []T] for Box[[]T]`**
+
+- `fn from(s: &'a []T) -> Box[[]T]`
+
+**`impl['a] std.convert.From[&'a str] for Box[str]`**
+
+- `fn from(s: &'a str) -> Box[str]`
+
+**`impl std.convert.From[String] for Box[str]`**
+
+- `fn from(s: String) -> Box[str]`
+
+**`impl[T] std.convert.From[Box[[]T]] for Vec[T]`**
+
+- `fn from(b: Box[[]T]) -> Vec[T]`
+
+**`impl std.convert.From[Box[str]] for String`**
+
+- `fn from(b: Box[str]) -> String`
+
+**`impl[T] std.iter.FromIterator[T] for Box[[]T]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = T]](it: I) -> Box[[]T]`
+
 ## `std.rc`
 
 単一スレッド用の参照カウント（L-M-08、§7.11）  `Rc[T]` は強参照（中身を生かす）、`Weak[T]` は弱参照（中身を生かさない）。 強参照が0になると中身を drop し、強参照・弱参照がともに0になると領域を解放する。
@@ -3560,6 +3613,30 @@ pub struct Weak[T]
 **`impl[T: std.hash.Hash] std.hash.Hash for Rc[T]`**
 
 - `fn hash(&self, h: &mut std.hash.Hasher)`
+
+**`impl[T] std.convert.From[Vec[T]] for Rc[[]T]`**
+
+- `fn from(v: Vec[T]) -> Rc[[]T]`
+
+**`impl['a, T: std.clone.Clone] std.convert.From[&'a []T] for Rc[[]T]`**
+
+- `fn from(s: &'a []T) -> Rc[[]T]`
+
+**`impl[T] std.convert.From[Box[[]T]] for Rc[[]T]`**
+
+- `fn from(b: Box[[]T]) -> Rc[[]T]`
+
+**`impl['a] std.convert.From[&'a str] for Rc[str]`**
+
+- `fn from(s: &'a str) -> Rc[str]`
+
+**`impl std.convert.From[String] for Rc[str]`**
+
+- `fn from(s: String) -> Rc[str]`
+
+**`impl[T] std.iter.FromIterator[T] for Rc[[]T]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = T]](it: I) -> Rc[[]T]`
 
 ## `std.cell`
 
@@ -6029,6 +6106,30 @@ pub struct Once
 **`impl std.fmt.Debug for Once`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T] std.convert.From[Vec[T]] for Arc[[]T]`**
+
+- `fn from(v: Vec[T]) -> Arc[[]T]`
+
+**`impl['a, T: Clone] std.convert.From[&'a []T] for Arc[[]T]`**
+
+- `fn from(s: &'a []T) -> Arc[[]T]`
+
+**`impl[T] std.convert.From[Box[[]T]] for Arc[[]T]`**
+
+- `fn from(b: Box[[]T]) -> Arc[[]T]`
+
+**`impl['a] std.convert.From[&'a str] for Arc[str]`**
+
+- `fn from(s: &'a str) -> Arc[str]`
+
+**`impl std.convert.From[String] for Arc[str]`**
+
+- `fn from(s: String) -> Arc[str]`
+
+**`impl[T] std.iter.FromIterator[T] for Arc[[]T]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = T]](it: I) -> Arc[[]T]`
 
 ## `std.sys`
 

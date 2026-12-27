@@ -328,6 +328,7 @@ fn main() {
 2. 中身へは共有参照でのみアクセスできる（`DerefMut` を実装しないため、`*r = v` や `r.push(…)` は E2059、§5.4.5）。共有したまま変更するには `Rc[RefCell[T]]`・`Rc[Cell[T]]` とする。
 3. `Rc.strong_count(&r)`・`Rc.weak_count(&r)`・`Rc.ptr_eq(&a, &b)`、他に参照がなければ中身を可変で得る `Rc.get_mut(&mut r)`（`Option`）、強参照が1つなら中身を取り出す `Rc.try_unwrap(r)`（`Result`）を持つ。
 4. `Rc[T]` は `Rc[dyn Trait]` に型強制できる（§8.10.2）。`Rc[dyn Fn…]` は呼べる（§8.10.6）。表現は中身へのポインタ1つ（`dyn` なら vtable との組）で、参照の数は同じ領域の中身の直前に置く。
+5. **スライス・str を指す Rc**：`Rc[[N]T]` は `Rc[[]T]` に型強制できる（`Box`・`Arc` も同じ。要素の型は変わらない、E2001）。`Rc[[]T]` は `From[Vec[T]]`・`From[&[]T]`（`T: Clone`）・`From[Box[[]T]]`・`FromIterator[T]`（`collect()`）で、`Rc[str]` は `From[&str]`・`From[String]` で作る。中身は参照の数と同じ領域に1回の確保で置き（`Vec` の要素は移し、`&[]T` は複製する）、表現は（中身の先頭, 長さ）の組である。最後の強参照が drop されると要素をすべて drop する。`Rc[str]` は `Borrow[str]` を実装するので、`HashMap[Rc[str], V]` を `&str` で引ける（文字列のインターン）。`Rc[str]` は `Send` でない（E2020）。`Arc[[]T]`・`Arc[str]` も同じ From・`FromIterator` を持ち、`T: Send + Share` なら別のスレッドへ送れる。
 
 **条項 7.11.5（Weak）**：`std.rc.Weak[T]` は中身を生かさない弱参照である。
 

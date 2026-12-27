@@ -1,0 +1,32 @@
+// §7.11：スライスを指す Box・Rc・Arc は、中身の要素をすべて drop する。演算子の結果を借用して使っても drop する（§8.7）
+use std.rc.Rc
+use std.sync.Arc
+struct Noisy { id: i32 }
+impl Drop for Noisy {
+    fn drop(&mut self) { println("drop {}", self.id) }
+}
+struct V(i32)
+impl std.ops.Add for V {
+    type Output = Noisy
+    fn add(self, o: V) -> Noisy { Noisy { id: self.0 + o.0 } }
+}
+fn main() {
+    {
+        let b: Box[[]Noisy] = Box.new([Noisy { id: 1 }, Noisy { id: 2 }])
+        println("box {}", b.len())
+    }
+    {
+        let r: Rc[[]Noisy] = Rc.from(vec_of(10))
+        let r2 = r.clone()
+        drop_it(r)
+        println("rc still {}", r2[0].id)
+    }
+    {
+        let a: Arc[[]Noisy] = (20..22).map(|i| Noisy { id: i }).collect()
+        println("arc {}", a.len())
+    }
+    println("sum {}", (V(30) + V(1)).id)
+    println("end")
+}
+fn drop_it(r: Rc[[]Noisy]) { println("drop one rc {}", r.len()) }
+fn vec_of(base: i32) -> Vec[Noisy] { let mut v = Vec.new(); v.push(Noisy { id: base }); v.push(Noisy { id: base + 1 }); v }

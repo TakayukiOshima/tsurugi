@@ -1,0 +1,3 @@
+// expect: error E2036
+// Box[[]T] は Vec ではない（長さは変えられない。push はない）
+fn main() { let mut b: Box[[]i32] = Box.new([1, 2]); b.push(3) }

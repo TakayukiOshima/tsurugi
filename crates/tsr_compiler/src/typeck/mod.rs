@@ -1202,10 +1202,16 @@ impl<'a> FnCtxt<'a> {
                 }
                 self.demand_eq(self.span(e), &t, &s);
             }
-            // Box[T] → Box[dyn Tr]（T: Tr）
+            // Box[T] → Box[dyn Tr]（T: Tr）、Box[[N]T] → Box[[]T]（Rc・Arc も同じ）
             (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db && self.tcx.is_dyn_ptr_adt(*da) => {
                 let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(b))) = (sa.first(), sb.first()) else { return };
                 let (a_s, b_s) = (self.shallow(a), self.shallow(b));
+                if let (TyKind::Array(ea, _), TyKind::Slice(eb)) = (a_s.kind(), b_s.kind()) {
+                    if self.demand_eq(self.span(e), eb, ea) {
+                        self.add_adjust(e, Adjust::DynUnsize(t.clone()));
+                    }
+                    return;
+                }
                 if let TyKind::Dyn(tr, ds, autos, ..) = b_s.kind() {
                     if self.dyn_drop_autos(&a_s, &b_s) || self.dyn_upcast(&a_s, &b_s) {
                         self.add_adjust(e, Adjust::DynUnsize(t.clone()));
@@ -2072,9 +2078,19 @@ impl<'a> FnCtxt<'a> {
                 let Some((inputs, output)) = self.fn_def_sig(d, &substs) else { return Ty::error() };
                 // 戻り値の期待型を先に単一化すると、引数のクロージャ・リテラルの推論が進む
                 // ただし期待型がトレイトオブジェクトを含むなら行わない（Box.new(x) から Box[dyn Tr] への型強制のため）
+                // Box[[]T]・Rc[str] なども同じ（Box.new([a, b]) から Box[[]T] への型強制のため）
+                let tcx = self.tcx;
                 let has_dyn = |t: &Ty| {
                     let mut d = false;
-                    t.walk(&mut |x| d |= matches!(x.kind(), TyKind::Dyn(..)));
+                    t.walk(&mut |x| {
+                        d |= match x.kind() {
+                            TyKind::Dyn(..) => true,
+                            TyKind::Adt(a, s) if tcx.is_dyn_ptr_adt(*a) => {
+                                matches!(s.first(), Some(GenericArg::Ty(p)) if matches!(p.kind(), TyKind::Slice(_) | TyKind::Str))
+                            }
+                            _ => false,
+                        }
+                    });
                     d
                 };
                 let mut exp_inputs = None;

@@ -56,6 +56,24 @@ impl String {
         String { vec: self.vec.split_off(at) }
     }
     pub fn into_bytes(self) -> Vec[u8] { self.vec }
+    /// UTF-8 の検査をせずにバイト列から作る。
+    ///
+    /// # Safety
+    /// v は正しい UTF-8 であること
+    pub unsafe fn from_utf8_unchecked(v: Vec[u8]) -> String { String { vec: v } }
+    /// 容量を長さまで縮める
+    pub fn shrink_to_fit(&mut self) { self.vec.shrink_to_fit() }
+    /// 容量を長さに縮めて `Box[str]` にする
+    pub fn into_boxed_str(self) -> Box[str] {
+        let b = self.vec.into_boxed_slice()
+        // SAFETY: 中身は String の正しい UTF-8。[]u8 と str は同じ表現
+        unsafe { Box.from_raw(Box.into_raw(b) as *mut str) }
+    }
+    /// 領域を解放せずに手放し、文字列への可変参照を返す
+    pub fn leak['a](self) -> &'a mut str {
+        // SAFETY: 中身は正しい UTF-8
+        unsafe { std.intrinsics.str_from_utf8_unchecked_mut(self.vec.leak()) }
+    }
     pub fn capacity(&self) -> usize { self.vec.capacity() }
     pub fn reserve(&mut self, additional: usize) { self.vec.reserve(additional) }
     /// 末尾の文字を取り除いて返す

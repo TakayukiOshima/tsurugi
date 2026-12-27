@@ -1599,13 +1599,8 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     return;
                 }
                 // &[N]T → &[]T
-                let n = match from.builtin_deref().map(|x| x.1) {
-                    Some(t) => match t.kind() {
-                        TyKind::Array(_, Const::Val(n)) => *n,
-                        _ => 0,
-                    },
-                    None => 0,
-                };
+                // [N]T → []T（参照・生ポインタ・Box・Rc・Arc）
+                let n = self.tcx().array_unsize_len(&from, to).unwrap_or(0);
                 self.store(Prim::Ptr, &ptr, &dst.ptr);
                 let mp = self.gep(&dst.ptr, 8);
                 self.store(Prim::I64, &n.to_string(), &mp);
@@ -2210,6 +2205,17 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 self.store(Prim::Ptr, &g, &dst.ptr);
                 let mp = self.gep(&dst.ptr, 8);
                 self.store(Prim::I64, &s.len().to_string(), &mp);
+            }
+            "drop_in_place" if self.tcx().drop_slice_instance(&ty0).is_some() => {
+                // スライス：(先頭, 長さ) を std の drop_slice に渡して要素を順に drop する
+                let inst = self.tcx().drop_slice_instance(&ty0).unwrap();
+                if let V::Mem(fp) = self.operand(&args[0]) {
+                    let p = self.load(Prim::Ptr, &fp);
+                    let q = self.gep(&fp, 8);
+                    let n = self.load(Prim::I64, &q);
+                    let sym = self.g.fn_sym(&inst);
+                    self.emit(&format!("call void {}(ptr {}, i64 {})", sym, p, n));
+                }
             }
             "drop_in_place" => {
                 if self.tcx().may_need_drop(&ty0) {
