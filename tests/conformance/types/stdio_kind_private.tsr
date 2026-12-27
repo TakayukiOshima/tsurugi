@@ -1,0 +1,7 @@
+// expect: error E1020
+// §13.9.5：Stdio・ChildStdin などの中身は公開されていない
+use std.process.Stdio
+fn main() {
+    let s = Stdio.piped()
+    println("{}", s.kind)
+}

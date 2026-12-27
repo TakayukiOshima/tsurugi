@@ -959,6 +959,99 @@ int64_t tsr_spawn(const uint8_t *args, size_t len, size_t n) {
     return r == 0 ? (int64_t)pid : -1;
 }
 
+/* std.process.Command.spawn（§13.9.5）：標準入力・標準出力・標準エラー出力を、それぞれ受け継ぐ(0)・捨てる(1)・パイプ(2)・
+ * 渡した fd(3) にして起動する。modes = stdin | stdout << 2 | stderr << 4。fds[i] は入力では mode 3 の fd、出力ではパイプの親の側
+ * （CLOEXEC。パイプでなければ -1）。作業ディレクトリ（空なら同じ）・環境変数の追加（"K=V" を NUL 区切りで envc 個）も使う。
+ * 戻り値：pid（-1=起動できなかった。プログラムが見つからない・実行できないときも、子の exec の失敗をパイプで受け取って -1） */
+int64_t tsr_spawn_stdio(const uint8_t *argv_buf, size_t argv_len, size_t argc,
+                        const uint8_t *cwd, size_t cwd_len,
+                        const uint8_t *env_buf, size_t env_len, size_t envc,
+                        int32_t modes, int64_t *fds) {
+    if (argc == 0) return -1;
+    char **argv = calloc(argc + 1, sizeof(char *));
+    char *abuf = malloc(argv_len + 1);
+    char *ebuf = malloc(env_len + 1);
+    if (!argv || !abuf || !ebuf) { free(argv); free(abuf); free(ebuf); return -1; }
+    memcpy(abuf, argv_buf, argv_len);
+    abuf[argv_len] = 0;
+    memcpy(ebuf, env_buf, env_len);
+    ebuf[env_len] = 0;
+    size_t off = 0;
+    for (size_t i = 0; i < argc; i++) { argv[i] = abuf + off; off += strlen(abuf + off) + 1; }
+    char dir[4096];
+    int has_dir = cwd_len > 0 && path_cstr(dir, sizeof dir, cwd, cwd_len) == 0;
+    int pipes[3][2] = { { -1, -1 }, { -1, -1 }, { -1, -1 } };
+    int given[3] = { -1, -1, -1 };
+    int ok = 1;
+    for (int i = 0; i < 3; i++) {
+        int m = (modes >> (2 * i)) & 3;
+        if (m == 2 && pipe2(pipes[i], O_CLOEXEC) != 0) ok = 0;
+        if (m == 3) given[i] = (int)fds[i];
+    }
+    int errp[2] = { -1, -1 };
+    if (ok && pipe2(errp, O_CLOEXEC) != 0) ok = 0;
+    pid_t pid = -1;
+    if (ok) pid = fork();
+    if (pid == 0) {
+        for (int i = 0; i < 3; i++) {
+            int m = (modes >> (2 * i)) & 3;
+            int fd = -1;
+            if (m == 1) fd = open("/dev/null", i == 0 ? O_RDONLY : O_WRONLY);
+            if (m == 2) fd = i == 0 ? pipes[i][0] : pipes[i][1];
+            if (m == 3) fd = given[i];
+            /* 同じ番号なら dup2 は何もせず CLOEXEC が残るので、外す */
+            if (m != 0 && fd == i) { fcntl(fd, F_SETFD, 0); continue; }
+            if (m != 0 && (fd < 0 || dup2(fd, i) < 0)) { int e = errno; (void)!write(errp[1], &e, sizeof e); _exit(127); }
+        }
+        if (has_dir && chdir(dir) != 0) { int e = errno; (void)!write(errp[1], &e, sizeof e); _exit(127); }
+        size_t eo = 0;
+        for (size_t i = 0; i < envc; i++) { putenv(ebuf + eo); eo += strlen(ebuf + eo) + 1; }
+        execvp(argv[0], argv);
+        int e = errno;
+        (void)!write(errp[1], &e, sizeof e);
+        _exit(127);
+    }
+    /* 親：子の側の端を閉じ、exec が成功したか（エラーのパイプが何も書かれずに閉じたか）を見る */
+    for (int i = 0; i < 3; i++) {
+        int child_end = i == 0 ? pipes[i][0] : pipes[i][1];
+        if (child_end >= 0) close(child_end);
+    }
+    if (errp[1] >= 0) close(errp[1]);
+    int failed = pid < 0;
+    if (pid > 0) {
+        int e = 0;
+        ssize_t n;
+        do { n = read(errp[0], &e, sizeof e); } while (n < 0 && errno == EINTR);
+        if (n > 0) {
+            failed = 1;
+            int st;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        }
+    }
+    if (errp[0] >= 0) close(errp[0]);
+    for (int i = 0; i < 3; i++) {
+        int parent_end = i == 0 ? pipes[i][1] : pipes[i][0];
+        if (failed) { if (parent_end >= 0) close(parent_end); fds[i] = -1; }
+        else fds[i] = parent_end;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    free(argv); free(abuf); free(ebuf);
+    return failed ? -1 : (int64_t)pid;
+}
+
+/* パイプ・fd の読み書き（ChildStdin・ChildStdout・ChildStderr）。戻り値：バイト数（0=終わり）、-1=誤り */
+int64_t tsr_pipe_read(int64_t h, uint8_t *buf, size_t len) {
+    ssize_t n;
+    do { n = read((int)h, buf, len); } while (n < 0 && errno == EINTR);
+    return n < 0 ? -1 : (int64_t)n;
+}
+int64_t tsr_pipe_write(int64_t h, const uint8_t *buf, size_t len) {
+    ssize_t n;
+    do { n = write((int)h, buf, len); } while (n < 0 && errno == EINTR);
+    return n < 0 ? -1 : (int64_t)n;
+}
+void tsr_pipe_close(int64_t h) { if (h >= 0) close((int)h); }
+
 /* 子プロセスの終了を待つ。block=0 なら待たない。戻り値：-2=まだ動いている、-1=誤り、
  * それ以外は (終了コード) または 256+シグナル番号 */
 int64_t tsr_wait(int64_t pid, int32_t block) {

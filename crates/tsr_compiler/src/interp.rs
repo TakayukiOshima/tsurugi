@@ -168,6 +168,9 @@ pub struct Interp<'a> {
     panic_hook: Option<Ptr>,
     /// std.process で起動した子プロセス（pid → 子）
     children: HashMap<i64, std::process::Child>,
+    /// spawn（tsr_spawn_stdio）で作った子のパイプ（番号 → 端）
+    pipes: HashMap<i64, ChildPipe>,
+    next_pipe: i64,
     panicking: bool,
     fn_ptrs: Vec<Instance>,
     /// std.thread で作ったスレッド：(関数ポインタ, 引数)。実行を始めたら None。
@@ -182,6 +185,13 @@ pub struct Interp<'a> {
     vtable_ids: HashMap<(Ty, Ty), usize>,
     call_stack: Vec<(DefId, Span)>,
     pub exit_code: Option<i32>,
+}
+
+/// 子プロセスのパイプの端（インタプリタの std.process）
+enum ChildPipe {
+    In(std::process::ChildStdin),
+    Out(std::process::ChildStdout),
+    Err(std::process::ChildStderr),
 }
 
 pub enum Halt {
@@ -230,6 +240,8 @@ impl<'a> Interp<'a> {
             out: vec![],
             panic_hook: None,
             children: HashMap::new(),
+            pipes: HashMap::new(),
+            next_pipe: 1 << 40,
             panicking: false,
             fn_ptrs: vec![],
             threads: vec![],
@@ -1850,6 +1862,107 @@ impl<'a> Interp<'a> {
                     None => -1,
                 };
                 Bytes::from_u128(r as u64 as u128, 8)
+            }
+            "tsr_spawn_stdio" => {
+                use std::process::Stdio;
+                let split = |d: Vec<u8>| -> Vec<String> { d.split(|b| *b == 0).filter(|x| !x.is_empty()).map(|x| String::from_utf8_lossy(x).into_owned()).collect() };
+                let argv = split(self.read_scalar(args[0].ptr(0), args[1].to_u128() as u64, span)?.data);
+                let cwd = String::from_utf8_lossy(&self.read_scalar(args[3].ptr(0), args[4].to_u128() as u64, span)?.data).into_owned();
+                let envs = split(self.read_scalar(args[5].ptr(0), args[6].to_u128() as u64, span)?.data);
+                let modes = args[8].to_u128() as u32;
+                let fdp = args[9].ptr(0);
+                let given = self.read_scalar(fdp, 24, span)?.data;
+                let given_fd = |i: usize| i64::from_le_bytes(given[i * 8..i * 8 + 8].try_into().unwrap());
+                let mut pid: i64 = -1;
+                let mut out_fds = [-1i64; 3];
+                if let Some((prog, rest)) = argv.split_first() {
+                    let mut c = std::process::Command::new(prog);
+                    c.args(rest);
+                    if !cwd.is_empty() {
+                        c.current_dir(&cwd);
+                    }
+                    for e in &envs {
+                        if let Some((k, v)) = e.split_once('=') {
+                            c.env(k, v);
+                        }
+                    }
+                    for i in 0..3usize {
+                        let m = (modes >> (2 * i)) & 3;
+                        let st = match m {
+                            1 => Stdio::null(),
+                            2 => Stdio::piped(),
+                            3 => match self.pipes.remove(&given_fd(i)) {
+                                Some(ChildPipe::Out(o)) => Stdio::from(o),
+                                Some(ChildPipe::Err(o)) => Stdio::from(o),
+                                Some(ChildPipe::In(o)) => Stdio::from(o),
+                                None => Stdio::null(),
+                            },
+                            _ => Stdio::inherit(),
+                        };
+                        match i {
+                            0 => c.stdin(st),
+                            1 => c.stdout(st),
+                            _ => c.stderr(st),
+                        };
+                    }
+                    if let Ok(mut ch) = c.spawn() {
+                        pid = ch.id() as i64;
+                        let mut put = |p: ChildPipe, slot: usize, this: &mut Self| {
+                            let h = this.next_pipe;
+                            this.next_pipe += 1;
+                            this.pipes.insert(h, p);
+                            out_fds[slot] = h;
+                        };
+                        if let Some(x) = ch.stdin.take() {
+                            put(ChildPipe::In(x), 0, self);
+                        }
+                        if let Some(x) = ch.stdout.take() {
+                            put(ChildPipe::Out(x), 1, self);
+                        }
+                        if let Some(x) = ch.stderr.take() {
+                            put(ChildPipe::Err(x), 2, self);
+                        }
+                        self.children.insert(pid, ch);
+                    }
+                }
+                let mut b = Bytes::zeroed(24);
+                for (i, f) in out_fds.iter().enumerate() {
+                    let v = Bytes::from_u128(*f as u64 as u128, 8);
+                    b.data[i * 8..i * 8 + 8].copy_from_slice(&v.data);
+                }
+                self.write(fdp, &Bytes { data: b.data.clone(), init: vec![true; 24], prov: vec![] }, span)?;
+                Bytes::from_u128(pid as u64 as u128, 8)
+            }
+            "tsr_pipe_read" => {
+                use std::io::Read;
+                let h = args[0].to_u128() as u64 as i64;
+                let n = args[2].to_u128() as usize;
+                let mut buf = vec![0u8; n.min(1 << 20)];
+                let r: i64 = match self.pipes.get_mut(&h) {
+                    Some(ChildPipe::Out(o)) => o.read(&mut buf).map(|k| k as i64).unwrap_or(-1),
+                    Some(ChildPipe::Err(o)) => o.read(&mut buf).map(|k| k as i64).unwrap_or(-1),
+                    _ => -1,
+                };
+                if r > 0 {
+                    let k = r as usize;
+                    self.write(args[1].ptr(0), &Bytes { data: buf[..k].to_vec(), init: vec![true; k], prov: vec![] }, span)?;
+                }
+                Bytes::from_u128(r as u64 as u128, 8)
+            }
+            "tsr_pipe_write" => {
+                use std::io::Write;
+                let h = args[0].to_u128() as u64 as i64;
+                let data = self.read_scalar(args[1].ptr(0), args[2].to_u128() as u64, span)?.data;
+                let r: i64 = match self.pipes.get_mut(&h) {
+                    Some(ChildPipe::In(w)) => w.write(&data).map(|k| k as i64).unwrap_or(-1),
+                    _ => -1,
+                };
+                Bytes::from_u128(r as u64 as u128, 8)
+            }
+            "tsr_pipe_close" => {
+                let h = args[0].to_u128() as u64 as i64;
+                self.pipes.remove(&h);
+                Bytes::default()
             }
             "tsr_wait" => {
                 use std::os::unix::process::ExitStatusExt;

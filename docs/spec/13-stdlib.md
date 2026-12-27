@@ -513,7 +513,7 @@ fn main() {
 | `std.fs` | パスは `AsRef[Path]` を実装する値（`&str`・`String`・`&Path`・`PathBuf` とその参照、§13.9.3）で渡す。`read_to_string(path)`、`write(path, data)`、`read(path)`（バイト列）、`write_bytes`、`write_private`（所有者のみ読み書き可）、`exists`・`is_dir`・`create_dir`・`create_dir_all`・`remove_file`・`remove_dir`・`remove_dir_all`・`rename`・`copy`・`metadata`・`symlink_metadata`・`read_dir`・`current_dir`（§13.9.4）、位置を指定して読み書きする `File`（`open`・`open_rw`・`create`（あれば空にする）・`len`・`read_at`・`write_at`・`sync`、drop で閉じる）。`File` は `io.Read`・`io.Write` も実装し、`stream_position()` の位置から順に読み書きする（`seek_to` で変える）。失敗は `Result[_, IoError]` |
 | `std.io` | 標準入力の読込み（`read_line()`・`lines()`・`read_to_string()`・`stdin()`）、標準出力・標準エラー出力への書込み（`stdout()`・`stderr()`）、読み書きのトレイト `Read`・`Write`・`BufRead`、`BufReader`・`BufWriter`（§13.9.1）。失敗は `Result[_, std.io.Error]` |
 | `std.path` | 借用したパス `Path`・所有するパス `PathBuf`・構成要素 `Component`（§13.9.3） |
-| `std.process` | `exit(code)`、`abort()`、`id()`、`Command`（`new`/`arg`/`spawn`）、`Child`（`try_wait`/`wait`/`kill`/`id`）、`ExitStatus`、`Supervisor`（`new`/`start`/`poll`/`stop`/`pid`/`gave_up`）、`SupervisorEvent` |
+| `std.process` | `exit(code)`、`abort()`、`id()`、`Command`（`new`/`arg`/`stdin`/`stdout`/`stderr`/`spawn`/`output`/`start`）、`Stdio`（`inherit`/`null`/`piped`）、`Child`（`stdin`/`stdout`/`stderr`/`try_wait`/`wait`/`wait_with_output`/`kill`/`id`）、`ChildStdin`・`ChildStdout`・`ChildStderr`（§13.9.5）、`ExitStatus`、`Supervisor`（`new`/`start`/`poll`/`stop`/`pid`/`gave_up`）、`SupervisorEvent` |
 | `std.target` | 出力の対象の性質の定数（§3.12）：`OS`（`"linux"`・`"windows"`・`"none"`・`"uefi"`）、`FAMILY`（`"unix"`・`"windows"`・`"none"`）、`ARCH`（`"x86_64"`・`"aarch64"`・`"riscv64"`）、`EXE_SUFFIX`（Windows は `".exe"`） |
 | `std.time` | `Duration`（時間の長さ）、`Instant.now()`・`elapsed()`・`duration_since`（単調時計）、`SystemTime.now()`・`duration_since(UNIX_EPOCH)`・`unix_secs()`（実時間）（§13.9.2） |
 | `std.panic` | `set_hook`、`PanicInfo`（§9.5） |
@@ -630,6 +630,30 @@ fn main() {
 ```
 
 > **[v0.1 実装]** ランタイムの関数 `tsr_path_meta`・`tsr_create_dir`・`tsr_remove_dir`・`tsr_copy_file`・`tsr_chdir`・`tsr_setenv`・`tsr_unsetenv` が POSIX（`stat`・`lstat`・`mkdir`・`rmdir`・`chdir`・`setenv`）と Windows（`GetFileAttributesExW`・`CopyFileW`・`SetCurrentDirectoryW`・`SetEnvironmentVariableW`）で実装する。MIR インタプリタはファイルの関数を扱わない（環境変数の設定・削除は扱う）。Kura のメモリ上のファイルシステムは時刻と許可を持たないので、`modified()` は `UNIX_EPOCH`、`readonly()` は `false` になる。
+
+### 13.9.5 子プロセスの標準入出力（std.process）
+
+**条項 13.9.5**：
+1. `Command.stdin(s)`・`stdout(s)`・`stderr(s)` は子の標準入力・標準出力・標準エラー出力を指定する。`Stdio.inherit()`（親と同じもの。`spawn` の既定）、`Stdio.null()`（入力は空、出力は捨てる）、`Stdio.piped()`（親とのパイプ）を渡す。`stdin` は `S: Into[Stdio]` を受け取り、バイト列（`b"text"`・`&[]u8`・`Vec[u8]`）を渡すとそれを入力にする。ほかの子の `ChildStdout`・`ChildStderr` を渡すと、その出力をこの子の入力につなぐ（パイプライン）。`stdout`・`stderr` は `Stdio` だけを受け取る（バイト列は E2001）。`&str` は `Into[Stdio]` を実装しない（E2020。`as_bytes()` で渡す）。
+2. `spawn()` は作業ディレクトリ・環境変数・標準入出力の指定を使って起動し、待たずに `Child` を返す。プログラムが見つからない・実行できない・作業ディレクトリに移れないときは `Err`。`piped()` にしたものは `Child` の公開フィールド `stdin: Option[ChildStdin]`・`stdout: Option[ChildStdout]`・`stderr: Option[ChildStderr]` に入り、ほかは `None`。バイト列の入力は std が書いて閉じる（4 KiB を超えれば別のスレッドで書き、`wait` がそのスレッドを待つ。`Child.stdin` は `None`）。
+3. `ChildStdin` は `io.Write`、`ChildStdout`・`ChildStderr` は `io.Read` を実装し（§13.9.1。`BufReader` で包んで行ごとに読める）、`Send` なのでほかのスレッドへ渡せる。drop で閉じる。子が終わった後の書込みは `Err` になる（プロセスはシグナルで終わらない）。
+4. `wait()` は標準入力のパイプを先に閉じてから終了を待つ。`wait_with_output(self)` は標準入力のパイプを閉じ、標準出力・標準エラー出力のパイプを終わりまで読んでから終了を待ち、`Result[Output, io.Error]` を返す（両方がパイプなら、標準エラー出力は別のスレッドで並行して読むので、どちらかが詰まって止まることはない）。パイプにしなかった出力は空。`Child` は移動する（その後は使えない、E3001）。
+5. `output()`・`start()` は今までどおり、標準出力・標準エラー出力を常に集め、標準入力はバイト列を指定したときだけ渡す（`Stdio` の指定は空の入力として扱う）。時間の上限・資源の上限（§13.9 の表）はこの2つだけが使う。
+
+```tsurugi
+use std.process.{Command, Stdio}
+use std.io.{Read, Write}
+fn main() {
+    let mut c = Command.new("cat").stdin(Stdio.piped()).stdout(Stdio.piped()).spawn().unwrap()
+    let mut w = c.stdin.take().unwrap()
+    w.write_all(b"ping").unwrap()
+    std.mem.drop(w)
+    let o = c.wait_with_output().unwrap()
+    assert(o.status == 0 && o.stdout.as_slice() == b"ping".as_slice())
+}
+```
+
+> **[v1.97 実装]** ランタイムの関数 `tsr_spawn_stdio` が、POSIX では fork・dup2・execvp（exec の失敗は CLOEXEC のパイプで親に伝える）、Windows では `CreatePipe`・`CreateProcessW`（`STARTF_USESTDHANDLES`）で起動し、パイプは `tsr_pipe_read`・`tsr_pipe_write`・`tsr_pipe_close` で読み書きする。MIR インタプリタは処理系の `std::process` で同じことを行う（スレッドは協調的なので、パイプを読んで待つ間にほかのスレッドは動かない）。Kura では子プロセスを起動できない（`spawn` は `Err`）。
 
 ## 13.10 エラー型
 

@@ -1,0 +1,23 @@
+// expect: ok
+// §13.9.5：ChildStdin は io.Write、ChildStdout・ChildStderr は io.Read で、Send なのでほかのスレッドへ渡せる。stdin はバイト列も Stdio も受け取る
+use std.process.{Command, Child, ChildStdin, ChildStdout, Output, Stdio}
+use std.io.{Read, Write}
+fn feed[W: Write](w: &mut W) { w.write_all(b"x").unwrap() }
+fn drain[R: Read + Send + 'static](mut r: R) -> std.thread.JoinHandle[Vec[u8]] { std.thread.spawn(move || { let mut v = Vec.new(); let _ = r.read_to_end(&mut v); v }) }
+fn main() {
+    let data: Vec[u8] = Vec.from_slice(b"abc")
+    let _a = Command.new("cat").stdin(b"literal")
+    let _b = Command.new("cat").stdin(data.as_slice())
+    let _c = Command.new("cat").stdin(data)
+    let mut c: Child = Command.new("cat").stdin(Stdio.piped()).stdout(Stdio.piped()).stderr(Stdio.null()).spawn().unwrap()
+    let mut w: ChildStdin = c.stdin.take().unwrap()
+    feed(&mut w)
+    std.mem.drop(w)
+    let r: ChildStdout = c.stdout.take().unwrap()
+    let h = drain(r)
+    let _ = c.wait()
+    let mut d = Command.new("echo").stdout(Stdio.piped()).spawn().unwrap()
+    let next = Command.new("cat").stdin(d.stdout.take().unwrap()).stdout(Stdio.inherit())
+    let o: Result[Output, std.io.Error] = next.spawn().unwrap().wait_with_output()
+    println("{} {:?}", h.join().len(), o.is_ok())
+}

@@ -1,0 +1,39 @@
+// §13.9.5：Command.stdin・stdout・stderr と Stdio（piped・null・inherit・バイト列・ほかの子の出力）、Child のパイプ、wait_with_output
+use std.process.{Command, Stdio}
+use std.io.{Read, Write, BufRead, BufReader}
+fn main() {
+    // 標準入力と標準出力をパイプにして対話する
+    let mut c = Command.new("tr").args(&["a-z", "A-Z"]).stdin(Stdio.piped()).stdout(Stdio.piped()).spawn().unwrap()
+    let mut w = c.stdin.take().unwrap()
+    w.write_all(b"hello pipes\n").unwrap()
+    std.mem.drop(w)
+    let mut s = String.new()
+    c.stdout.take().unwrap().read_to_string(&mut s).unwrap()
+    print("tr: {}", s)
+    println("status: {:?}", c.wait())
+    // wait_with_output：標準出力と標準エラー出力を両方集める
+    let o = Command.new("sh").args(&["-c", "echo out; echo err 1>&2; exit 3"]).stdout(Stdio.piped()).stderr(Stdio.piped()).spawn().unwrap().wait_with_output().unwrap()
+    println("{} {:?} {:?}", o.status, String.from_utf8_lossy(o.stdout.as_slice()), String.from_utf8_lossy(o.stderr.as_slice()))
+    // null：出力を捨てる、入力は空
+    let o = Command.new("sh").args(&["-c", "cat; echo done"]).stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.null()).spawn().unwrap().wait_with_output().unwrap()
+    println("null: {:?}", String.from_utf8_lossy(o.stdout.as_slice()))
+    // バイト列を入力に（spawn でも、別スレッドが書く）
+    let o = Command.new("wc").arg("-c").stdin(b"12345").stdout(Stdio.piped()).spawn().unwrap().wait_with_output().unwrap()
+    println("bytes: {}", String.from_utf8_lossy(o.stdout.as_slice()).trim())
+    // パイプライン：printf | sort
+    let mut a = Command.new("printf").arg("b\\nc\\na\\n").stdout(Stdio.piped()).spawn().unwrap()
+    let b = Command.new("sort").stdin(a.stdout.take().unwrap()).stdout(Stdio.piped()).spawn().unwrap()
+    let o = b.wait_with_output().unwrap()
+    let _ = a.wait()
+    print("sorted: {}", String.from_utf8_lossy(o.stdout.as_slice()))
+    // 1 行ずつ読む
+    let mut c = Command.new("sh").args(&["-c", "for i in 1 2 3; do echo line$i; done"]).stdout(Stdio.piped()).spawn().unwrap()
+    let r = BufReader.new(c.stdout.take().unwrap())
+    for l in r.lines() { println("got {}", l.unwrap()) }
+    let _ = c.wait()
+    // 作業ディレクトリと環境変数
+    let o = Command.new("sh").args(&["-c", "echo $SPAWN_X; pwd"]).current_dir("/").env("SPAWN_X", "42").stdout(Stdio.piped()).spawn().unwrap().wait_with_output().unwrap()
+    print("cwd env: {}", String.from_utf8_lossy(o.stdout.as_slice()))
+    // 見つからないプログラムは Err
+    println("missing: {}", Command.new("no-such-program-xyz").spawn().is_err())
+}

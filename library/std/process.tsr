@@ -31,9 +31,18 @@ impl ExitStatus {
 
 fn status_of(v: i64) -> ExitStatus { if v >= 256 { ExitStatus.Signal((v - 256) as i32) } else { ExitStatus.Code(v as i32) } }
 
-/// 起動した子プロセス
+/// 起動した子プロセス。Command の stdin・stdout・stderr に Stdio.piped() を指定したものは、そのパイプを持つ
+/// （`take()` で取り出して使う。drop すると閉じる）
 pub struct Child {
     pid: i64
+    /// 子の標準入力へ書く端（Stdio.piped() のとき）
+    pub stdin: Option[ChildStdin]
+    /// 子の標準出力を読む端（Stdio.piped() のとき）
+    pub stdout: Option[ChildStdout]
+    /// 子の標準エラー出力を読む端（Stdio.piped() のとき）
+    pub stderr: Option[ChildStderr]
+    /// 標準入力にバイト列を指定したとき、それを書くスレッド（終了を待った後に join する）
+    feeder: Option[std.thread.JoinHandle[()]]
 }
 
 impl Child {
@@ -42,20 +51,137 @@ impl Child {
     pub fn try_wait(&mut self) -> Option[ExitStatus] {
         // SAFETY: tsr_wait は waitpid を呼ぶだけ
         let v = unsafe { std.sys.tsr_wait(self.pid, 0) }
-        if v < 0 { None } else { Some(status_of(v)) }
+        if v < 0 { None } else { self.join_feeder(); Some(status_of(v)) }
     }
-    /// 終わるまで待つ
+    /// 終わるまで待つ。標準入力のパイプは先に閉じる（子が入力の終わりを待って止まらないように）
     pub fn wait(&mut self) -> Option[ExitStatus] {
+        std.mem.drop(self.stdin.take())
         // SAFETY: 同上
         let v = unsafe { std.sys.tsr_wait(self.pid, 1) }
+        self.join_feeder()
         if v < 0 { None } else { Some(status_of(v)) }
+    }
+    /// 入力を書くスレッドを待つ（子が終わっていれば、読まれなかった分の書込みは失敗して終わっている）
+    fn join_feeder(&mut self) {
+        match self.feeder.take() { Some(h) => h.join(), None => {} }
     }
     /// 終了を求める（SIGTERM）
     pub fn kill(&mut self) -> bool {
         // SAFETY: tsr_kill は kill を呼ぶだけ
         unsafe { std.sys.tsr_kill(self.pid, 15) == 0 }
     }
+    /// 標準入力のパイプを閉じ、標準出力・標準エラー出力のパイプを終わりまで読んで（両方あれば並行して）、終了を待つ。
+    /// パイプにしなかった出力は空。status は output と同じ（シグナルなら 128＋番号）
+    pub fn wait_with_output(mut self) -> Result[Output, std.io.Error] {
+        std.mem.drop(self.stdin.take())
+        let out = self.stdout.take()
+        let err = self.stderr.take()
+        // 片方だけを読み続けると、もう片方のパイプが詰まって子が止まるので、標準エラー出力は別のスレッドで読む
+        let errs = match err {
+            Some(mut e) => Some(std.thread.spawn(move || { let mut v = Vec.new(); let r = std.io.Read.read_to_end(&mut e, &mut v); (v, r.is_ok()) })),
+            None => None
+        }
+        let mut stdout = Vec.new()
+        let mut ok = true
+        match out { Some(mut o) => { ok = std.io.Read.read_to_end(&mut o, &mut stdout).is_ok() }, None => {} }
+        let mut stderr = Vec.new()
+        match errs { Some(h) => { let (v, r) = h.join(); stderr = v; ok = ok && r }, None => {} }
+        let st = self.wait()
+        if !ok { return Err(std.io.Error.new(std.io.ErrorKind.Other, "cannot read the output of a child process")) }
+        let code = match st {
+            Some(ExitStatus.Code(c)) => c,
+            Some(ExitStatus.Signal(g)) => 128 + g,
+            None => return Err(std.io.Error.new(std.io.ErrorKind.Other, "cannot wait for a child process"))
+        }
+        Ok(Output { status: code, stdout: stdout, stderr: stderr, timed_out: false })
+    }
 }
+
+/// 子プロセスの標準入出力の指定（Command.stdin・stdout・stderr）
+pub struct Stdio {
+    /// 0=受け継ぐ、1=捨てる（null）、2=パイプ、3=渡したバイト列を入力にする、4=ほかの子のパイプ（fd）をつなぐ
+    kind: u32
+    data: Vec[u8]
+    fd: i64
+}
+
+impl Stdio {
+    /// 親と同じものを使う（spawn の既定）
+    pub fn inherit() -> Stdio { Stdio { kind: 0, data: Vec.new(), fd: -1 } }
+    /// 何もつながない（入力は空、出力は捨てる）
+    pub fn null() -> Stdio { Stdio { kind: 1, data: Vec.new(), fd: -1 } }
+    /// 親とのパイプにする（Child.stdin・stdout・stderr で読み書きする）
+    pub fn piped() -> Stdio { Stdio { kind: 2, data: Vec.new(), fd: -1 } }
+    fn take_fd(&mut self) -> i64 { let f = self.fd; self.fd = -1; f }
+}
+
+impl std.ops.Drop for Stdio {
+    fn drop(&mut self) {
+        // SAFETY: fd はこの Stdio が所有するパイプの端
+        if self.kind == 4 { unsafe { std.sys.tsr_pipe_close(self.take_fd()) } }
+    }
+}
+
+impl std.fmt.Debug for Stdio {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.write_str(match self.kind { 0 => "Inherit", 1 => "Null", 2 => "Piped", 3 => "Bytes", _ => "Pipe" })
+    }
+}
+
+/// 標準入力に渡すバイト列（`Command.stdin(b"text")`）
+impl From[&[]u8] for Stdio {
+    fn from(b: &[]u8) -> Stdio { Stdio { kind: 3, data: Vec.from_slice(b), fd: -1 } }
+}
+impl['a, comptime N: usize] From[&'a [N]u8] for Stdio {
+    fn from(b: &'a [N]u8) -> Stdio { Stdio { kind: 3, data: Vec.from_slice(b.as_slice()), fd: -1 } }
+}
+impl From[Vec[u8]] for Stdio {
+    fn from(b: Vec[u8]) -> Stdio { Stdio { kind: 3, data: b, fd: -1 } }
+}
+/// ほかの子の出力をこの子の入力につなぐ（パイプライン）
+impl From[ChildStdout] for Stdio {
+    fn from(mut o: ChildStdout) -> Stdio { Stdio { kind: 4, data: Vec.new(), fd: o.take() } }
+}
+impl From[ChildStderr] for Stdio {
+    fn from(mut o: ChildStderr) -> Stdio { Stdio { kind: 4, data: Vec.new(), fd: o.take() } }
+}
+
+/// 子の標準入力へ書く端（io.Write）。drop で閉じる（子は入力の終わりを読む）
+pub struct ChildStdin { h: i64 }
+/// 子の標準出力を読む端（io.Read）
+pub struct ChildStdout { h: i64 }
+/// 子の標準エラー出力を読む端（io.Read）
+pub struct ChildStderr { h: i64 }
+
+impl ChildStdout { fn take(&mut self) -> i64 { let h = self.h; self.h = -1; h } }
+impl ChildStderr { fn take(&mut self) -> i64 { let h = self.h; self.h = -1; h } }
+
+fn pipe_read(h: i64, buf: &mut []u8) -> Result[usize, std.io.Error] {
+    // SAFETY: buf は buf.len() バイトの書込み可能な領域。h はこの値が所有するパイプの端
+    let n = unsafe { std.sys.tsr_pipe_read(h, buf.as_mut_ptr(), buf.len()) }
+    if n < 0 { return Err(std.io.Error.new(std.io.ErrorKind.Other, "cannot read from a child process")) }
+    Ok(n as usize)
+}
+
+impl std.io.Write for ChildStdin {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, std.io.Error] {
+        // SAFETY: buf は buf.len() バイトの読込み可能な領域
+        let n = unsafe { std.sys.tsr_pipe_write(self.h, buf.as_ptr(), buf.len()) }
+        if n < 0 { return Err(std.io.Error.new(std.io.ErrorKind.Other, "cannot write to a child process (it may have exited)")) }
+        Ok(n as usize)
+    }
+    fn flush(&mut self) -> Result[(), std.io.Error] { Ok(()) }
+}
+impl std.io.Read for ChildStdout {
+    fn read(&mut self, buf: &mut []u8) -> Result[usize, std.io.Error] { pipe_read(self.h, buf) }
+}
+impl std.io.Read for ChildStderr {
+    fn read(&mut self, buf: &mut []u8) -> Result[usize, std.io.Error] { pipe_read(self.h, buf) }
+}
+// SAFETY: 各 drop は自分の端を1回だけ閉じる（Stdio に移した端は -1 にしてある）
+impl std.ops.Drop for ChildStdin { fn drop(&mut self) { unsafe { std.sys.tsr_pipe_close(self.h) } } }
+impl std.ops.Drop for ChildStdout { fn drop(&mut self) { unsafe { std.sys.tsr_pipe_close(self.h) } } }
+impl std.ops.Drop for ChildStderr { fn drop(&mut self) { unsafe { std.sys.tsr_pipe_close(self.h) } } }
 
 /// 子プロセスの実行結果（output の戻り値）
 @derive(Debug, Clone)
@@ -95,27 +221,36 @@ impl Limits {
     }
 }
 
-/// spawn は起動して待たない（作業ディレクトリ・環境変数・標準入力・時間の上限は output と start だけが使う）。
-/// start は output と同じ指定で起動して待たず、Process.poll で終わったかを見る（結果は output と同じ形）
+/// spawn は起動して待たない（作業ディレクトリ・環境変数・標準入出力の指定を使う。時間の上限・資源の上限は output と start だけが使う）。
+/// start は output と同じ指定で起動して待たず、Process.poll で終わったかを見る（結果は output と同じ形）。
+/// output と start は標準出力・標準エラー出力を常に集め、標準入力はバイト列を指定したときだけ渡す（ほかは空）
 pub struct Command {
     args: Vec[String]
     cwd: String
     env: Vec[String]
-    input: Vec[u8]
+    stdin_cfg: Stdio
+    stdout_cfg: Stdio
+    stderr_cfg: Stdio
     timeout_ms: u64
     limits: Limits
 }
 
 impl Command {
-    pub fn new(program: &str) -> Command { Command { args: Vec.from_slice(&[String.from(program)]), cwd: String.new(), env: Vec.new(), input: Vec.new(), timeout_ms: 0, limits: Limits.none() } }
+    pub fn new(program: &str) -> Command { Command { args: Vec.from_slice(&[String.from(program)]), cwd: String.new(), env: Vec.new(), stdin_cfg: Stdio.inherit(), stdout_cfg: Stdio.inherit(), stderr_cfg: Stdio.inherit(), timeout_ms: 0, limits: Limits.none() } }
     pub fn arg(mut self, a: &str) -> Command { self.args.push(String.from(a)); self }
     pub fn args(mut self, a: &[]&str) -> Command { for x in a.iter() { self.args.push(String.from(*x)) }; self }
     /// 作業ディレクトリ（空なら親と同じ）
     pub fn current_dir(mut self, dir: &str) -> Command { self.cwd = String.from(dir); self }
     /// 環境変数を追加・上書きする
     pub fn env(mut self, key: &str, value: &str) -> Command { self.env.push(format("{}={}", key, value)); self }
-    /// 標準入力に渡すデータ
-    pub fn stdin(mut self, data: &[]u8) -> Command { self.input = Vec.from_slice(data); self }
+    /// 標準入力：バイト列（`b"text"`・`&[]u8`・`Vec[u8]`）を渡すか、Stdio（inherit・null・piped、ほかの子の出力）を指定する
+    pub fn stdin[S: Into[Stdio]](mut self, s: S) -> Command { self.stdin_cfg = s.into(); self }
+    /// 標準出力の指定（spawn の既定は受け継ぐ。output・start は常に集める）
+    pub fn stdout(mut self, s: Stdio) -> Command { self.stdout_cfg = s; self }
+    /// 標準エラー出力の指定（同上）
+    pub fn stderr(mut self, s: Stdio) -> Command { self.stderr_cfg = s; self }
+    /// output・start に渡す入力（バイト列を指定したときだけ。ほかの指定では data は空）
+    fn input(&self) -> &[]u8 { self.stdin_cfg.data.as_slice() }
     /// 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
     pub fn timeout_ms(mut self, ms: u64) -> Command { self.timeout_ms = ms; self }
     /// 時間の上限を Duration で（ミリ秒に切り上げる。0 は無制限）
@@ -127,18 +262,57 @@ impl Command {
     /// 資源の上限（output と start だけが使う）
     pub fn limits(mut self, l: Limits) -> Command { self.limits = l; self }
 
+    /// 起動して待たずに返す。標準入出力は stdin・stdout・stderr の指定どおり（既定は受け継ぐ）。
+    /// 標準入力にバイト列を指定したときは、std が書いて閉じる（4 KiB を超えれば別のスレッドで。Child.stdin は None）。
+    /// プログラムが見つからない・実行できないときは Err
     pub fn spawn(&self) -> Result[Child, std.error.Error] {
-        let mut buf = Vec[u8].new()
+        let mut argv = Vec[u8].new()
         for a in self.args.iter() {
             if a.as_bytes().contains(&0u8) { return Err(std.error.Error.new("argument contains NUL")) }
-            buf.extend_from_slice(a.as_bytes())
-            buf.push(0u8)
+            argv.extend_from_slice(a.as_bytes())
+            argv.push(0u8)
         }
-        // SAFETY: buf は NUL 区切りの引数で、len と個数は buf と一致する
-        let pid = unsafe { std.sys.tsr_spawn(buf.as_ptr(), buf.len(), self.args.len()) }
+        let mut envb = Vec[u8].new()
+        for e in self.env.iter() {
+            if e.as_bytes().contains(&0u8) { return Err(std.error.Error.new("environment variable contains NUL")) }
+            envb.extend_from_slice(e.as_bytes())
+            envb.push(0u8)
+        }
+        let cfg = [&self.stdin_cfg, &self.stdout_cfg, &self.stderr_cfg]
+        let mut modes = 0i32
+        let mut fds = [-1i64; 3]
+        let mut i = 0usize
+        while i < 3 {
+            let m: i32 = match cfg[i].kind { 3 => 2, 4 => 3, k => k as i32 }
+            modes |= m << (2 * i as i32)
+            fds[i] = cfg[i].fd
+            i += 1
+        }
+        // SAFETY: すべてのバッファは有効なスライスで、ランタイムは呼出しのあいだに写し取る。fds は 3 つの i64
+        let pid = unsafe { std.sys.tsr_spawn_stdio(argv.as_ptr(), argv.len(), self.args.len(), self.cwd.as_ptr(), self.cwd.len(),
+            envb.as_ptr(), envb.len(), self.env.len(), modes, fds.as_mut_ptr()) }
         if pid < 0 { return Err(std.error.Error.new(format("cannot start {}", self.args[0]).as_str())) }
-        Ok(Child { pid: pid })
+        let mut child = Child {
+            pid: pid,
+            stdin: if fds[0] >= 0 { Some(ChildStdin { h: fds[0] }) } else { None },
+            stdout: if fds[1] >= 0 { Some(ChildStdout { h: fds[1] }) } else { None },
+            stderr: if fds[2] >= 0 { Some(ChildStderr { h: fds[2] }) } else { None },
+            feeder: None
+        }
+        if self.stdin_cfg.kind == 3 {
+            let mut w = child.stdin.take().unwrap()
+            if self.stdin_cfg.data.len() <= 4096 {
+                // パイプのバッファ（少なくとも 4 KiB）に収まるので、待たずに書いて閉じる（子が先に終わっていれば失敗を無視する）
+                let _ = std.io.Write.write_all(&mut w, self.stdin_cfg.data.as_slice())
+            } else {
+                // 書き終わる前に子の出力が詰まっても止まらないように、大きな入力は別のスレッドで書く
+                let data = self.stdin_cfg.data.clone()
+                child.feeder = Some(std.thread.spawn(move || { let _ = std.io.Write.write_all(&mut w, data.as_slice()) }))
+            }
+        }
+        Ok(child)
     }
+
 
     /// 起動して待たずに返す。作業ディレクトリ・環境変数・標準入力・時間の上限は output と同じに使い、
     /// 結果は Process.poll で受け取る（終わるまで標準出力・標準エラー出力を集める）
@@ -158,7 +332,7 @@ impl Command {
         self.limits.hand_over()
         // SAFETY: すべてのバッファは有効なスライスで、ランタイムは呼出しのあいだに写し取る
         let h = unsafe { std.sys.tsr_proc_start(argv.as_ptr(), argv.len(), self.args.len(), self.cwd.as_ptr(), self.cwd.len(),
-            envb.as_ptr(), envb.len(), self.env.len(), self.input.as_ptr(), self.input.len(), self.timeout_ms) }
+            envb.as_ptr(), envb.len(), self.env.len(), self.input().as_ptr(), self.input().len(), self.timeout_ms) }
         if h == -2 { return Err(StartError.Busy) }
         if h < 0 { return Err(StartError.Failed) }
         Ok(Process { h: h, done: false })
@@ -180,7 +354,7 @@ impl Command {
             let mut ep = std.ptr.null_mut[u8]()
             let mut el = 0usize
             let r = std.sys.tsr_process_run(argv.as_ptr(), argv.len(), self.args.len(), self.cwd.as_ptr(), self.cwd.len(),
-                envb.as_ptr(), envb.len(), self.env.len(), self.input.as_ptr(), self.input.len(), self.timeout_ms,
+                envb.as_ptr(), envb.len(), self.env.len(), self.input().as_ptr(), self.input().len(), self.timeout_ms,
                 &mut res as *mut i32, &mut op as *mut *mut u8, &mut ol as *mut usize, &mut ep as *mut *mut u8, &mut el as *mut usize)
             if r != 0 { return Err(std.fs.IoError { path: self.args[0].clone() }) }
             let mut out = Vec.new()

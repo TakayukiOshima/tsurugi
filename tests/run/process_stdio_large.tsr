@@ -1,0 +1,35 @@
+// backends: native
+// §13.9.5：大きな入力（パイプのバッファを超える）を spawn の標準入力に渡し、同時に出力を読む（詰まらない）。子が入力を読まずに終わっても止まらない
+use std.process.{Command, Stdio}
+use std.io.{Read, Write}
+fn main() {
+    let mut data = Vec.new()
+    let mut i = 0u32
+    while i < 200000 { data.extend_from_slice(b"0123456789"); i += 1 }
+    let o = Command.new("cat").stdin(data.clone()).stdout(Stdio.piped()).spawn().unwrap().wait_with_output().unwrap()
+    println("cat echoed {} bytes, equal: {}", o.stdout.len(), o.stdout == data)
+    // 自分で書く場合：書きながら別のスレッドで読む
+    let mut c = Command.new("wc").arg("-c").stdin(Stdio.piped()).stdout(Stdio.piped()).spawn().unwrap()
+    let mut w = c.stdin.take().unwrap()
+    let mut r = c.stdout.take().unwrap()
+    let reader = std.thread.spawn(move || { let mut s = String.new(); r.read_to_string(&mut s).unwrap(); s })
+    let chunk = [120u8; 1000]
+    let mut k = 0
+    while k < 3000 { w.write_all(&chunk).unwrap(); k += 1 }
+    std.mem.drop(w)
+    println("wc counted {}", reader.join().trim())
+    println("{:?}", c.wait())
+    // 入力を読まない子：書込みは失敗するが、wait は止まらない
+    let o = Command.new("true").stdin(data).stdout(Stdio.piped()).spawn().unwrap().wait_with_output().unwrap()
+    println("true: {} {}", o.status, o.stdout.len())
+    // 書く端に書き込んだ後に子が終わっていると、write は Err
+    let mut c = Command.new("true").stdin(Stdio.piped()).spawn().unwrap()
+    let _ = c.try_wait()
+    std.thread.sleep_ms(50)
+    let mut w = c.stdin.take().unwrap()
+    let mut failed = false
+    let mut n = 0
+    while n < 100 && !failed { failed = w.write_all(&chunk).is_err(); n += 1 }
+    println("write after exit fails: {}", failed)
+    println("{:?}", c.wait())
+}

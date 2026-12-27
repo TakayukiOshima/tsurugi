@@ -1,0 +1,6 @@
+// expect: error E2020
+// §13.9.5：stdin に &str は渡せない（as_bytes() でバイト列にする）
+use std.process.Command
+fn main() {
+    let c = Command.new("cat").stdin("text")
+}

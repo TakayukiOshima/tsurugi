@@ -1,0 +1,6 @@
+// expect: error E2001
+// §13.9.5：stdout・stderr は Stdio だけを受け取る（バイト列を渡せるのは stdin だけ）
+use std.process.Command
+fn main() {
+    let c = Command.new("cat").stdout(b"x")
+}

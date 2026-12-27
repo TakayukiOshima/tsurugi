@@ -1,0 +1,7 @@
+cat echoed 2000000 bytes, equal: true
+wc counted 3000000
+Some(Code(0))
+true: 0 0
+write after exit fails: true
+Some(Code(0))
+[exit 0]

@@ -1193,6 +1193,88 @@ int32_t tsr_kill(int64_t pid, int32_t sig) {
     return TerminateProcess(s->h, 128u + (UINT)sig) ? 0 : -1;
 }
 
+/* std.process.Command.spawn（§13.9.5。tsr_rt.c と同じ約束）：標準入出力を受け継ぐ(0)・捨てる(1)・パイプ(2)・渡したハンドル(3)にして起動し、
+ * パイプの親の側のハンドルを fds に入れる。子は tsr_spawn と同じ表に入れ、tsr_wait・tsr_kill で扱う */
+int64_t tsr_spawn_stdio(const uint8_t *argv_buf, size_t argv_len, size_t argc,
+                        const uint8_t *cwd, size_t cwd_len,
+                        const uint8_t *env_buf, size_t env_len, size_t envc,
+                        int32_t modes, int64_t *fds) {
+    if (argc == 0) return -1;
+    wchar_t *cmd = command_line(argv_buf, argv_len, argc);
+    wchar_t *env = env_block(env_buf, env_len, envc);
+    wchar_t *dir = cwd_len ? wide(cwd, cwd_len) : NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE child[3] = { NULL, NULL, NULL }, parent[3] = { NULL, NULL, NULL };
+    int close_child[3] = { 0, 0, 0 };
+    int ok = cmd != NULL;
+    for (int i = 0; i < 3 && ok; i++) {
+        int m = (modes >> (2 * i)) & 3;
+        if (m == 0) child[i] = GetStdHandle(i == 0 ? STD_INPUT_HANDLE : i == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+        if (m == 1) {
+            child[i] = CreateFileW(L"NUL", i == 0 ? GENERIC_READ : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+            if (child[i] == INVALID_HANDLE_VALUE) { child[i] = NULL; ok = 0; }
+            close_child[i] = 1;
+        }
+        if (m == 2) {
+            HANDLE r = NULL, w = NULL;
+            if (!CreatePipe(&r, &w, &sa, 0)) { ok = 0; break; }
+            child[i] = i == 0 ? r : w;
+            parent[i] = i == 0 ? w : r;
+            SetHandleInformation(parent[i], HANDLE_FLAG_INHERIT, 0);
+            close_child[i] = 1;
+        }
+        if (m == 3) {
+            child[i] = (HANDLE)(intptr_t)fds[i];
+            SetHandleInformation(child[i], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        }
+    }
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = child[0];
+    si.hStdOutput = child[1];
+    si.hStdError = child[2];
+    if (ok) ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, env, dir, &si, &pi);
+    free(cmd); free(env); free(dir);
+    for (int i = 0; i < 3; i++) {
+        if (close_child[i] && child[i]) CloseHandle(child[i]);
+        if (((modes >> (2 * i)) & 3) == 3) SetHandleInformation(child[i], HANDLE_FLAG_INHERIT, 0);
+    }
+    int slot = -1;
+    if (ok) {
+        CloseHandle(pi.hThread);
+        AcquireSRWLockExclusive(&g_lock);
+        for (int i = 0; i < TSR_SPAWN_MAX; i++) {
+            if (!g_spawned[i].h) { g_spawned[i].pid = pi.dwProcessId; g_spawned[i].h = pi.hProcess; g_spawned[i].sig = 0; slot = i; break; }
+        }
+        ReleaseSRWLockExclusive(&g_lock);
+        if (slot < 0) { TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess); ok = 0; }
+    }
+    for (int i = 0; i < 3; i++) {
+        if (!ok) { if (parent[i]) CloseHandle(parent[i]); fds[i] = -1; }
+        else fds[i] = parent[i] ? (int64_t)(intptr_t)parent[i] : -1;
+    }
+    return ok ? (int64_t)pi.dwProcessId : -1;
+}
+
+/* パイプの読み書き。書き手を閉じたパイプを読むと ERROR_BROKEN_PIPE になるので、終わり（0）として返す */
+int64_t tsr_pipe_read(int64_t h, uint8_t *buf, size_t len) {
+    DWORD got = 0;
+    if (!ReadFile((HANDLE)(intptr_t)h, buf, len > 0x40000000u ? 0x40000000u : (DWORD)len, &got, NULL)) {
+        return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
+    }
+    return (int64_t)got;
+}
+int64_t tsr_pipe_write(int64_t h, const uint8_t *buf, size_t len) {
+    DWORD put = 0;
+    if (!WriteFile((HANDLE)(intptr_t)h, buf, len > 0x40000000u ? 0x40000000u : (DWORD)len, &put, NULL)) return -1;
+    return (int64_t)put;
+}
+void tsr_pipe_close(int64_t h) { if (h >= 0) CloseHandle((HANDLE)(intptr_t)h); }
+
 int64_t tsr_getpid(void) { return (int64_t)GetCurrentProcessId(); }
 
 /* ---------- スレッド ---------- */
