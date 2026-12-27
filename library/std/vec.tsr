@@ -24,6 +24,47 @@ impl[T] Vec[T] {
     /// 長さを n にする（要素を drop も初期化もしない）。n は容量以下で、先頭の n 個は初期化済みでなければならない
     pub unsafe fn set_len(&mut self, n: usize) { self.len = n }
 
+    /// 先頭・長さ・容量から Vec を作り直す。
+    ///
+    /// # Safety
+    /// p は（容量が 0 でなければ）Vec と同じ確保の仕方で cap 個分確保した領域で、先頭の len 個が初期化済みであること
+    pub unsafe fn from_raw_parts(p: *mut T, len: usize, cap: usize) -> Vec[T] { Vec { ptr: p, cap: cap, len: len } }
+
+    /// 容量を長さまで縮める
+    pub fn shrink_to_fit(&mut self) {
+        let size = std.intrinsics.size_of[T]()
+        if self.cap == self.len || size == 0 { return }
+        unsafe {
+            // SAFETY: cap > len ≥ 0 なので領域は確保済み。len 個は新しい領域にそのまま残る
+            if self.len == 0 {
+                std.alloc.dealloc_raw(self.ptr as *mut u8, self.cap * size, std.intrinsics.align_of[T]())
+                self.ptr = std.ptr.dangling[T]()
+            } else {
+                let p = std.alloc.realloc_raw(self.ptr as *mut u8, self.cap * size, std.intrinsics.align_of[T](), self.len * size)
+                if p.is_null() { std.sys.tsr_alloc_failed(self.len * size) }
+                self.ptr = p as *mut T
+            }
+        }
+        self.cap = self.len
+    }
+
+    /// 容量を長さに縮めて `Box[[]T]` にする（§13.6）
+    pub fn into_boxed_slice(mut self) -> Box[[]T] {
+        self.shrink_to_fit()
+        let (p, n) = (self.ptr, self.len)
+        std.intrinsics.forget(self)
+        // SAFETY: p は容量 n の確保済みの領域（n が 0 か T の大きさが 0 なら確保していない）。Box の drop は大きさ n × size で解放する
+        unsafe { Box.from_raw(std.ptr.slice_from_raw_parts_mut(p, n)) }
+    }
+
+    /// 領域を解放せずに手放し、要素への可変参照を返す（プログラムの終わりまで生きる値に使う）
+    pub fn leak['a](self) -> &'a mut []T {
+        let (p, n) = (self.ptr, self.len)
+        std.intrinsics.forget(self)
+        // SAFETY: 領域は解放されなくなったので、どれだけ長く借用してもよい
+        unsafe { std.intrinsics.slice_from_raw_parts_mut(p, n) }
+    }
+
     pub fn reserve(&mut self, additional: usize) {
         let need = self.len + additional
         if need <= self.cap { return }

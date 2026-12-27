@@ -341,6 +341,37 @@ impl Tcx {
         }
     }
 
+    /// `drop_in_place[[]E]`（E は drop が必要）で呼ぶ、要素を順に drop する std の関数 `drop_slice[E](p, len)`
+    pub fn drop_slice_instance(&self, t: &Ty) -> Option<Instance> {
+        let TyKind::Slice(e) = t.kind() else { return None };
+        if !self.may_need_drop(e) {
+            return None;
+        }
+        let d = self.lang("drop_slice")?;
+        Some(self.resolve_instance(d, &vec![GenericArg::Ty(e.clone())].into()))
+    }
+
+    /// ポインタの型（参照・生ポインタ・Box・Rc・Arc）の指す先の型
+    pub fn unsize_pointee(&self, t: &Ty) -> Option<Ty> {
+        match t.kind() {
+            TyKind::Ref(_, _, x) | TyKind::Ptr(_, x) => Some(x.clone()),
+            TyKind::Adt(d, s) if self.is_dyn_ptr_adt(*d) => match s.first() {
+                Some(GenericArg::Ty(x)) => Some(x.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// 型強制 from → to が配列からスライスへの変換（`Box[[N]T] → Box[[]T]` など）なら、配列の長さ
+    pub fn array_unsize_len(&self, from: &Ty, to: &Ty) -> Option<u64> {
+        let (a, b) = (self.unsize_pointee(from)?, self.unsize_pointee(to)?);
+        match (a.kind(), b.kind()) {
+            (TyKind::Array(_, Const::Val(n)), TyKind::Slice(_)) => Some(*n as u64),
+            _ => None,
+        }
+    }
+
     /// オブジェクト安全でなければ、その理由（メッセージ ID と引数）
     pub fn object_safety_violation(&self, tr: DefId) -> Option<(&'static str, String)> {
         let mut all = vec![];

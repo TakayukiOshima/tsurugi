@@ -1,0 +1,14 @@
+box 2
+drop 1
+drop 2
+drop one rc 2
+rc still 10
+drop 10
+drop 11
+arc 2
+drop 20
+drop 21
+sum 31
+drop 31
+end
+[exit 0]

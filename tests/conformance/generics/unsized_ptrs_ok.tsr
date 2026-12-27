@@ -1,0 +1,23 @@
+// expect: ok
+// Box・Rc・Arc がスライスと str を指す：配列からの型強制、From、collect、汎用の関数、HashMap のキー、別スレッドへの Arc[str]
+use std.rc.Rc
+use std.sync.Arc
+use std.collections.HashMap
+fn total[T: Copy + std.ops.Add[Output = T] + Default](xs: Rc[[]T]) -> T {
+    let mut s = T.default()
+    for x in xs.iter() { s = s + *x }
+    s
+}
+fn longest(names: &[]Box[str]) -> usize { names.iter().map(|n| n.len()).max().unwrap_or(0) }
+fn main() {
+    let a: Box[[]i32] = Box.new([1, 2, 3])
+    let r: Rc[[]i32] = Rc.from(a)
+    let n = total(r.clone())
+    let names: Vec[Box[str]] = vec_of_names()
+    let mut ids: HashMap[Rc[str], usize] = HashMap.new()
+    ids.insert(Rc.from("k"), n as usize)
+    let shared: Arc[str] = Arc.from(String.from("t"))
+    let h = std.thread.spawn(move || shared.len())
+    let _ = (longest(&names), ids.get("k"), h.join(), r.len())
+}
+fn vec_of_names() -> Vec[Box[str]] { let mut v = Vec.new(); v.push(Box.from("ab")); v.push(String.from("c").into_boxed_str()); v }

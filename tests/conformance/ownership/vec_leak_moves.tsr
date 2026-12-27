@@ -1,0 +1,3 @@
+// expect: error E3001
+// Vec.leak は Vec をムーブする
+fn main() { let mut v = Vec.new(); v.push(1); let l = v.leak(); println("{} {}", l.len(), v.len()) }

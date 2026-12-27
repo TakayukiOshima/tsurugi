@@ -1,0 +1,3 @@
+// expect: error E3001
+// Box[[]T].into_vec は Box をムーブする
+fn main() { let b: Box[[]i32] = Box.new([1, 2]); let v = b.into_vec(); println("{} {}", v.len(), b.len()) }

@@ -109,3 +109,50 @@ impl[T: std.cmp.Ord] std.cmp.Ord for Box[T] {
 impl[T: std.hash.Hash] std.hash.Hash for Box[T] {
     fn hash(&self, h: &mut std.hash.Hasher) { std.hash.Hash.hash(&**self, h) }
 }
+
+// ---- スライス・str を指す Box（§13.6） ----
+
+impl[T] Box[[]T] {
+    /// 領域をそのまま使って Vec にする（複写しない）
+    pub fn into_vec(self) -> Vec[T] {
+        let p = Box.into_raw(self)
+        // SAFETY: p は容量がちょうど長さの領域（Vec.into_boxed_slice・From が作る）
+        unsafe { Vec.from_raw_parts(p as *mut T, (*p).len(), (*p).len()) }
+    }
+}
+
+impl Box[str] {
+    /// 領域をそのまま使って String にする（複写しない）
+    pub fn into_string(self) -> String {
+        // SAFETY: []u8 と str は同じ表現で、中身は正しい UTF-8
+        unsafe {
+            let b: Box[[]u8] = Box.from_raw(Box.into_raw(self) as *mut []u8)
+            String.from_utf8_unchecked(b.into_vec())
+        }
+    }
+}
+
+impl[T] std.convert.From[Vec[T]] for Box[[]T] {
+    fn from(v: Vec[T]) -> Box[[]T] { v.into_boxed_slice() }
+}
+impl['a, T: std.clone.Clone] std.convert.From[&'a []T] for Box[[]T] {
+    fn from(s: &'a []T) -> Box[[]T] { s.to_vec().into_boxed_slice() }
+}
+impl['a] std.convert.From[&'a str] for Box[str] {
+    fn from(s: &'a str) -> Box[str] { String.from(s).into_boxed_str() }
+}
+impl std.convert.From[String] for Box[str] {
+    fn from(s: String) -> Box[str] { s.into_boxed_str() }
+}
+impl[T] std.convert.From[Box[[]T]] for Vec[T] {
+    fn from(b: Box[[]T]) -> Vec[T] { b.into_vec() }
+}
+impl std.convert.From[Box[str]] for String {
+    fn from(b: Box[str]) -> String { b.into_string() }
+}
+impl[T] std.iter.FromIterator[T] for Box[[]T] {
+    fn from_iter[I: std.iter.IntoIterator[Item = T]](it: I) -> Box[[]T] {
+        let v: Vec[T] = it.into_iter().collect()
+        v.into_boxed_slice()
+    }
+}

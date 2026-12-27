@@ -1206,3 +1206,54 @@ impl Once {
 impl std.fmt.Debug for Once {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("Once { .. }") }
 }
+
+// ---- スライス・str を指す Arc（§7.12） ----
+
+/// n 個の T を置く領域を参照数つきで確保し、中身の先頭を返す（参照数は strong・weak とも 1。要素は未初期化）
+fn arc_alloc_slice[T](n: usize) -> *mut T {
+    let align = std.intrinsics.align_of[T]()
+    let off = arc_offset(align)
+    let size = off + n * std.intrinsics.size_of[T]()
+    let a = if align > 8 { align } else { 8 }
+    let base = std.alloc.alloc_raw(size, a)
+    unsafe {
+        // SAFETY: base は size バイト・整列 a の新しい領域。中身は off の位置、参照数はその直前の 16 バイト
+        if base.is_null() { std.sys.tsr_alloc_failed(size) }
+        std.intrinsics.ptr_write((base as usize + off - 16) as *mut ArcHeader, ArcHeader { strong: AtomicU64.new(1), weak: AtomicU64.new(1) })
+        (base as usize + off) as *mut T
+    }
+}
+
+/// Vec の要素を新しい領域へ移す（Vec の領域は解放する）
+fn arc_slice_from_vec[T](mut v: Vec[T]) -> *mut []T {
+    let n = v.len()
+    let p = arc_alloc_slice[T](n)
+    unsafe {
+        // SAFETY: p は n 個分の新しい領域。要素を写した後で v の長さを 0 にするので、要素は二重に drop されない
+        std.intrinsics.copy_nonoverlapping(v.as_ptr(), p, n)
+        v.set_len(0)
+    }
+    std.ptr.slice_from_raw_parts_mut(p, n)
+}
+
+impl[T] std.convert.From[Vec[T]] for Arc[[]T] {
+    fn from(v: Vec[T]) -> Arc[[]T] { Arc { ptr: arc_slice_from_vec(v) } }
+}
+impl['a, T: Clone] std.convert.From[&'a []T] for Arc[[]T] {
+    fn from(s: &'a []T) -> Arc[[]T] { Arc { ptr: arc_slice_from_vec(s.to_vec()) } }
+}
+impl[T] std.convert.From[Box[[]T]] for Arc[[]T] {
+    fn from(b: Box[[]T]) -> Arc[[]T] { Arc { ptr: arc_slice_from_vec(b.into_vec()) } }
+}
+impl['a] std.convert.From[&'a str] for Arc[str] {
+    fn from(s: &'a str) -> Arc[str] { Arc { ptr: arc_slice_from_vec(s.as_bytes().to_vec()) as *mut str } }
+}
+impl std.convert.From[String] for Arc[str] {
+    fn from(s: String) -> Arc[str] { Arc { ptr: arc_slice_from_vec(s.into_bytes()) as *mut str } }
+}
+impl[T] std.iter.FromIterator[T] for Arc[[]T] {
+    fn from_iter[I: std.iter.IntoIterator[Item = T]](it: I) -> Arc[[]T] {
+        let v: Vec[T] = it.into_iter().collect()
+        Arc { ptr: arc_slice_from_vec(v) }
+    }
+}

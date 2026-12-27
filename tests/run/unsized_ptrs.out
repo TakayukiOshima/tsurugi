@@ -1,0 +1,11 @@
+hello 5 world 2 true
+Some(1) Some(2)
+shared 6
+["p", "q"] [1, 2, 3] [1, 2, 3, 4] [7, 8]
+[1, 2] 2
+[1, 2] 2
+boxed 4 text!
+["c"] [4, 5] ['a', 'b', 'c']
+[] 3
+[9, 2] leaked
+[exit 0]

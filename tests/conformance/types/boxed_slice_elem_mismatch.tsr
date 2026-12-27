@@ -1,0 +1,3 @@
+// expect: error E2001
+// Box[[N]T] から Box[[]T] への型強制で要素の型は変わらない
+fn main() { let s: Box[[]i32] = Box.new([1u8]) }

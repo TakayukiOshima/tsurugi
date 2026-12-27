@@ -1,0 +1,4 @@
+// expect: error E2020
+// Rc[str] は Send ではない（別のスレッドへ移せない）
+use std.rc.Rc
+fn main() { let r: Rc[str] = Rc.from("a"); let h = std.thread.spawn(move || r.len()); h.join() }

@@ -1206,10 +1206,8 @@ impl<'a> Interp<'a> {
                     let vt = self.vtable(&concrete, &dyn_ty);
                     return Ok(self.fat(v.ptr(0), vt));
                 }
-                let n = match from.builtin_deref().map(|x| x.1).map(|t| t.kind().clone()) {
-                    Some(TyKind::Array(_, Const::Val(n))) => n,
-                    _ => 0,
-                };
+                // [N]T → []T（参照・生ポインタ・Box・Rc・Arc）
+                let n = self.tcx.array_unsize_len(&from, to).unwrap_or(0);
                 return Ok(self.fat(v.ptr(0), n));
             }
             CastKind::ReifyFnPtr => {
@@ -1423,6 +1421,17 @@ impl<'a> Interp<'a> {
                 self.fat(Ptr { alloc: Some(a), off: 0 }, s.len() as u64)
             }
             "drop_in_place" => {
+                if let TyKind::Slice(e) = ty0.kind() {
+                    // スライス：要素を順に drop する（長さは参照の2語目）
+                    let n = u64::from_le_bytes(args[0].data[8..16].try_into().unwrap());
+                    let l = self.layout(e);
+                    let stride = l.size.div_ceil(l.align.max(1)) * l.align.max(1);
+                    let p = args[0].ptr(0);
+                    for i in 0..n {
+                        self.drop_in_place(Ptr { alloc: p.alloc, off: p.off + i * stride }, e, span)?;
+                    }
+                    return Ok(Bytes::default());
+                }
                 self.drop_in_place(args[0].ptr(0), &ty0, span)?;
                 Bytes::default()
             }

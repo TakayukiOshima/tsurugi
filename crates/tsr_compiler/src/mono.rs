@@ -660,7 +660,15 @@ pub fn collect(tcx: &Tcx, roots: Vec<Instance>) -> MonoItems {
                             if tcx.fn_sigs.get(d).map(|x| x.is_intrinsic).unwrap_or(false) && tcx.def(*d).name == "drop_in_place" {
                                 let cs = subst_substs(cs, &s);
                                 if let Some(GenericArg::Ty(t)) = cs.first() {
-                                    add_glue(tcx.normalize_concrete(&erase_regions(t)), &mut glues, &mut queue, &mut seen);
+                                    let t = tcx.normalize_concrete(&erase_regions(t));
+                                    // スライス（Box[[]T] などの中身）：要素を順に drop する std の関数を呼ぶ
+                                    if let Some(i) = tcx.drop_slice_instance(&t) {
+                                        if seen.insert(i.clone()) {
+                                            queue.push_back(i);
+                                        }
+                                    } else {
+                                        add_glue(t, &mut glues, &mut queue, &mut seen);
+                                    }
                                 }
                             }
                         }

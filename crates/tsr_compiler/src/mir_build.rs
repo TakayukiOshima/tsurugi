@@ -623,7 +623,7 @@ impl<'a> Builder<'a> {
                 Adjust::DynUnsize(nt) => {
                     let op = self.val_to_operand(v, &ty, span);
                     // dyn → dyn（自動トレイトを減らすだけ）は表現が同じ。上位トレイトへの変換は vtable を替える
-                    v = if self.tcx.dyn_unsize_pointees(&ty, &nt).is_some() || self.tcx.is_dyn_upcast(&ty, &nt) {
+                    v = if self.tcx.dyn_unsize_pointees(&ty, &nt).is_some() || self.tcx.is_dyn_upcast(&ty, &nt) || self.tcx.array_unsize_len(&ty, &nt).is_some() {
                         Val::Rv(Rvalue::Cast(CastKind::Unsize, op, nt.clone()))
                     } else {
                         Val::Rv(Rvalue::Use(op))
@@ -1140,7 +1140,9 @@ impl<'a> Builder<'a> {
             if negate {
                 return Val::Rv(Rvalue::UnOp(UnOp::Not, Operand::Copy(Place::local(t))));
             }
-            return Val::Place(Place::local(t));
+            // 値として返す：場所として使う（`(a + b).len()`・書式の引数）ときは val_to_place が
+            // drop を予定した一時変数へ移す（Place のまま返すと結果が drop されなかった）
+            return Val::Op(Operand::Move(Place::local(t)));
         }
         let x = self.expr_operand(a);
         let y = self.expr_operand(b);

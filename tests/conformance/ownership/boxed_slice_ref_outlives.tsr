@@ -1,0 +1,10 @@
+// expect: error E3003
+// Box[[]T] の中身への参照は Box より長く生きられない
+fn main() {
+    let r: &[]i32
+    {
+        let b: Box[[]i32] = Box.new([1])
+        r = &*b
+    }
+    println("{:?}", r)
+}
