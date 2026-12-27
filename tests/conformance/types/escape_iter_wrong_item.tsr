@@ -1,0 +1,6 @@
+// expect: error E2001
+// §13.5a：escape_debug などは文字（char）の反復子で、文字列（String）ではない（to_string() か collect で文字列にする）
+fn main() {
+    let s: String = 'a'.escape_debug()
+    println("{}", s)
+}

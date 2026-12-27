@@ -5322,6 +5322,16 @@ impl char {
     }
     /// 1文字の文字列
     pub fn to_string(self) -> String { let mut s = String.new(); s.push(self); s }
+    /// Unicode のエスケープの形（u と 16 進の番号。§13.5a）
+    pub fn escape_unicode(self) -> std.char.EscapeUnicode { std.char.escape_unicode(self) }
+    /// 文字列リテラルとして読める形：タブ・復帰・改行・引用符・逆スラッシュはエスケープし、表示できる ASCII（U+0020〜U+007E）はそのまま、ほかは Unicode のエスケープ（§13.5a）
+    pub fn escape_default(self) -> std.char.EscapeDefault { std.char.escape_default(self) }
+    /// `{:?}` が使う形：NUL・タブ・復帰・改行・引用符・逆スラッシュはエスケープし、表示できない文字と結合文字は Unicode のエスケープ、ほかはそのまま（§13.5a）
+    pub fn escape_debug(self) -> std.char.EscapeDebug { std.char.escape_debug(self) }
+    /// 表示できる文字か（制御文字・書式文字・私用文字・未割当て・空白以外の区切り文字でない）
+    pub fn is_printable(self) -> bool { std.unicode.is_printable(self) }
+    /// 直前の文字に結合する文字（Unicode の Grapheme_Extend）か
+    pub fn is_grapheme_extend(self) -> bool { std.unicode.is_grapheme_extend(self) }
 }
 /// 文字の範囲の反復（§13.5）：Unicode スカラー値の順に進み、サロゲート（U+D800〜U+DFFF）を飛ばす
 fn char_succ(c: char) -> char {

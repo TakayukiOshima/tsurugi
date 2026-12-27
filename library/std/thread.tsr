@@ -136,6 +136,15 @@ pub fn sleep(d: std.time.Duration) {
     unsafe { std.sys.tsr_sleep_ns(ns) }
 }
 
+/// 現在のスレッドを、時刻 t（`time.Instant`）まで止める。t が過ぎていればすぐ戻る
+pub fn sleep_until(t: std.time.Instant) {
+    let now = std.time.Instant.now()
+    match t.checked_duration_since(now) {
+        Some(d) => if !d.is_zero() { sleep(d) },
+        None => {}
+    }
+}
+
 /// 現在のスレッドを ms ミリ秒止める
 pub fn sleep_ms(ms: u64) {
     // SAFETY: 引数に制約はない

@@ -1905,7 +1905,6 @@ pub enum Alignment
 - `pub fn into_string(s: &mut String, f: Formatter) -> Result` — `write(&mut s, …)` の終わり：出力を s に戻す
 - `pub fn write_to[W: Write](w: &mut W, f: Formatter) -> Result` — そのほかの `W: Write` への `write`：書式化した結果を write_str で渡す
 - `pub fn finish(f: Formatter) -> String`
-- `fn write_escaped(f: &mut Formatter, c: char, quote: char) -> Result`
 - `fn write_u64_digits(v: u64, f: &mut Formatter) -> Result`
 - `pub fn fmt_u64(v: u64, f: &mut Formatter) -> Result`
 - `pub fn fmt_i64(v: i64, f: &mut Formatter) -> Result`
@@ -2610,6 +2609,16 @@ pub struct ChunkByMut['a, T, P]
 
 - `fn len(&self) -> usize`
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum GetDisjointMutError
+```
+`get_disjoint_mut` の誤り
+
+**`impl std.fmt.Display for GetDisjointMutError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
 ## `std.str`
 
 文字列スライス（常に有効な UTF-8）
@@ -2626,6 +2635,9 @@ pub struct ChunkByMut['a, T, P]
 - `pub fn make_ascii_lowercase(&mut self)` — ASCII の大文字をその場で小文字にする（ASCII 以外の文字はそのまま）
 - `pub fn to_string(&self) -> String`
 - `pub fn chars(&self) -> Chars`
+- `pub fn escape_debug['a](&'a self) -> EscapeDebug['a]` — 各文字を `char.escape_debug` の形にした文字の反復子（結合文字は先頭の 1 文字だけエスケープする。§13.5a）
+- `pub fn escape_default['a](&'a self) -> EscapeDefault['a]` — 各文字を `char.escape_default` の形にした文字の反復子（§13.5a）
+- `pub fn escape_unicode['a](&'a self) -> EscapeUnicode['a]` — 各文字を `char.escape_unicode` の形にした文字の反復子（§13.5a）
 - `pub fn bytes(&self) -> std.slice.Iter[u8]`
 - `pub fn starts_with[P: Pattern](&self, mut p: P) -> bool` — パターン p（`&str`・`char`・`FnMut(char) -> bool` など）で始まるか
 - `pub fn ends_with[P: Pattern](&self, mut p: P) -> bool` — パターン p で終わるか
@@ -3004,6 +3016,51 @@ pub fn from_utf8_mut(b: &mut []u8) -> Result[&mut str, Utf8Error]
 pub fn from_utf8(b: &[]u8) -> Result[&str, Utf8Error]
 ```
 バイト列を検査して &str にする
+
+```tsurugi
+@derive(Clone)
+pub struct EscapeDebug['a]
+```
+`str.escape_debug()` の反復子（`Display` で書ける）
+
+**`impl['a] Iterator for EscapeDebug['a]`**
+
+- `type Item = char`
+- `fn next(&mut self) -> Option[char]`
+
+**`impl['a] std.fmt.Display for EscapeDebug['a]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+@derive(Clone)
+pub struct EscapeDefault['a]
+```
+`str.escape_default()` の反復子（`Display` で書ける）
+
+**`impl['a] Iterator for EscapeDefault['a]`**
+
+- `type Item = char`
+- `fn next(&mut self) -> Option[char]`
+
+**`impl['a] std.fmt.Display for EscapeDefault['a]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+@derive(Clone)
+pub struct EscapeUnicode['a]
+```
+`str.escape_unicode()` の反復子（`Display` で書ける）
+
+**`impl['a] Iterator for EscapeUnicode['a]`**
+
+- `type Item = char`
+- `fn next(&mut self) -> Option[char]`
+
+**`impl['a] std.fmt.Display for EscapeUnicode['a]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 ## `std.string`
 
@@ -5742,6 +5799,11 @@ pub fn sleep(d: std.time.Duration)
 現在のスレッドを d だけ止める（ナノ秒で表せないほど長ければ、表せる最大まで）
 
 ```tsurugi
+pub fn sleep_until(t: std.time.Instant)
+```
+現在のスレッドを、時刻 t（`time.Instant`）まで止める。t が過ぎていればすぐ戻る
+
+```tsurugi
 pub fn sleep_ms(ms: u64)
 ```
 現在のスレッドを ms ミリ秒止める
@@ -6857,6 +6919,66 @@ pub struct IntoIter[T, comptime N: usize]
 
 - `fn len(&self) -> usize`
 
+**`impl[T] []T`**
+
+- `@track_caller pub fn array_windows['a, comptime N: usize](&'a self) -> ArrayWindows['a, T, N]` — 長さ N の連続した部分を、1 つずつずらしながら配列 `&[N]T` として返す反復子（`windows` の配列版。重なりあり）。 長さが N 未満なら何も返さない。N が 0 ならパニック
+- `@track_caller pub fn array_chunks['a, comptime N: usize](&'a self) -> ArrayChunks['a, T, N]` — 長さ N ずつに区切った部分を配列 `&[N]T` として返す反復子（重なりなし）。最後の N 未満の部分は返さず、`remainder()` で得る。 N が 0 ならパニック
+- `@track_caller pub fn as_chunks['a, comptime N: usize](&'a self) -> (&'a [][N]T, &'a []T)` — 先頭から長さ N ずつの配列のスライスと、残り（N 未満）に分ける。N が 0 ならパニック
+- `@track_caller pub fn as_rchunks['a, comptime N: usize](&'a self) -> (&'a []T, &'a [][N]T)` — 末尾から長さ N ずつの配列のスライスと、先頭の残り（N 未満）に分ける：(残り, 配列のスライス)。N が 0 ならパニック
+- `@track_caller pub fn as_chunks_mut['a, comptime N: usize](&'a mut self) -> (&'a mut [][N]T, &'a mut []T)` — as_chunks の可変版。N が 0 ならパニック
+- `pub fn get_disjoint_mut['a, comptime N: usize](&'a mut self, idx: [N]usize) -> Result[[N]&'a mut T, std.slice.GetDisjointMutError]` — 互いに異なる添字 N 個の要素の可変参照を同時に得る。範囲外の添字があれば `GetDisjointMutError.IndexOutOfBounds`、 同じ添字が 2 回あれば `OverlappingIndices`
+- `pub unsafe fn get_disjoint_unchecked_mut['a, comptime N: usize](&'a mut self, idx: [N]usize) -> [N]&'a mut T` — get_disjoint_mut の確かめない版  # Safety 添字はすべて範囲内で、互いに異なること
+
+```tsurugi
+pub struct ArrayWindows['a, T, comptime N: usize]
+```
+`array_windows` の反復子
+
+**`impl['a, T, comptime N: usize] Clone for ArrayWindows['a, T, N]`**
+
+- `fn clone(&self) -> ArrayWindows['a, T, N]`
+
+**`impl['a, T, comptime N: usize] Iterator for ArrayWindows['a, T, N]`**
+
+- `type Item = &'a [N]T`
+- `fn next(&mut self) -> Option[&'a [N]T]`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+
+**`impl['a, T, comptime N: usize] DoubleEndedIterator for ArrayWindows['a, T, N]`**
+
+- `fn next_back(&mut self) -> Option[&'a [N]T]`
+
+**`impl['a, T, comptime N: usize] ExactSizeIterator for ArrayWindows['a, T, N]`**
+
+- `fn len(&self) -> usize`
+
+```tsurugi
+pub struct ArrayChunks['a, T, comptime N: usize]
+```
+`array_chunks` の反復子
+
+**`impl['a, T, comptime N: usize] ArrayChunks['a, T, N]`**
+
+- `pub fn remainder(&self) -> &'a []T` — 最後の N 未満の部分（どの配列にも入らなかった要素）
+
+**`impl['a, T, comptime N: usize] Clone for ArrayChunks['a, T, N]`**
+
+- `fn clone(&self) -> ArrayChunks['a, T, N]`
+
+**`impl['a, T, comptime N: usize] Iterator for ArrayChunks['a, T, N]`**
+
+- `type Item = &'a [N]T`
+- `fn next(&mut self) -> Option[&'a [N]T]`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+
+**`impl['a, T, comptime N: usize] DoubleEndedIterator for ArrayChunks['a, T, N]`**
+
+- `fn next_back(&mut self) -> Option[&'a [N]T]`
+
+**`impl['a, T, comptime N: usize] ExactSizeIterator for ArrayChunks['a, T, N]`**
+
+- `fn len(&self) -> usize`
+
 ## `std.atomic`
 
 アトミック型（LR-04、§13.8a）。SMP のカーネルやユーザ空間ランタイムでの同期に使う。 アトミック型は「共有参照（&self）を通じた変更」が許される唯一の型である。参照実装は &T に readonly や noalias を付けないため、 内部の値は常にアトミック命令でのみ読み書きする（通常の読み書きと混ぜない）。  このファイルは scripts/gen_atomic.py が生成する（直接編集しない）。
@@ -7465,6 +7587,127 @@ pub enum Cow['a, B: ToOwned]
 **`impl['a] From[Cow['a, str]] for String`**
 
 - `fn from(c: Cow['a, str]) -> String`
+
+## `std.char`
+
+文字のエスケープ（§13.5a）：`char.escape_debug`・`escape_default`・`escape_unicode` が返す反復子。 どれも文字の反復子（`Iterator[Item = char]`・`ExactSizeIterator`）で、`Display` で書ける（`to_string()` で文字列になる）
+
+**`impl Escape`**
+
+- `fn one(c: char) -> Escape`
+- `fn two(c: char) -> Escape`
+- `fn unicode(c: char) -> Escape` — `\u{hex}`（16 進は小文字、先頭の 0 は書かない）
+- `fn default(c: char) -> Escape`
+- `fn debug(c: char, ext: bool, sq: bool, dq: bool) -> Escape` — `{:?}` の形。ext：結合文字をエスケープするか、sq・dq：' と " をエスケープするか
+- `fn len(&self) -> usize`
+- `fn as_chars(&self) -> &[]char`
+
+**`impl Iterator for Escape`**
+
+- `type Item = char`
+- `fn next(&mut self) -> Option[char]`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+
+**`impl std.fmt.Display for Escape`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub fn escape_unicode(c: char) -> EscapeUnicode
+```
+`c.escape_unicode()` と同じ
+
+```tsurugi
+pub fn escape_default(c: char) -> EscapeDefault
+```
+`c.escape_default()` と同じ
+
+```tsurugi
+pub fn escape_debug(c: char) -> EscapeDebug
+```
+`c.escape_debug()` と同じ（' と " の両方をエスケープし、結合文字も `\u{..}` にする）
+
+```tsurugi
+pub fn escape_debug_ext(c: char, ext: bool, sq: bool, dq: bool) -> EscapeDebug
+```
+`{:?}` の形（ext：結合文字をエスケープするか、sq・dq：' と " をエスケープするか。`str.escape_debug` が使う）
+
+```tsurugi
+pub fn write_debug(f: &mut std.fmt.Formatter, c: char, ext: bool, sq: bool, dq: bool) -> std.fmt.Result
+```
+`{:?}` の形で 1 文字を書く（ext：結合文字をエスケープするか、sq・dq：' と " をエスケープするか）
+
+```tsurugi
+@derive(Clone)
+pub struct EscapeUnicode
+```
+`char.escape_unicode()` の反復子
+
+```tsurugi
+@derive(Clone)
+pub struct EscapeDefault
+```
+`char.escape_default()` の反復子
+
+```tsurugi
+@derive(Clone)
+pub struct EscapeDebug
+```
+`char.escape_debug()` の反復子
+
+**`impl Iterator for EscapeUnicode`**
+
+- `type Item = char`
+- `fn next(&mut self) -> Option[char]`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+
+**`impl ExactSizeIterator for EscapeUnicode`**
+
+- `fn len(&self) -> usize`
+
+**`impl std.fmt.Display for EscapeUnicode`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Debug for EscapeUnicode`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl Iterator for EscapeDefault`**
+
+- `type Item = char`
+- `fn next(&mut self) -> Option[char]`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+
+**`impl ExactSizeIterator for EscapeDefault`**
+
+- `fn len(&self) -> usize`
+
+**`impl std.fmt.Display for EscapeDefault`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Debug for EscapeDefault`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl Iterator for EscapeDebug`**
+
+- `type Item = char`
+- `fn next(&mut self) -> Option[char]`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+
+**`impl ExactSizeIterator for EscapeDebug`**
+
+- `fn len(&self) -> usize`
+
+**`impl std.fmt.Display for EscapeDebug`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Debug for EscapeDebug`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 ## `std.io`
 
@@ -10480,6 +10723,16 @@ pub fn is_cased(c: char) -> bool
 pub fn is_case_ignorable(c: char) -> bool
 ```
 大文字・小文字の判定で読み飛ばす文字（Case_Ignorable）か
+
+```tsurugi
+pub fn is_grapheme_extend(c: char) -> bool
+```
+直前の文字に結合する文字（Grapheme_Extend）か
+
+```tsurugi
+pub fn is_printable(c: char) -> bool
+```
+表示できる文字か（制御文字・書式文字・私用文字・未割当て・空白以外の区切り文字でない。`char.escape_debug` が使う）
 
 ```tsurugi
 pub fn to_upper(c: char) -> [3]char

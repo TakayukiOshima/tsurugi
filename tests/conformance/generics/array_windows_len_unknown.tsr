@@ -1,0 +1,7 @@
+// expect: error E2005
+// §13.5b：array_windows の長さ N は明示（`array_windows[2]()`）か型注釈で決める。決まらなければ E2005
+fn main() {
+    let v = [1, 2, 3]
+    let n = v.as_slice().array_windows().count()
+    println("{}", n)
+}

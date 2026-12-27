@@ -198,8 +198,8 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 | 整数 | 10 進数 | 同じ |
 | 浮動小数点 | 下記 | `Display` と同じ。ただし整数値で `1e16` 未満なら `.0` を付ける |
 | `bool` | `true` / `false` | 同じ |
-| `char` | 文字そのもの | `'a'`（エスケープ付き） |
-| `str` / `String` | 内容そのもの | `"…"`（エスケープ付き） |
+| `char` | 文字そのもの | `'a'`（`escape_debug` の形。`"` はエスケープしない、§13.5a） |
+| `str` / `String` | 内容そのもの | `"…"`（各文字を `escape_debug` の形。`'` はエスケープしない、§13.5a） |
 | `Option`・`Result`・`Vec`・タプル・配列 | — | `Some(1)`、`Ok("x")`、`[1, 2]`、`(1, 'a')` |
 
 **浮動小数点の表示**：NaN は `NaN`、無限大は `inf`・`-inf`。絶対値が `1e16` 未満の整数値は整数として（`2.0` → `2`、`-0.0` → `-0`）。それ以外は、読み戻したときに同じ値になる最小の有効桁数 *p*（1〜17）で、C の `printf("%.*g", p, v)` と同じ形式にする（`0.1`、`1e-05`、`1e+16`、`6.02e+23`、`0.3333333333333333`）。`f32` は、同じ形式で、*p* を f32 として読み戻したときに同じ値になる最小の有効桁数（1〜9）にする（`0.1f32` → `0.1`、`1.0f32 / 3.0` → `0.33333334`。f64 に広げた値の桁 `0.10000000149011612` は出さない）。`e`・`E` の最短の仮数も f32 として判定する。
@@ -252,6 +252,48 @@ fn main() {
 ```
 
 > **[v0.1 実装]** 大文字・小文字の対応は言語や地域に依らない（トルコ語の `i` → `İ` などは扱わない）。タイトルケース（`ǅ`）への変換はない。`is_digit()`・`to_digit()` は引数を取らない10進の版で、基数を指定するときは `to_digit_radix(r)` を使う（Rust の `is_digit(radix)`・`to_digit(radix)` と異なる）。`&str` のパターンは素朴な探索（最悪 O(nm)）で、`String.retain` は新しい文字列を作って置き換える。
+
+### 13.5a 文字のエスケープ
+
+**条項 13.5a**：
+1. `c.escape_unicode()` は `\u{16 進}`（小文字、先頭の 0 を書かない。`\u{0}`〜`\u{10ffff}`）。
+2. `c.escape_default()` はタブ・復帰・改行を `\t`・`\r`・`\n`、`'`・`"`・`\` を `\'`・`\"`・`\\`、表示できる ASCII（U+0020〜U+007E）はそのまま、ほかはすべて `escape_unicode` の形にする。
+3. `c.escape_debug()` は NUL・タブ・復帰・改行を `\0`・`\t`・`\r`・`\n`、`'`・`"`・`\` を逆スラッシュ付きにし、表示できない文字（`c.is_printable()` が偽：一般カテゴリ Cc・Cf・Co・Cn・Zl・Zp・Zs。ただし空白 U+0020 は表示できる）と結合文字（`c.is_grapheme_extend()`：Unicode の Grapheme_Extend）を `escape_unicode` の形にし、ほかはそのまま（`é`・`日`・`😀`）。表は Unicode 15.0 による。
+4. 3 つとも、文字の反復子（`std.char.EscapeUnicode`・`EscapeDefault`・`EscapeDebug`。`Iterator[Item = char]`・`ExactSizeIterator`・`Clone`）を返し、`Display` で書ける（`to_string()`・`collect[String]()` で文字列になる）。文字列ではない（`let s: String = c.escape_debug()` は E2001）。中身は非公開（E1020）。
+5. `s.escape_debug()`・`escape_default()`・`escape_unicode()`（`str`）は各文字を同じ形にした文字の反復子（`std.str.EscapeDebug` など、`Display` で書ける）。`str.escape_debug` は結合文字を先頭の 1 文字だけエスケープする。
+6. `{:?}` は `char` を `'…'`、`str` を `"…"` で囲み、各文字を `escape_debug` の形にする。ただし `char` では `"` を、`str` では `'` をエスケープせず、`str` では結合文字をどの位置でもエスケープする（`"e\u{301}"`）。
+
+```tsurugi
+fn main() {
+    assert('\n'.escape_default().to_string() == "\\n" && 'é'.escape_default().to_string() == "\\u{e9}")
+    assert('é'.escape_debug().to_string() == "é" && '\u{200b}'.escape_debug().to_string() == "\\u{200b}")
+    assert(format("{:?}", "a\u{1}'\"") == "\"a\\u{1}'\\\"\"" && 'x'.escape_unicode().len() == 6)
+}
+```
+
+> **[v1.99 実装]** これまで `{:?}` は改行・タブ・復帰・逆スラッシュ・引用符だけをエスケープし、ほかの制御文字（NUL・ESC など）をそのまま書いていた。v1.99 から上の規則に従う。
+
+### 13.5b 配列として見る部分スライス
+
+**条項 13.5b**：
+1. `s.array_windows[N]()` は長さ N の連続した部分を 1 つずつずらしながら（重なりあり）`&[N]T` として返す反復子 `std.array.ArrayWindows`、`s.array_chunks[N]()` は先頭から N ずつ区切った部分（重なりなし）を `&[N]T` として返す反復子 `ArrayChunks` で、最後の N 未満の部分は返さず `remainder()` で得る。どちらも両端から反復でき（`DoubleEndedIterator`）、`ExactSizeIterator`・`Clone` を実装し、元のスライスを借用し続ける。
+2. `s.as_chunks[N]()` は `(&[][N]T, &[]T)`（先頭から N ずつの配列のスライスと残り）、`as_rchunks[N]()` は `(&[]T, &[][N]T)`（先頭の残りと末尾側の配列のスライス）、`as_chunks_mut[N]()` は可変版を返す。
+3. N は明示するか、型注釈・クロージャの引数の型（`|w: &[3]i32| …`）から決まる。決まらなければ E2005。配列のパターン（`for [a, b] in s.array_windows()`）からは決まらない（E2072）。N が 0 ならどれもパニックする（`@track_caller`）。
+4. `s.get_disjoint_mut(idx)`（`idx: [N]usize`）は互いに異なる添字の要素の可変参照を同時に返す：`Result[[N]&mut T, std.slice.GetDisjointMutError]`。範囲外の添字があれば `IndexOutOfBounds`、同じ添字が 2 回あれば `OverlappingIndices`（`Display` を実装）。添字は長さの決まった配列で、`Vec` などは渡せない（E2001）。可変参照を持つ間はもとのスライスを使えない（E3016）。`unsafe fn get_disjoint_unchecked_mut(idx)` は確かめない。
+
+```tsurugi
+fn main() {
+    let v = [1, 2, 3, 4, 5]
+    let sums: Vec[i32] = v.as_slice().array_windows[2]().map(|w| w[0] + w[1]).collect()
+    assert(sums == Vec.from_slice(&[3, 5, 7, 9]))
+    let c = v.as_slice().array_chunks[2]()
+    assert(c.len() == 2 && c.remainder() == &[5][..])
+    let mut m = [10, 20, 30]
+    let [a, b] = m.as_mut_slice().get_disjoint_mut([0, 2]).unwrap()
+    std.mem.swap(a, b)
+    assert(m == [30, 20, 10] && m.as_mut_slice().get_disjoint_mut([1, 1]).is_err())
+}
+```
 
 ## 13.6 コレクション
 
@@ -372,7 +414,7 @@ trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 17. `by_ref()` は反復子の可変参照を返す。反復子の可変参照 `&mut I` も反復子（`DoubleEndedIterator` も）なので、`it.by_ref().take(3)`・`for x in &mut it` で一部を使い、残りを it から続けて使える。参照を使っている間は it を使えない（E3016）。
 18. `copied()`・`cloned()` は参照の要素（`&T`）をコピー（`T: Copy`）・複製（`T: Clone`）した値にする（元が `DoubleEndedIterator` なら末尾からも）。`eq(other)`・`ne`（`Item: Eq`）は2つの並びが同じ長さで要素がすべて等しいか、`cmp(other)`・`lt`・`le`・`gt`・`ge`（`Item: Ord`）は辞書式の比較（先に尽きた方が小さい）。other は要素の型が同じ `IntoIterator`。`is_sorted()`（`Item: Ord`）・`is_sorted_by(f)`（隣どうしの組すべてで f(前, 後) が `true`）・`is_sorted_by_key(f)` は並びが昇順か。
 19. `DoubleEndedIterator` の `nth_back(n)` は末尾から n 個飛ばした要素、`rfind(p)` は末尾から探した最初の要素、`rfold(init, f)` は末尾から畳み込んだ値。
-20. `ExactSizeIterator` は残りの要素の数 `len()` がちょうど分かる反復子で、`is_empty()` も持つ（プレリュードにある）。実装するのは、スライスの `iter`・`iter_mut`・`windows`・`chunks`・`chunks_exact`・`chunks_mut`・`chunks_exact_mut`、`Vec` の `into_iter`・`drain`・`splice`、配列の `into_iter`、`VecDeque` の `iter`・`iter_mut`・`into_iter`・`drain`、`BTreeMap` の `iter`・`keys`・`values`・`into_iter`、`Option`・`Result` の反復子、整数の範囲 `a..b`（128 ビットの整数を除く）と `a..=b`（32 ビット以下の整数。全体の長さが `usize` に収まるもの）、およびそれらに付けた `rev`・`map`・`inspect`・`fuse`・`copied`・`cloned`・`peekable`・`enumerate`・`take`・`skip`・`step_by`・`zip`、`&mut I`。
+20. `ExactSizeIterator` は残りの要素の数 `len()` がちょうど分かる反復子で、`is_empty()` も持つ（プレリュードにある）。実装するのは、スライスの `iter`・`iter_mut`・`windows`・`chunks`・`chunks_exact`・`chunks_mut`・`chunks_exact_mut`・`array_windows`・`array_chunks`、文字のエスケープの反復子（§13.5a）、`Vec` の `into_iter`・`drain`・`splice`、配列の `into_iter`、`VecDeque` の `iter`・`iter_mut`・`into_iter`・`drain`、`BTreeMap` の `iter`・`keys`・`values`・`into_iter`、`Option`・`Result` の反復子、整数の範囲 `a..b`（128 ビットの整数を除く）と `a..=b`（32 ビット以下の整数。全体の長さが `usize` に収まるもの）、およびそれらに付けた `rev`・`map`・`inspect`・`fuse`・`copied`・`cloned`・`peekable`・`enumerate`・`take`・`skip`・`step_by`・`zip`、`&mut I`。
 21. 元の反復子が `DoubleEndedIterator` かつ `ExactSizeIterator` なら、`enumerate`・`take`・`skip`・`step_by`・`zip` も末尾から取り出せる。`enumerate` の末尾の番号は、それまでに返した数と残りの数から決まる（`v.iter().enumerate().rev()` は `(n - 1, …)` から始まる）。`take(n)` は先頭の n 個の範囲の外にある末尾の要素を、`zip` は長い方の末尾の余りを捨ててから返す。`step_by(k)` は先頭から k ごとの位置に当たる要素だけを末尾から返す。
 22. `size_hint()` は残りの要素数の `(下限, 上限)` を返す（上限が分からなければ `None`）。既定は `(0, None)` で、スライス・`Vec`・範囲・コレクションの反復子と `map`・`filter`・`take`・`skip`・`zip`・`chain`・`step_by`・`peekable` などのアダプタは正しい値を返す。`collect` で `Vec` を作るときは下限の数だけ先に確保する。誤った値を返す実装があっても安全性は損なわれない（確保の量が変わるだけ）。
 23. `DoubleEndedIterator` の `rposition(f)`（`Self: ExactSizeIterator`）は末尾から探して、最初に f が真になる要素の先頭からの位置を返す。
@@ -562,7 +604,7 @@ fn main() {
 5. 書式：`{:?}` と `{}` は `1.5s`・`2.25ms`・`7µs`・`12ns` の形（1 秒以上は秒、1 ミリ秒以上はミリ秒…）で、末尾の 0 を書かない。精度 `{:.3?}` は小数部の桁数（四捨五入）、幅・揃えも使える。
 6. `Instant`（単調時計）：`now()`、`elapsed()`（今までの `Duration`）、`duration_since(earlier)`（earlier の方が後なら `ZERO`）、`checked_duration_since`・`saturating_duration_since`、`checked_add`・`checked_sub`。`Instant ± Duration`・`Instant - Instant`（`Duration`）・`+=`・`-=`。`Eq`・`Ord`・`Hash` を実装する。
 7. `SystemTime`（実時間）：`now()`、`duration_since(earlier)` と `elapsed()` は `Result[Duration, SystemTimeError]`（時刻合わせで戻っていれば `Err`。`duration()` がその差）、`checked_add`・`checked_sub`、`SystemTime ± Duration`。起点は `std.time.UNIX_EPOCH`（`SystemTime.UNIX_EPOCH` も同じ）。`SystemTimeError` は `std.error.Error` に `?` で変換できる。
-8. `std.thread.sleep(d)` は現在のスレッドを少なくとも `d` だけ止める。`CancelToken.sleep(d)`・`Command.timeout(d)` も `Duration` を受け取る（ミリ秒に切り上げる）。ミリ秒・ナノ秒を受け取る従来の関数（`sleep_ms`・`elapsed_ms` など）も使える。
+8. `std.thread.sleep(d)` は現在のスレッドを少なくとも `d` だけ止める。`std.thread.sleep_until(t)`（`t: time.Instant`）は時刻 t まで止める（過ぎていればすぐ戻る）。`CancelToken.sleep(d)`・`Command.timeout(d)` も `Duration` を受け取る（ミリ秒に切り上げる）。ミリ秒・ナノ秒を受け取る従来の関数（`sleep_ms`・`elapsed_ms` など）も使える。
 
 ```tsurugi
 use std.time.{Duration, Instant, SystemTime, UNIX_EPOCH}

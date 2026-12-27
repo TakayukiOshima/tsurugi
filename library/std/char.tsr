@@ -1,0 +1,145 @@
+//! 文字のエスケープ（§13.5a）：`char.escape_debug`・`escape_default`・`escape_unicode` が返す反復子。
+//! どれも文字の反復子（`Iterator[Item = char]`・`ExactSizeIterator`）で、`Display` で書ける（`to_string()` で文字列になる）
+
+/// エスケープした 1 文字（最長 10 文字：`\u{10ffff}`）
+@derive(Clone)
+struct Escape {
+    buf: [10]char
+    i: usize
+    n: usize
+}
+
+fn hex_digit(d: u32) -> char { if d < 10u32 { (48u32 + d) as u8 as char } else { (87u32 + d) as u8 as char } }
+
+impl Escape {
+    fn one(c: char) -> Escape { let mut b = ['\0'; 10]; b[0] = c; Escape { buf: b, i: 0, n: 1 } }
+    fn two(c: char) -> Escape { let mut b = ['\0'; 10]; b[0] = '\\'; b[1] = c; Escape { buf: b, i: 0, n: 2 } }
+    /// `\u{hex}`（16 進は小文字、先頭の 0 は書かない）
+    fn unicode(c: char) -> Escape {
+        let v = c as u32
+        let mut b = ['\0'; 10]
+        b[0] = '\\'
+        b[1] = 'u'
+        b[2] = '{'
+        let mut digits = 1usize
+        while digits < 6 && (v >> (4 * digits as u32)) != 0u32 { digits += 1 }
+        let mut k = 0usize
+        while k < digits {
+            b[3 + k] = hex_digit((v >> (4 * (digits - 1 - k) as u32)) & 15u32)
+            k += 1
+        }
+        b[3 + digits] = '}'
+        Escape { buf: b, i: 0, n: 4 + digits }
+    }
+    fn default(c: char) -> Escape {
+        match c {
+            '\t' => Escape.two('t'),
+            '\r' => Escape.two('r'),
+            '\n' => Escape.two('n'),
+            '\\' | '\'' | '"' => Escape.two(c),
+            _ => if c >= ' ' && c <= '~' { Escape.one(c) } else { Escape.unicode(c) }
+        }
+    }
+    /// `{:?}` の形。ext：結合文字をエスケープするか、sq・dq：' と " をエスケープするか
+    fn debug(c: char, ext: bool, sq: bool, dq: bool) -> Escape {
+        match c {
+            '\0' => Escape.two('0'),
+            '\t' => Escape.two('t'),
+            '\r' => Escape.two('r'),
+            '\n' => Escape.two('n'),
+            '\\' => Escape.two(c),
+            '\'' => if sq { Escape.two(c) } else { Escape.one(c) },
+            '"' => if dq { Escape.two(c) } else { Escape.one(c) },
+            _ => if (ext && c.is_grapheme_extend()) || !c.is_printable() { Escape.unicode(c) } else { Escape.one(c) }
+        }
+    }
+    fn len(&self) -> usize { self.n - self.i }
+    fn as_chars(&self) -> &[]char { &self.buf[self.i..self.n] }
+}
+
+impl Iterator for Escape {
+    type Item = char
+    fn next(&mut self) -> Option[char] {
+        if self.i >= self.n { return None }
+        self.i += 1
+        Some(self.buf[self.i - 1])
+    }
+    fn size_hint(&self) -> (usize, Option[usize]) { (self.n - self.i, Some(self.n - self.i)) }
+}
+
+impl std.fmt.Display for Escape {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        for c in self.as_chars().iter() { f.write_char(*c)? }
+        Ok(())
+    }
+}
+
+/// `c.escape_unicode()` と同じ
+pub fn escape_unicode(c: char) -> EscapeUnicode { EscapeUnicode { e: Escape.unicode(c) } }
+/// `c.escape_default()` と同じ
+pub fn escape_default(c: char) -> EscapeDefault { EscapeDefault { e: Escape.default(c) } }
+/// `c.escape_debug()` と同じ（' と " の両方をエスケープし、結合文字も `\u{..}` にする）
+pub fn escape_debug(c: char) -> EscapeDebug { EscapeDebug { e: Escape.debug(c, true, true, true) } }
+/// `{:?}` の形（ext：結合文字をエスケープするか、sq・dq：' と " をエスケープするか。`str.escape_debug` が使う）
+pub fn escape_debug_ext(c: char, ext: bool, sq: bool, dq: bool) -> EscapeDebug { EscapeDebug { e: Escape.debug(c, ext, sq, dq) } }
+/// `{:?}` の形で 1 文字を書く（ext：結合文字をエスケープするか、sq・dq：' と " をエスケープするか）
+pub fn write_debug(f: &mut std.fmt.Formatter, c: char, ext: bool, sq: bool, dq: bool) -> std.fmt.Result {
+    let e = Escape.debug(c, ext, sq, dq)
+    for x in e.as_chars().iter() { f.write_char(*x)? }
+    Ok(())
+}
+
+/// `char.escape_unicode()` の反復子
+@derive(Clone)
+pub struct EscapeUnicode { e: Escape }
+/// `char.escape_default()` の反復子
+@derive(Clone)
+pub struct EscapeDefault { e: Escape }
+/// `char.escape_debug()` の反復子
+@derive(Clone)
+pub struct EscapeDebug { e: Escape }
+
+impl Iterator for EscapeUnicode {
+    type Item = char
+    fn next(&mut self) -> Option[char] { self.e.next() }
+    fn size_hint(&self) -> (usize, Option[usize]) { self.e.size_hint() }
+}
+impl ExactSizeIterator for EscapeUnicode {
+    fn len(&self) -> usize { self.e.len() }
+}
+impl std.fmt.Display for EscapeUnicode {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Display.fmt(&self.e, f) }
+}
+impl std.fmt.Debug for EscapeUnicode {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("EscapeUnicode(")?; std.fmt.Display.fmt(&self.e, f)?; f.write_str(")") }
+}
+
+impl Iterator for EscapeDefault {
+    type Item = char
+    fn next(&mut self) -> Option[char] { self.e.next() }
+    fn size_hint(&self) -> (usize, Option[usize]) { self.e.size_hint() }
+}
+impl ExactSizeIterator for EscapeDefault {
+    fn len(&self) -> usize { self.e.len() }
+}
+impl std.fmt.Display for EscapeDefault {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Display.fmt(&self.e, f) }
+}
+impl std.fmt.Debug for EscapeDefault {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("EscapeDefault(")?; std.fmt.Display.fmt(&self.e, f)?; f.write_str(")") }
+}
+
+impl Iterator for EscapeDebug {
+    type Item = char
+    fn next(&mut self) -> Option[char] { self.e.next() }
+    fn size_hint(&self) -> (usize, Option[usize]) { self.e.size_hint() }
+}
+impl ExactSizeIterator for EscapeDebug {
+    fn len(&self) -> usize { self.e.len() }
+}
+impl std.fmt.Display for EscapeDebug {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Display.fmt(&self.e, f) }
+}
+impl std.fmt.Debug for EscapeDebug {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("EscapeDebug(")?; std.fmt.Display.fmt(&self.e, f)?; f.write_str(")") }
+}
