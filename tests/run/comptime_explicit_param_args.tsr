@@ -1,0 +1,31 @@
+// 式の中の明示の値引数に、囲む定義の値引数とその式を書く（§8.1 条項 3a）：
+// 関数・メソッド・impl の値引数、長さの式、bool の値引数、型引数との組合せ、std のメソッドの値引数
+fn zeros[comptime N: usize]() -> [N]u8 { [0u8; N] }
+fn twice[comptime N: usize]() -> ([N]u8, [N]u8) { (zeros[N](), zeros[N]()) }
+fn dbl[comptime N: usize]() -> [N * 2]u8 { zeros[N * 2]() }
+fn plus_one[comptime N: usize]() -> usize { std.mem.size_of[[N + 1]u16]() }
+fn fill[T: Copy, comptime N: usize](v: T) -> [N]T { [v; N] }
+fn fill_twice[T: Copy, comptime N: usize](v: T) -> [N * 2]T { fill[T, N * 2](v) }
+fn flag[comptime B: bool]() -> bool { B }
+fn pass[comptime B: bool]() -> bool { flag[B]() }
+fn sep[comptime C: char]() -> char { C }
+fn relay[comptime C: char]() -> String { format("{}{}", sep[C](), C) }
+
+struct Grid[comptime W: usize, comptime H: usize] {}
+impl[comptime W: usize, comptime H: usize] Grid[W, H] {
+    fn row() -> [W]u8 { zeros[W]() }
+    fn cells() -> [W * H]u8 { zeros[W * H]() }
+    fn transpose(&self) -> Grid[H, W] { Grid[H, W] {} }
+    fn windows(&self, v: &[]u8) -> usize { v.array_windows[W]().count() }
+    fn chunks(&self, v: &[]u8) -> Vec[[H]u8] { v.array_chunks[H]().map(|c| *c).collect() }
+}
+
+fn main() {
+    println("{:?} {:?} {}", twice[2](), dbl[3](), plus_one[3]())
+    println("{:?} {:?}", fill_twice[char, 2]('x'), fill_twice[i32, 1](7))
+    println("{} {} {}", pass[true](), pass[false](), relay[':']())
+    let g: Grid[3, 2] = Grid {}
+    println("{:?} {} {}", Grid[3, 2].row(), Grid[3, 2].cells().len(), std.intrinsics.type_name[Grid[2, 3]]() == std.intrinsics.type_name[Grid[3, 2]]())
+    let _t: Grid[2, 3] = g.transpose()
+    println("{} {:?}", g.windows(&[1u8, 2, 3, 4, 5]), g.chunks(&[1u8, 2, 3, 4, 5]))
+}

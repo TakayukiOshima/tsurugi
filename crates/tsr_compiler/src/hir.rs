@@ -58,6 +58,8 @@ pub enum GenericArgHir {
     Ty(Ty),
     /// 値と、書かれたリテラルの種類（"{integer}"・"bool"・"char"。定数の名前などは None）
     Const(u64, Option<&'static str>),
+    /// 値の決まっていない値引数：囲む定義の値引数 `N`、それを使う長さの式 `N * 2`（§8.1）
+    ConstExpr(crate::ty::Const),
 }
 
 #[derive(Clone, Debug)]

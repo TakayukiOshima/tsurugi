@@ -1,0 +1,7 @@
+// expect: ok
+// §8.1 条項 3a：式の中の明示の値引数に、囲む定義の値引数（関数・impl）とそれを使う長さの式を書ける
+fn zeros[comptime N: usize]() -> [N]u8 { [0u8; N] }
+fn pair[comptime N: usize]() -> ([N]u8, [N + 1]u8) { (zeros[N](), zeros[N + 1]()) }
+struct B[comptime K: usize] {}
+impl[comptime K: usize] B[K] { fn z(&self) -> [K * 2]u8 { zeros[K * 2]() } }
+fn main() { let b: B[2] = B {}; println("{:?} {:?}", pair[1](), b.z()) }

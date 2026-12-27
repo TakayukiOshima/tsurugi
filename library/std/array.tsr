@@ -257,7 +257,7 @@ impl[T] []T {
     /// N が 0 ならパニック
     @track_caller
     pub fn array_chunks['a, comptime N: usize](&'a self) -> ArrayChunks['a, T, N] {
-        let (chunks, rest): (&'a [][N]T, &'a []T) = self.as_chunks()
+        let (chunks, rest) = self.as_chunks[N]()
         ArrayChunks { c: chunks, i: 0, end: chunks.len(), rest: rest }
     }
     /// 先頭から長さ N ずつの配列のスライスと、残り（N 未満）に分ける。N が 0 ならパニック

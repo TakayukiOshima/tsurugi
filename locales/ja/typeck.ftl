@@ -32,6 +32,7 @@ typeck-no-field = 型 `{ $ty }` にフィールド `{ $name }` がありませ�
     .label = 不明なフィールドです
 typeck-cannot-index = `{ $ty }` を `{ $idx }` で添字アクセスできません
     .str = 文字列はバイト位置の範囲で添字アクセスします（`&s[a..b]`）。文字は `s.chars().nth(i)`、バイトは `s.as_bytes()[i]` で取り出してください
+    .comptime = comptime 引数にはコンパイル時に決まる値（整数・`bool`・`char` のリテラル、`const`、comptime 引数とそれらの式 `f[N * 2]()`）を書きます。局所変数などの実行時の値は使えません
 typeck-bad-index = 添字には式を1つだけ書いてください
 typeck-invalid-assign-lhs = 代入の左辺が正しくありません
 typeck-binop-unsupported = 演算子 `{ $op }` は型 `{ $ty }` に使えません

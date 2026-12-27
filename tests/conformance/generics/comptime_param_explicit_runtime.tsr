@@ -1,0 +1,7 @@
+// expect: error E2017
+// §8.1 条項 3a：値引数はコンパイル時に決まらなければならない。局所変数を使う式は添字の式となり、関数は添字アクセスできない
+fn zeros[comptime N: usize]() -> [N]u8 { [0u8; N] }
+fn main() {
+    let x = 3usize
+    println("{:?}", zeros[x + 1]())
+}

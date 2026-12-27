@@ -1799,6 +1799,17 @@ impl<'a> FnCtxt<'a> {
                         }
                         GenericArg::Const(Const::Val(*v))
                     }
+                    Some(hir::GenericArgHir::ConstExpr(c)) => {
+                        // 囲む定義の値引数なら、その型と受け取る値引数の型を照らし合わせる（§8.1）
+                        if let Const::Param(i, name) = c {
+                            if let Some(t) = self.tcx.const_param_ty(self.owner, *i as usize) {
+                                if t != *pty {
+                                    self.err(Diagnostic::error("E2001", "typeck-mismatch").arg("expected", self.tcx.ty_str(pty)).arg("found", format!("{} ({})", self.tcx.ty_str(&t), name)).span(span));
+                                }
+                            }
+                        }
+                        GenericArg::Const(c.clone())
+                    }
                     _ => GenericArg::Const(self.inf.new_named_const_var(&p.name, self.tcx.def_name(d))),
                 },
             });
@@ -2739,6 +2750,12 @@ impl<'a> FnCtxt<'a> {
         let it_r = self.resolve(&it);
         if is_string && (matches!(it_r.kind(), TyKind::Int(_)) || self.inf.var_kind(&it_r) == Some(VarKind::Int)) {
             d = d.note("typeck-cannot-index.str");
+        }
+        // 値引数を持つ関数に、コンパイル時に決まらない式を値引数として書いた（§8.1）
+        if let TyKind::FnDef(fd, _) = base.kind() {
+            if self.tcx.generics_of(*fd).params.iter().any(|p| matches!(p.kind, GenericParamKind::Const(_))) {
+                d = d.note("typeck-cannot-index.comptime");
+            }
         }
         self.err(d);
         Ty::error()

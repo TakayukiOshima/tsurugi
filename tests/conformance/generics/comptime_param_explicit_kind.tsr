@@ -1,0 +1,5 @@
+// expect: error E2001
+// §8.1 条項 3a：囲む定義の値引数の型（bool）が、受け取る値引数の型（usize）と違う
+fn count[comptime N: usize]() -> usize { N }
+fn f[comptime B: bool]() -> usize { count[B]() }
+fn main() { println("{}", f[true]()) }
