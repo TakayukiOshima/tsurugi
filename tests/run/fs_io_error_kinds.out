@@ -1,0 +1,19 @@
+NotFound os=true msg=true
+AlreadyExists true
+remove_dir non-empty: DirectoryNotEmpty
+read a dir: IsADirectory
+through a file: NotADirectory
+open missing: NotFound
+metadata missing: NotFound
+chdir missing: NotFound
+chdir to a file: NotADirectory
+copy missing: NotFound
+rename missing: NotFound
+copy via File and ?: Ok(3)
+copy_all missing: Err(NotFound)
+erased: true
+alias: true
+permission denied None | boom Other | directory not empty
+output: status 127
+cleaned: true
+[exit 0]

@@ -933,6 +933,26 @@ int32_t tsr_proc_kill(int64_t h) {
 }
 
 /* 現在の作業ディレクトリ（malloc 領域） */
+/* 直前に失敗した OS の呼出しの誤り（§13.9.1）：(errno << 8) | 種類。種類は std.io の対応表と同じ番号 */
+int64_t tsr_last_os_error(void) {
+    int e = errno, k;
+    switch (e) {
+    case ENOENT: k = 11; break;
+    case EACCES: case EPERM: case EROFS: k = 13; break;
+    case EEXIST: k = 14; break;
+    case EISDIR: k = 15; break;
+    case ENOTDIR: k = 16; break;
+    case ENOTEMPTY: k = 17; break;
+    case EINVAL: case ENAMETOOLONG: k = 10; break;
+    case ECONNREFUSED: k = 2; break;
+    case ECONNRESET: k = 3; break;
+    case EPIPE: k = 9; break;
+    case ETIMEDOUT: k = 6; break;
+    default: k = 1; break;
+    }
+    return ((int64_t)e << 8) | k;
+}
+
 uint8_t *tsr_getcwd(size_t *out_len) {
     char *p = getcwd(NULL, 0);
     if (!p) return NULL;

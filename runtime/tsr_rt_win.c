@@ -741,6 +741,23 @@ int32_t tsr_remove_dir_all(const uint8_t *path, size_t path_len) {
 }
 
 /* 現在の作業ディレクトリ（malloc 領域、区切りは `/`） */
+/* 直前に失敗した OS の呼出しの誤り（§13.9.1）：(GetLastError() << 8) | 種類。種類は std.io の対応表と同じ番号 */
+int64_t tsr_last_os_error(void) {
+    DWORD e = GetLastError();
+    int k;
+    switch (e) {
+    case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: case ERROR_INVALID_DRIVE: k = 11; break;
+    case ERROR_ACCESS_DENIED: case ERROR_SHARING_VIOLATION: case ERROR_WRITE_PROTECT: k = 13; break;
+    case ERROR_FILE_EXISTS: case ERROR_ALREADY_EXISTS: k = 14; break;
+    case ERROR_DIRECTORY: k = 16; break;
+    case ERROR_DIR_NOT_EMPTY: k = 17; break;
+    case ERROR_INVALID_NAME: case ERROR_INVALID_PARAMETER: case ERROR_FILENAME_EXCED_RANGE: k = 10; break;
+    case ERROR_BROKEN_PIPE: case ERROR_NO_DATA: k = 9; break;
+    default: k = 1; break;
+    }
+    return ((int64_t)(uint32_t)e << 8) | k;
+}
+
 uint8_t *tsr_getcwd(size_t *out_len) {
     DWORD n = GetCurrentDirectoryW(0, NULL);
     if (n == 0) return NULL;

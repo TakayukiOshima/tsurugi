@@ -60,8 +60,8 @@ impl std.convert.From[std.str.ParseBoolError] for Error {
 impl std.convert.From[std.str.ParseCharError] for Error {
     fn from(e: std.str.ParseCharError) -> Error { Error { message: format("{}", e) } }
 }
-impl std.convert.From[std.fs.IoError] for Error {
-    fn from(e: std.fs.IoError) -> Error { Error { message: format("{}", e) } }
+impl std.convert.From[std.io.Error] for Error {
+    fn from(e: std.io.Error) -> Error { Error { message: format("{}", e) } }
 }
 impl['a] std.convert.From[&'a str] for Error {
     fn from(s: &str) -> Error { Error.new(s) }
