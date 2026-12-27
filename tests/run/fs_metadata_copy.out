@@ -1,0 +1,25 @@
+create twice: true
+nested without parent: true
+file true dir false symlink false len 5 ro false
+modified recently: true
+dir true type.is_dir true type.is_file false
+missing: true
+copy: Ok(5)
+copied content: Ok("hello")
+copy over: Ok(5) Ok("hello")
+copy missing: true
+copy a dir: true
+ln ok: true
+follow: file true symlink false len 5
+no follow: file false symlink true type.is_symlink true
+remove non-empty: true
+remove empty: Ok(()) false
+remove missing: true
+cwd ends with dir: true
+relative read: Ok("hello")
+chdir missing: true
+chdir to a file: true
+gone: true
+child: from parent
+child after remove: []
+[exit 0]

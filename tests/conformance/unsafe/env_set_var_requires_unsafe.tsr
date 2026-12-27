@@ -1,0 +1,5 @@
+// expect: error E5001
+// §13.9.4：環境は全体で共有されるので、std.env.set_var は unsafe ブロックの中でしか呼べない
+fn main() {
+    std.env.set_var("A", "1")
+}

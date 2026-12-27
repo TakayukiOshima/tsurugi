@@ -1,0 +1,6 @@
+// expect: error E2001
+// §13.9.4：std.fs.copy は写したバイト数を Result[u64, IoError] で返す
+fn main() {
+    let r: Result[(), std.fs.IoError] = std.fs.copy("a", "b")
+    println("{}", r.is_ok())
+}

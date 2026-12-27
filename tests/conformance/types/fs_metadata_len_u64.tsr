@@ -1,0 +1,7 @@
+// expect: error E2001
+// §13.9.4：Metadata.len は u64（usize ではない）
+fn main() {
+    let m = std.fs.metadata("a").unwrap()
+    let n: usize = m.len()
+    println("{}", n)
+}

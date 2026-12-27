@@ -1793,6 +1793,18 @@ impl<'a> Interp<'a> {
                     None => ptr_bytes(Ptr { alloc: None, off: 0 }),
                 }
             }
+            // 環境変数の設定・削除：インタプリタのプロセスの環境を変える（子プロセスにも見える）
+            "tsr_setenv" | "tsr_unsetenv" => {
+                let key = self.read_scalar(args[0].ptr(0), args[1].to_u128() as u64, span)?.data;
+                let key = String::from_utf8_lossy(&key).into_owned();
+                if name == "tsr_setenv" {
+                    let val = self.read_scalar(args[2].ptr(0), args[3].to_u128() as u64, span)?.data;
+                    std::env::set_var(&key, String::from_utf8_lossy(&val).as_ref());
+                } else {
+                    std::env::remove_var(&key);
+                }
+                Bytes::from_u128(0, 4)
+            }
             "tsr_clock_ns" => Bytes::from_u128(
                 (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u128).unwrap_or(0) + self.sleep_offset) & (u64::MAX as u128),
                 8,

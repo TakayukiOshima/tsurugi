@@ -509,8 +509,8 @@ fn main() {
 
 | モジュール | 主な機能 |
 |---|---|
-| `std.env` | `args()`（コマンドライン引数の `Vec[String]`）、`var(name)`（環境変数、`Option[String]`）、`vars()`（すべての環境変数の `(名前, 値)` の反復子。呼んだ時点の写しで、UTF-8 でない部分は置き換え文字にする） |
-| `std.fs` | パスは `AsRef[Path]` を実装する値（`&str`・`String`・`&Path`・`PathBuf` とその参照、§13.9.3）で渡す。`read_to_string(path)`、`write(path, data)`、`read(path)`（バイト列）、`write_bytes`、`write_private`（所有者のみ読み書き可）、`exists`・`is_dir`・`create_dir_all`・`remove_file`・`rename`、位置を指定して読み書きする `File`（`open`・`open_rw`・`create`（あれば空にする）・`len`・`read_at`・`write_at`・`sync`、drop で閉じる）。`File` は `io.Read`・`io.Write` も実装し、`stream_position()` の位置から順に読み書きする（`seek_to` で変える）。失敗は `Result[_, IoError]` |
+| `std.env` | `args()`（コマンドライン引数の `Vec[String]`）、`var(name)`（環境変数、`Option[String]`）、`vars()`（すべての環境変数の `(名前, 値)` の反復子。呼んだ時点の写しで、UTF-8 でない部分は置き換え文字にする）、`set_var`・`remove_var`（unsafe）、`current_dir()`・`set_current_dir(path)`（§13.9.4） |
+| `std.fs` | パスは `AsRef[Path]` を実装する値（`&str`・`String`・`&Path`・`PathBuf` とその参照、§13.9.3）で渡す。`read_to_string(path)`、`write(path, data)`、`read(path)`（バイト列）、`write_bytes`、`write_private`（所有者のみ読み書き可）、`exists`・`is_dir`・`create_dir`・`create_dir_all`・`remove_file`・`remove_dir`・`remove_dir_all`・`rename`・`copy`・`metadata`・`symlink_metadata`・`read_dir`・`current_dir`（§13.9.4）、位置を指定して読み書きする `File`（`open`・`open_rw`・`create`（あれば空にする）・`len`・`read_at`・`write_at`・`sync`、drop で閉じる）。`File` は `io.Read`・`io.Write` も実装し、`stream_position()` の位置から順に読み書きする（`seek_to` で変える）。失敗は `Result[_, IoError]` |
 | `std.io` | 標準入力の読込み（`read_line()`・`lines()`・`read_to_string()`・`stdin()`）、標準出力・標準エラー出力への書込み（`stdout()`・`stderr()`）、読み書きのトレイト `Read`・`Write`・`BufRead`、`BufReader`・`BufWriter`（§13.9.1）。失敗は `Result[_, std.io.Error]` |
 | `std.path` | 借用したパス `Path`・所有するパス `PathBuf`・構成要素 `Component`（§13.9.3） |
 | `std.process` | `exit(code)`、`abort()`、`id()`、`Command`（`new`/`arg`/`spawn`）、`Child`（`try_wait`/`wait`/`kill`/`id`）、`ExitStatus`、`Supervisor`（`new`/`start`/`poll`/`stop`/`pid`/`gave_up`）、`SupervisorEvent` |
@@ -603,6 +603,33 @@ fn main() {
     assert(Path.new("a//b/") == Path.new("a/b"))
 }
 ```
+
+### 13.9.4 ファイルシステムと環境（std.fs・std.env）
+
+**条項 13.9.4**：
+1. `std.fs.metadata(path)` はパスの情報 `Metadata` を返す。シンボリックリンクはたどった先を調べ、`symlink_metadata(path)` はリンクそのものを調べる。パスがなければ `Err(IoError)`。`Metadata` は `Copy` で、呼んだ時点の値を持つ：`is_file()`・`is_dir()`・`is_symlink()`・`file_type()`（`FileType`。`is_file`・`is_dir`・`is_symlink`）・`len()`（バイト数、`u64`）・`modified()`（`SystemTime`、§13.9.2）・`readonly()`（Unix では書込みの許可の bit がどれも立っていない、Windows では読み取り専用の属性）。フィールドは公開しない（E1020）。
+2. `create_dir(path)` はディレクトリを1つだけ作る。親がない・すでにあるときは `Err`（途中も作るのは `create_dir_all`）。`remove_dir(path)` は空のディレクトリだけを消し、中身があれば `Err`（中身ごと消すのは `remove_dir_all`）。
+3. `copy(from, to)` はファイルの内容と許可を写し、写したバイト数を `Result[u64, IoError]` で返す。`to` があれば上書きする。`from` がディレクトリ・存在しないときは `Err`。
+4. `std.env.set_current_dir(path)` は作業ディレクトリを変える。以後の相対パスはそこから解釈する。プロセス全体に効く（すべてのスレッドに見える）。ディレクトリでなければ `Err`。`std.env.current_dir()` は `std.fs.current_dir()` と同じ。
+5. `std.env.set_var(name, value)` は環境変数を設定し（あれば置き換える）、`remove_var(name)` は消す（なければ何もしない）。以後の `var`・`vars` と、以後に起動する子プロセスに見える。環境はプロセスで1つの共有された値で、C のライブラリも同時に読むことがあるため、どちらも `unsafe fn` である（`unsafe` の外で呼ぶと E5001）。呼び手は、他のスレッドが同時に環境変数を読み書きしていないことを保証する（スレッドを起動する前に呼ぶのが安全）。名前が空・`=` を含む、または名前・値が NUL を含むとパニックする。
+
+```tsurugi
+use std.fs
+fn main() {
+    let _ = fs.remove_dir_all("spec_meta.d")
+    fs.create_dir("spec_meta.d").unwrap()
+    fs.write("spec_meta.d/a.txt", "hello").unwrap()
+    assert(fs.copy("spec_meta.d/a.txt", "spec_meta.d/b.txt").unwrap() == 5)
+    let m = fs.metadata("spec_meta.d/b.txt").unwrap()
+    assert(m.is_file() && m.len() == 5)
+    assert(fs.remove_dir("spec_meta.d").is_err())
+    fs.remove_dir_all("spec_meta.d").unwrap()
+    unsafe { std.env.set_var("SPEC_META", "1") }
+    assert(std.env.var("SPEC_META") == Some(String.from("1")))
+}
+```
+
+> **[v0.1 実装]** ランタイムの関数 `tsr_path_meta`・`tsr_create_dir`・`tsr_remove_dir`・`tsr_copy_file`・`tsr_chdir`・`tsr_setenv`・`tsr_unsetenv` が POSIX（`stat`・`lstat`・`mkdir`・`rmdir`・`chdir`・`setenv`）と Windows（`GetFileAttributesExW`・`CopyFileW`・`SetCurrentDirectoryW`・`SetEnvironmentVariableW`）で実装する。MIR インタプリタはファイルの関数を扱わない（環境変数の設定・削除は扱う）。Kura のメモリ上のファイルシステムは時刻と許可を持たないので、`modified()` は `UNIX_EPOCH`、`readonly()` は `false` になる。
 
 ## 13.10 エラー型
 

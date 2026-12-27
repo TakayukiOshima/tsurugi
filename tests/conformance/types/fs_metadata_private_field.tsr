@@ -1,0 +1,6 @@
+// expect: error E1020
+// §13.9.4：Metadata のフィールドは公開されていない（メソッドで読む）
+fn main() {
+    let m = std.fs.metadata("a").unwrap()
+    println("{}", m.len)
+}

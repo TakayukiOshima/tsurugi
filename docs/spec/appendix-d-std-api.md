@@ -5239,6 +5239,26 @@ pub fn vars() -> Vars
 すべての環境変数の (名前, 値) の組（呼んだ時点の写し）。名前・値が UTF-8 でない項目は置き換え文字で表す
 
 ```tsurugi
+pub unsafe fn set_var(name: &str, value: &str)
+```
+環境変数を設定する（あれば置き換える）。このプロセスと、以後に起動する子プロセスに見える。  # Safety 環境は全体で1つの共有された値なので、他のスレッド（C のライブラリを含む）が同時に環境変数を読み書きしていないこと。 スレッドを起動する前（main の始めなど）に呼ぶのが安全である（§13.9.1）
+
+```tsurugi
+pub unsafe fn remove_var(name: &str)
+```
+環境変数を消す（なければ何もしない）。  # Safety set_var と同じ
+
+```tsurugi
+pub fn current_dir() -> Result[String, std.fs.IoError]
+```
+現在の作業ディレクトリ（std.fs.current_dir と同じ）
+
+```tsurugi
+pub fn set_current_dir[P: AsRef[std.path.Path]](path: P) -> Result[(), std.fs.IoError]
+```
+作業ディレクトリを変える。以後の相対パスはここから解釈する（プロセス全体に効く）
+
+```tsurugi
 pub struct Vars
 ```
 `vars()` が返す反復子
@@ -5327,6 +5347,59 @@ pub fn remove_dir_all[P: AsRef[Path]](path: P) -> Result[(), IoError]
 pub fn current_dir() -> Result[String, IoError]
 ```
 現在の作業ディレクトリ
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct FileType
+```
+ファイルの種類
+
+**`impl FileType`**
+
+- `pub fn is_file(&self) -> bool`
+- `pub fn is_dir(&self) -> bool`
+- `pub fn is_symlink(&self) -> bool` — シンボリックリンク（symlink_metadata のときだけ。metadata はリンクの先を調べる）
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct Metadata
+```
+ファイル・ディレクトリの情報（`metadata` を呼んだ時点のもの）
+
+**`impl Metadata`**
+
+- `pub fn file_type(&self) -> FileType`
+- `pub fn is_file(&self) -> bool`
+- `pub fn is_dir(&self) -> bool`
+- `pub fn is_symlink(&self) -> bool`
+- `pub fn len(&self) -> u64` — 大きさ（バイト数）
+- `pub fn modified(&self) -> std.time.SystemTime` — 最後に内容を変えた時刻
+- `pub fn readonly(&self) -> bool` — 書込みが禁じられているか（Unix では書込みの許可の bit がどれも立っていない）
+
+```tsurugi
+pub fn metadata[P: AsRef[Path]](path: P) -> Result[Metadata, IoError]
+```
+パスの情報。シンボリックリンクはたどった先を調べる
+
+```tsurugi
+pub fn symlink_metadata[P: AsRef[Path]](path: P) -> Result[Metadata, IoError]
+```
+パスの情報。シンボリックリンクはたどらず、リンクそのものを調べる
+
+```tsurugi
+pub fn create_dir[P: AsRef[Path]](path: P) -> Result[(), IoError]
+```
+ディレクトリを1つ作る（親がなければ、またはすでにあれば誤り。途中も作るには create_dir_all）
+
+```tsurugi
+pub fn remove_dir[P: AsRef[Path]](path: P) -> Result[(), IoError]
+```
+空のディレクトリを消す（中身があれば誤り。中身ごと消すには remove_dir_all）
+
+```tsurugi
+pub fn copy[P: AsRef[Path], Q: AsRef[Path]](from: P, to: Q) -> Result[u64, IoError]
+```
+ファイルの内容（と許可）を写し、写したバイト数を返す。写す先はあれば上書きする
 
 ```tsurugi
 pub struct File

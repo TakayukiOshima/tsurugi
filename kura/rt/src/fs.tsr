@@ -391,6 +391,71 @@ extern "C" fn tsr_remove_dir_all(path: *const u8, path_len: usize) -> i32 {
     0
 }
 
+/// メタデータ（std.fs.metadata）。メモリ上のファイルシステムは時刻と許可を持たないので、更新時刻は 0、読み取り専用でない
+@export
+extern "C" fn tsr_path_meta(path: *const u8, path_len: usize, follow: i32, out: *mut u64) -> i32 {
+    let _ = follow
+    let k = tsr_path_kind(path, path_len)
+    if k == 0 { return -1 }
+    let p = path_of(path, path_len)
+    let size = match fs().files.get(&p) { Some(d) => d.len() as u64, None => 0u64 }
+    // SAFETY: out は 4 語の書込み先（std.fs.metadata が渡す）
+    unsafe {
+        *out = k as u64
+        *out.add(1) = size
+        *out.add(2) = 0u64
+        *out.add(3) = 0u64
+    }
+    0
+}
+
+/// 親がある場所に、ディレクトリを1つだけ作る
+@export
+extern "C" fn tsr_create_dir(path: *const u8, path_len: usize) -> i32 {
+    let p = path_of(path, path_len)
+    if fs().dirs.contains(&p) || fs().files.contains_key(&p) { return -1 }
+    let parent = match p.as_str().rfind("/") { Some(0) => String.from("/"), Some(i) => String.from(p.as_str().slice(0, i)), None => return -1 }
+    if !fs().dirs.contains(&parent) { return -1 }
+    mkdirs(p.as_str())
+    log(store.OP_MKDIR, p.as_str(), &[])
+    0
+}
+
+/// 空のディレクトリだけを消す
+@export
+extern "C" fn tsr_remove_dir(path: *const u8, path_len: usize) -> i32 {
+    let p = path_of(path, path_len)
+    if !fs().dirs.contains(&p) || p.as_str() == "/" { return -1 }
+    let prefix = format("{}/", p)
+    for d in fs().dirs.iter() { if d.starts_with(prefix.as_str()) { return -1 } }
+    for k in fs().files.keys() { if k.starts_with(prefix.as_str()) { return -1 } }
+    raw_rmtree(p.as_str())
+    log(store.OP_RMTREE, p.as_str(), &[])
+    0
+}
+
+/// ファイルの内容を写す（写したバイト数、失敗なら -1）
+@export
+extern "C" fn tsr_copy_file(from: *const u8, from_len: usize, to: *const u8, to_len: usize) -> i64 {
+    let a = path_of(from, from_len)
+    let b = path_of(to, to_len)
+    let d = match fs().files.get(&a) { Some(d) => d.clone(), None => return -1 }
+    if fs().dirs.contains(&b) { return -1 }
+    let n = d.len() as i64
+    let _ = fs().files.insert(b.clone(), d)
+    log_put(b.as_str())
+    n
+}
+
+/// 作業ディレクトリを変える（ディレクトリがなければ -1）
+@export
+extern "C" fn tsr_chdir(path: *const u8, path_len: usize) -> i32 {
+    let p = path_of(path, path_len)
+    if !fs().dirs.contains(&p) { return -1 }
+    fs().cwd = p
+    0
+}
+
 @export
 extern "C" fn tsr_getcwd(out_len: *mut usize) -> *mut u8 { let c = fs().cwd.clone(); out_bytes(c.as_bytes(), out_len) }
 
