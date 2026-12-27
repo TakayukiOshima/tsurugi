@@ -377,12 +377,7 @@ impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[{t}] {{
 }}
 """ + sums(t, "0", "1") + f"""impl std.str.FromStr for {t} {{
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[{t}, std.str.ParseIntError] {{
-        match std.str.parse_i128(s, {plo}, {phi}) {{
-            Ok(v) => Ok(v as {t})
-            Err(e) => Err(e)
-        }}
-    }}
+    fn from_str(s: &str) -> Result[{t}, std.str.ParseIntError] {{ {t}.from_str_radix(s, 10) }}
 }}
 impl {t} {{
     pub const MIN: {t} = {lo if lo >= 0 else f"-{-lo - 1} - 1"}

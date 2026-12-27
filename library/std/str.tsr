@@ -1090,29 +1090,16 @@ pub fn parse_radix(s: &str, radix: u32, signed: bool, max_pos: u128, max_neg: u1
     Ok((neg, v))
 }
 
-/// 10進の整数を解析する（符号付き）。範囲は [min, max]
+/// 10進の整数を解析する。範囲は [min, max]（min が負でなければ `-` は不正な数字）
 pub fn parse_i128(s: &str, min: i128, max: i128) -> Result[i128, ParseIntError] {
-    let b = s.as_bytes()
-    if b.len() == 0 { return Err(ParseIntError.Empty) }
-    let mut i = 0usize
-    let mut neg = false
-    if b[0] == 45u8 {
-        neg = true
-        i = 1
-    } else if b[0] == 43u8 {
-        i = 1
+    let signed = min < 0
+    let max_pos: u128 = if max < 0 { 0 } else { max as u128 }
+    // -(min + 1) + 1 は min の絶対値（i128.MIN でも溢れない）
+    let max_neg: u128 = if signed { ((-(min + 1)) as u128) + 1 } else { 0 }
+    match parse_radix(s, 10, signed, max_pos, max_neg) {
+        Ok((neg, m)) => Ok(if neg { (0 as i128).wrapping_sub(m as i128) } else { m as i128 })
+        Err(e) => Err(e)
     }
-    if i == b.len() { return Err(ParseIntError.InvalidDigit) }
-    let mut v: i128 = 0
-    while i < b.len() {
-        let c = b[i]
-        if c < 48u8 || c > 57u8 { return Err(ParseIntError.InvalidDigit) }
-        let d = (c - 48u8) as i128
-        v = v * 10 + d
-        if (!neg && v > max) || (neg && -v < min) { return Err(ParseIntError.Overflow) }
-        i += 1
-    }
-    Ok(if neg { -v } else { v })
 }
 
 /// 不正な UTF-8 のバイト列を検出した位置

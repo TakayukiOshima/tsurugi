@@ -211,7 +211,7 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 - `String` は `Extend[char]`・`Extend[&str]`・`Extend[String]` を実装し、`s.extend(it)` で反復子の文字・文字列を末尾に加えられる（`extend` は `std.iter.Extend` の既定メソッド、§13.7）。
 - 部分文字列の境界が文字の途中にあればパニックする。
 - `s.parse[T]()` は `T: FromStr` について文字列を解析し、`Result[T, T.Err]` を返す。標準ライブラリの型は次のとおり。前後の空白は受け付けない（先に `trim` する）。
-  - 整数：10 進の数字列（符号付きの型は先頭に `-` を付けてよい）。誤りは `ParseIntError`（空・不正な数字・範囲外）。
+  - 整数：10 進の数字列（先頭に `+` を付けてよく、符号付きの型は `-` も付けてよい。符号なしの型の `-` は `-0` でも不正な数字）。`i128`・`u128` を含め、型の範囲ちょうど（`i128.MIN` など）まで受け付ける。誤りは `ParseIntError`（空・不正な数字・範囲外）。`T.from_str_radix(s, radix)` も同じ規則で radix 進を読む。
   - `f64`・`f32`：`[+|-] 数字列 [. 数字列] [(e|E) [+|-] 数字列]`（小数点の前後のどちらかに数字が要る。`1.`・`.5` は可）と、大文字・小文字を区別しない `inf`・`infinity`・`nan`（符号を付けてよい）。値はその型で表せる最も近い値に丸める（`f32` も `f64` を経由せず直接丸める）。表せないほど大きければ無限大、小さければ 0。`_`・16 進は受け付けない。誤りは `ParseFloatError`（`Empty`・`Invalid`）。
   - `bool`：`"true"`・`"false"` だけ（大文字・小文字を区別する）。誤りは `ParseBoolError`。
   - `char`：ちょうど 1 文字。誤りは `ParseCharError`（`Empty`・`TooManyChars`）。

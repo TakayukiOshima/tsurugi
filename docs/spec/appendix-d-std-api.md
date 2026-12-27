@@ -2990,7 +2990,7 @@ radix 進（2〜36）の整数を解析する。符号と絶対値を返す。�
 ```tsurugi
 pub fn parse_i128(s: &str, min: i128, max: i128) -> Result[i128, ParseIntError]
 ```
-10進の整数を解析する（符号付き）。範囲は [min, max]
+10進の整数を解析する。範囲は [min, max]（min が負でなければ `-` は不正な数字）
 
 ```tsurugi
 @derive(Debug, Clone, Copy, Eq)
