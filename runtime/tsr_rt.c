@@ -1205,3 +1205,244 @@ __int128 __muloti4(__int128 a, __int128 b, int *overflow) {
     return (__int128)wrapped;
 }
 #endif
+
+/* ---------- ネットワーク（std.net、§13.9.6） ----------
+ * アドレスは std と 32 バイトの形でやり取りする：[0]=4 か 6、[2..4]=ポート（リトルエンディアン）、
+ * [4..8]=scope_id、[8..12]=flowinfo、[12..28]=IP（IPv4 は先頭の 4 バイト）。
+ * ソケットは i64 の番号で表し、失敗は負の値（-種類：1 その他・2 接続を拒否された・3 接続がリセットされた・4 アドレスが使用中・
+ * 5 アドレスを使えない・6 時間切れ・8 接続していない・9 相手が閉じた・10 引数が正しくない・11 名前が見つからない・
+ * 12 接続が中断された・13 許可がない）で返す。 */
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <netdb.h>
+
+static int64_t net_err(int e) {
+    switch (e) {
+    case ECONNREFUSED: return -2;
+    case ECONNRESET: return -3;
+    case EADDRINUSE: return -4;
+    case EADDRNOTAVAIL: return -5;
+    case ETIMEDOUT: case EAGAIN: case EINPROGRESS: return -6;
+    case ENOTCONN: return -8;
+    case EPIPE: return -9;
+    case EINVAL: case EAFNOSUPPORT: case EDESTADDRREQ: return -10;
+    case ECONNABORTED: return -12;
+    case EACCES: case EPERM: return -13;
+    default: return -1;
+    }
+}
+
+static socklen_t net_to_sa(const uint8_t *a, struct sockaddr_storage *ss) {
+    memset(ss, 0, sizeof *ss);
+    uint16_t port = (uint16_t)(a[2] | (a[3] << 8));
+    if (a[0] == 6) {
+        struct sockaddr_in6 *s = (struct sockaddr_in6 *)ss;
+        s->sin6_family = AF_INET6;
+        s->sin6_port = htons(port);
+        memcpy(&s->sin6_scope_id, a + 4, 4);
+        uint32_t fl;
+        memcpy(&fl, a + 8, 4);
+        s->sin6_flowinfo = htonl(fl);
+        memcpy(&s->sin6_addr, a + 12, 16);
+        return sizeof *s;
+    }
+    struct sockaddr_in *s = (struct sockaddr_in *)ss;
+    s->sin_family = AF_INET;
+    s->sin_port = htons(port);
+    memcpy(&s->sin_addr, a + 12, 4);
+    return sizeof *s;
+}
+
+static void net_from_sa(const struct sockaddr *sa, uint8_t *a) {
+    memset(a, 0, 32);
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *s = (const struct sockaddr_in6 *)sa;
+        uint16_t port = ntohs(s->sin6_port);
+        uint32_t fl = ntohl(s->sin6_flowinfo);
+        a[0] = 6; a[2] = (uint8_t)port; a[3] = (uint8_t)(port >> 8);
+        memcpy(a + 4, &s->sin6_scope_id, 4);
+        memcpy(a + 8, &fl, 4);
+        memcpy(a + 12, &s->sin6_addr, 16);
+    } else {
+        const struct sockaddr_in *s = (const struct sockaddr_in *)sa;
+        uint16_t port = ntohs(s->sin_port);
+        a[0] = 4; a[2] = (uint8_t)port; a[3] = (uint8_t)(port >> 8);
+        memcpy(a + 12, &s->sin_addr, 4);
+    }
+}
+
+/* TCP で接続する。timeout_ms が 0 でなければ、それを過ぎたら -6 */
+int64_t tsr_net_tcp_connect(const uint8_t *addr, uint64_t timeout_ms) {
+    struct sockaddr_storage ss;
+    socklen_t sl = net_to_sa(addr, &ss);
+    int fd = socket(ss.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return net_err(errno);
+    signal(SIGPIPE, SIG_IGN);
+    if (timeout_ms == 0) {
+        int r;
+        do { r = connect(fd, (struct sockaddr *)&ss, sl); } while (r < 0 && errno == EINTR);
+        if (r < 0) { int e = errno; close(fd); return net_err(e); }
+        return fd;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int r = connect(fd, (struct sockaddr *)&ss, sl);
+    if (r < 0 && errno != EINPROGRESS) { int e = errno; close(fd); return net_err(e); }
+    if (r < 0) {
+        struct pollfd p = { fd, POLLOUT, 0 };
+        int n;
+        do { n = poll(&p, 1, timeout_ms > 0x7fffffff ? 0x7fffffff : (int)timeout_ms); } while (n < 0 && errno == EINTR);
+        if (n == 0) { close(fd); return -6; }
+        int e = 0;
+        socklen_t el = sizeof e;
+        if (n < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el) != 0) e = errno;
+        if (e != 0) { close(fd); return net_err(e); }
+    }
+    fcntl(fd, F_SETFL, fl);
+    return fd;
+}
+
+int64_t tsr_net_tcp_listen(const uint8_t *addr) {
+    struct sockaddr_storage ss;
+    socklen_t sl = net_to_sa(addr, &ss);
+    int fd = socket(ss.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return net_err(errno);
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(fd, (struct sockaddr *)&ss, sl) != 0 || listen(fd, 128) != 0) { int e = errno; close(fd); return net_err(e); }
+    signal(SIGPIPE, SIG_IGN);
+    return fd;
+}
+
+int64_t tsr_net_accept(int64_t h, uint8_t *peer) {
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    int fd;
+    do { fd = accept4((int)h, (struct sockaddr *)&ss, &sl, SOCK_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return net_err(errno);
+    net_from_sa((struct sockaddr *)&ss, peer);
+    return fd;
+}
+
+int64_t tsr_net_udp_bind(const uint8_t *addr) {
+    struct sockaddr_storage ss;
+    socklen_t sl = net_to_sa(addr, &ss);
+    int fd = socket(ss.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return net_err(errno);
+    if (bind(fd, (struct sockaddr *)&ss, sl) != 0) { int e = errno; close(fd); return net_err(e); }
+    return fd;
+}
+
+/* 接続した相手（UDP では connect した相手）を決める */
+int32_t tsr_net_udp_connect(int64_t h, const uint8_t *addr) {
+    struct sockaddr_storage ss;
+    socklen_t sl = net_to_sa(addr, &ss);
+    return connect((int)h, (struct sockaddr *)&ss, sl) == 0 ? 0 : (int32_t)net_err(errno);
+}
+
+int64_t tsr_net_recv(int64_t h, uint8_t *buf, size_t len, int32_t peek) {
+    ssize_t n;
+    do { n = recv((int)h, buf, len, peek ? MSG_PEEK : 0); } while (n < 0 && errno == EINTR);
+    return n < 0 ? net_err(errno) : (int64_t)n;
+}
+
+int64_t tsr_net_send(int64_t h, const uint8_t *buf, size_t len) {
+    ssize_t n;
+    do { n = send((int)h, buf, len, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+    return n < 0 ? net_err(errno) : (int64_t)n;
+}
+
+int64_t tsr_net_send_to(int64_t h, const uint8_t *buf, size_t len, const uint8_t *addr) {
+    struct sockaddr_storage ss;
+    socklen_t sl = net_to_sa(addr, &ss);
+    ssize_t n;
+    do { n = sendto((int)h, buf, len, MSG_NOSIGNAL, (struct sockaddr *)&ss, sl); } while (n < 0 && errno == EINTR);
+    return n < 0 ? net_err(errno) : (int64_t)n;
+}
+
+int64_t tsr_net_recv_from(int64_t h, uint8_t *buf, size_t len, uint8_t *from, int32_t peek) {
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    ssize_t n;
+    do { n = recvfrom((int)h, buf, len, peek ? MSG_PEEK : 0, (struct sockaddr *)&ss, &sl); } while (n < 0 && errno == EINTR);
+    if (n < 0) return net_err(errno);
+    net_from_sa((struct sockaddr *)&ss, from);
+    return (int64_t)n;
+}
+
+/* which：0=自分のアドレス、1=相手のアドレス */
+int32_t tsr_net_addr(int64_t h, int32_t which, uint8_t *out) {
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    int r = which ? getpeername((int)h, (struct sockaddr *)&ss, &sl) : getsockname((int)h, (struct sockaddr *)&ss, &sl);
+    if (r != 0) return (int32_t)net_err(errno);
+    net_from_sa((struct sockaddr *)&ss, out);
+    return 0;
+}
+
+/* how：0=読む側、1=書く側、2=両方 */
+int32_t tsr_net_shutdown(int64_t h, int32_t how) {
+    return shutdown((int)h, how == 0 ? SHUT_RD : how == 1 ? SHUT_WR : SHUT_RDWR) == 0 ? 0 : (int32_t)net_err(errno);
+}
+
+void tsr_net_close(int64_t h) { if (h >= 0) close((int)h); }
+
+int64_t tsr_net_dup(int64_t h) {
+    int fd = fcntl((int)h, F_DUPFD_CLOEXEC, 0);
+    return fd < 0 ? net_err(errno) : fd;
+}
+
+/* opt：0=読込みの時間切れ（val はミリ秒、0 はなし）、1=書込みの時間切れ、2=TCP_NODELAY、3=SO_BROADCAST、4=IP_TTL。
+ * get が 0 でなければ読んで返す（負なら誤り） */
+int64_t tsr_net_option(int64_t h, int32_t opt, int32_t get, uint64_t val) {
+    int fd = (int)h;
+    if (opt == 0 || opt == 1) {
+        int name = opt == 0 ? SO_RCVTIMEO : SO_SNDTIMEO;
+        struct timeval tv;
+        if (get) {
+            socklen_t l = sizeof tv;
+            if (getsockopt(fd, SOL_SOCKET, name, &tv, &l) != 0) return net_err(errno);
+            return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+        }
+        tv.tv_sec = (time_t)(val / 1000);
+        tv.tv_usec = (suseconds_t)((val % 1000) * 1000);
+        return setsockopt(fd, SOL_SOCKET, name, &tv, sizeof tv) == 0 ? 0 : net_err(errno);
+    }
+    int level = opt == 2 ? IPPROTO_TCP : opt == 3 ? SOL_SOCKET : IPPROTO_IP;
+    int name = opt == 2 ? TCP_NODELAY : opt == 3 ? SO_BROADCAST : IP_TTL;
+    int v = (int)val;
+    if (get) {
+        socklen_t l = sizeof v;
+        if (getsockopt(fd, level, name, &v, &l) != 0) return net_err(errno);
+        return v;
+    }
+    return setsockopt(fd, level, name, &v, sizeof v) == 0 ? 0 : net_err(errno);
+}
+
+/* 名前（か IP の文字列）を引き、アドレスを port 付きで out に 32 バイトずつ最大 max 個書く。戻り値は個数（負は誤り） */
+int64_t tsr_net_resolve(const uint8_t *host, size_t host_len, uint16_t port, uint8_t *out, size_t max) {
+    char *h = malloc(host_len + 1);
+    if (!h) return -1;
+    memcpy(h, host, host_len);
+    h[host_len] = 0;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    int r = getaddrinfo(h, NULL, &hints, &res);
+    free(h);
+    if (r != 0) return -11;
+    size_t n = 0;
+    for (struct addrinfo *p = res; p && n < max; p = p->ai_next) {
+        if (p->ai_family != AF_INET && p->ai_family != AF_INET6) continue;
+        uint8_t a[32];
+        net_from_sa(p->ai_addr, a);
+        a[2] = (uint8_t)port; a[3] = (uint8_t)(port >> 8);
+        int dup = 0;
+        for (size_t k = 0; k < n; k++) if (memcmp(out + 32 * k, a, 32) == 0) dup = 1;
+        if (!dup) { memcpy(out + 32 * n, a, 32); n++; }
+    }
+    freeaddrinfo(res);
+    return (int64_t)n;
+}

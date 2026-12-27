@@ -1,0 +1,69 @@
+// backends: native
+// std.net（§13.9.6）：スレッドで動くサーバーとの TCP（行ごとのエコー、BufReader と try_clone、incoming、
+// 大きなデータ）、相手が閉じた後の書込み、ToSocketAddrs のいろいろな形
+use std.net.{TcpListener, TcpStream, Shutdown, SocketAddr}
+use std.io.{Read, Write, BufRead, BufReader, ErrorKind}
+use std.thread
+
+fn main() {
+    let l = TcpListener.bind(("localhost", 0u16)).unwrap()
+    let addr = l.local_addr().unwrap()
+    let server = thread.spawn(move || {
+        let mut total = 0usize
+        let mut served = 0
+        for conn in l.incoming() {
+            let mut s = conn.unwrap()
+            served += 1
+            if served == 1 {
+                // 行ごとに大文字にして返す
+                let mut r = BufReader.new(s.try_clone().unwrap())
+                let mut line = String.new()
+                while r.read_line(&mut line).unwrap() > 0 {
+                    s.write_all(line.to_uppercase().as_bytes()).unwrap()
+                    line.clear()
+                }
+                s.write_all(b"bye\n").unwrap()
+            } else if served == 2 {
+                // 大きなデータを読んで、バイト数を返す
+                let mut v = Vec.new()
+                s.read_to_end(&mut v).unwrap()
+                total = v.len()
+                assert(v.iter().all(|b| *b == 7u8))
+                s.write_all(format("{}", total).as_bytes()).unwrap()
+            } else {
+                // すぐ閉じる
+                break
+            }
+        }
+        total
+    })
+    let mut c = TcpStream.connect(addr).unwrap()
+    c.write_all(b"hello\nworld\n").unwrap()
+    c.shutdown(Shutdown.Write).unwrap()
+    let mut out = String.new()
+    c.read_to_string(&mut out).unwrap()
+    print("{}", out)
+
+    let mut c2 = TcpStream.connect(format("127.0.0.1:{}", addr.port())).unwrap()
+    let mut big = Vec.new()
+    big.resize(3000000, 7u8)
+    // 書く間に相手が読むので、詰まらない
+    c2.write_all(big.as_slice()).unwrap()
+    c2.shutdown(Shutdown.Write).unwrap()
+    let mut reply = String.new()
+    c2.read_to_string(&mut reply).unwrap()
+    println("server counted {}", reply)
+
+    let addrs: [1]SocketAddr = [addr]
+    let mut c3 = TcpStream.connect(&addrs[..]).unwrap()
+    println("served {}", server.join())
+    // 相手が閉じた接続への書込みは、いずれ Err になる（プロセスはシグナルで終わらない）
+    let mut failed = false
+    let mut i = 0
+    while i < 100 && !failed {
+        match c3.write(b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") { Ok(_) => {}, Err(e) => { failed = true; println("write after close: {}", e.kind == ErrorKind.BrokenPipe || e.kind == ErrorKind.ConnectionReset) } }
+        thread.sleep(std.time.Duration.from_millis(5))
+        i += 1
+    }
+    println("failed {}", failed)
+}

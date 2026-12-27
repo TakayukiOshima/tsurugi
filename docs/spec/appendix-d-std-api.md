@@ -7871,6 +7871,322 @@ pub fn f32_to_bits(x: f32) -> u32
 pub fn f32_from_bits(b: u32) -> f32
 ```
 
+## `std.net`
+
+ネットワーク（§13.9.6）：IP アドレス・ソケットアドレス、TCP（`TcpStream`・`TcpListener`）と UDP（`UdpSocket`）。  ソケットはブロックする（読み書き・accept は終わるまで待つ）。待つ時間の上限は `set_read_timeout`・`set_write_timeout`、 接続の上限は `TcpStream.connect_timeout` で決める。誤りは `std.io.Error`（種類は `ErrorKind.ConnectionRefused` など）。
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct AddrParseError
+```
+IP アドレス・ソケットアドレスの文字列が正しくない（`parse` の誤り）
+
+**`impl std.fmt.Display for AddrParseError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+@derive(Clone, Copy, Eq, Ord, Hash)
+pub struct Ipv4Addr
+```
+IPv4 のアドレス
+
+**`impl Ipv4Addr`**
+
+- `pub const LOCALHOST: Ipv4Addr = Ipv4Addr` — 127.0.0.1
+- `pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr` — 0.0.0.0（すべてのアドレスで待つ）
+- `pub const BROADCAST: Ipv4Addr = Ipv4Addr` — 255.255.255.255
+- `pub fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr`
+- `pub fn octets(&self) -> [4]u8`
+- `pub fn to_bits(&self) -> u32`
+- `pub fn from_bits(v: u32) -> Ipv4Addr`
+- `pub fn is_loopback(&self) -> bool` — 127.0.0.0/8
+- `pub fn is_unspecified(&self) -> bool`
+- `pub fn is_broadcast(&self) -> bool`
+- `pub fn is_multicast(&self) -> bool` — 224.0.0.0/4
+- `pub fn is_private(&self) -> bool` — 10.0.0.0/8・172.16.0.0/12・192.168.0.0/16
+- `pub fn is_link_local(&self) -> bool` — 169.254.0.0/16
+- `pub fn to_ipv6_mapped(&self) -> Ipv6Addr` — ::ffff:a.b.c.d
+
+**`impl std.fmt.Display for Ipv4Addr`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Debug for Ipv4Addr`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.str.FromStr for Ipv4Addr`**
+
+- `type Err = AddrParseError`
+- `fn from_str(s: &str) -> Result[Ipv4Addr, AddrParseError]` — "a.b.c.d"（各部分は 0〜255 の 10 進。先頭の 0 は許さない）
+
+**`impl From[[4]u8] for Ipv4Addr`**
+
+- `fn from(o: [4]u8) -> Ipv4Addr`
+
+```tsurugi
+@derive(Clone, Copy, Eq, Ord, Hash)
+pub struct Ipv6Addr
+```
+IPv6 のアドレス
+
+**`impl Ipv6Addr`**
+
+- `pub const LOCALHOST: Ipv6Addr = Ipv6Addr` — ::1
+- `pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr` — ::
+- `pub fn new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr`
+- `pub fn segments(&self) -> [8]u16`
+- `pub fn octets(&self) -> [16]u8`
+- `pub fn from_octets(o: [16]u8) -> Ipv6Addr`
+- `pub fn is_loopback(&self) -> bool`
+- `pub fn is_unspecified(&self) -> bool`
+- `pub fn is_multicast(&self) -> bool` — ff00::/8
+- `pub fn to_ipv4_mapped(&self) -> Option[Ipv4Addr]` — ::ffff:a.b.c.d なら a.b.c.d
+
+**`impl std.fmt.Display for Ipv6Addr`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result` — RFC 5952 の形：小文字の 16 進、最も長い（2 つ以上の）0 の並びを :: にする。::ffff:a.b.c.d は IPv4 の形で書く
+
+**`impl std.fmt.Debug for Ipv6Addr`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.str.FromStr for Ipv6Addr`**
+
+- `type Err = AddrParseError`
+- `fn from_str(s: &str) -> Result[Ipv6Addr, AddrParseError]`
+
+**`impl From[[16]u8] for Ipv6Addr`**
+
+- `fn from(o: [16]u8) -> Ipv6Addr`
+
+**`impl From[[8]u16] for Ipv6Addr`**
+
+- `fn from(s: [8]u16) -> Ipv6Addr`
+
+```tsurugi
+@derive(Clone, Copy, Eq, Ord, Hash)
+pub enum IpAddr
+```
+IPv4 か IPv6 のアドレス
+
+**`impl IpAddr`**
+
+- `pub fn is_ipv4(&self) -> bool`
+- `pub fn is_ipv6(&self) -> bool`
+- `pub fn is_loopback(&self) -> bool`
+- `pub fn is_unspecified(&self) -> bool`
+- `pub fn is_multicast(&self) -> bool`
+
+**`impl std.fmt.Display for IpAddr`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Debug for IpAddr`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.str.FromStr for IpAddr`**
+
+- `type Err = AddrParseError`
+- `fn from_str(s: &str) -> Result[IpAddr, AddrParseError]`
+
+- `impl From[Ipv4Addr] for IpAddr { fn from(a: Ipv4Addr) -> IpAddr { IpAddr.V4(a) } }`
+- `impl From[Ipv6Addr] for IpAddr { fn from(a: Ipv6Addr) -> IpAddr { IpAddr.V6(a) } }`
+- `impl From[[4]u8] for IpAddr { fn from(o: [4]u8) -> IpAddr { IpAddr.V4(Ipv4Addr { o: o }) } }`
+- `impl From[[16]u8] for IpAddr { fn from(o: [16]u8) -> IpAddr { IpAddr.V6(Ipv6Addr.from_octets(o)) } }`
+```tsurugi
+@derive(Clone, Copy, Eq, Ord, Hash)
+pub struct SocketAddr
+```
+IP アドレスとポートの組（IPv6 ならスコープの番号も持つ）
+
+**`impl SocketAddr`**
+
+- `pub fn new(ip: IpAddr, port: u16) -> SocketAddr`
+- `pub fn new_v6(ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> SocketAddr` — IPv6 のアドレスに、フロー情報とスコープ（インターフェースの番号）を付けたもの
+- `pub fn ip(&self) -> IpAddr`
+- `pub fn port(&self) -> u16`
+- `pub fn set_ip(&mut self, ip: IpAddr)`
+- `pub fn set_port(&mut self, port: u16)`
+- `pub fn scope_id(&self) -> u32`
+- `pub fn flowinfo(&self) -> u32`
+- `pub fn is_ipv4(&self) -> bool`
+- `pub fn is_ipv6(&self) -> bool`
+- `fn encode(&self) -> [32]u8` — ランタイムとやり取りする 32 バイトの形
+- `fn decode(a: &[32]u8) -> SocketAddr`
+
+**`impl std.fmt.Display for SocketAddr`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result` — "a.b.c.d:port"、IPv6 は "[addr]:port"（スコープがあれば "[addr%scope]:port"）
+
+**`impl std.fmt.Debug for SocketAddr`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.str.FromStr for SocketAddr`**
+
+- `type Err = AddrParseError`
+- `fn from_str(s: &str) -> Result[SocketAddr, AddrParseError]` — "a.b.c.d:port" か "[IPv6]:port"（"[IPv6%scope]:port" も可）
+
+**`impl[I: Into[IpAddr]] From[(I, u16)] for SocketAddr`**
+
+- `fn from(p: (I, u16)) -> SocketAddr`
+
+```tsurugi
+pub trait ToSocketAddrs
+```
+ソケットアドレスの列に変換できる値（`TcpStream.connect` などが受け取る）。 `SocketAddr`、`(IpAddr, u16)`、`("名前", u16)`、`"名前:port"`（`&str`・`String`）、`&[]SocketAddr` が実装する
+
+- `fn to_socket_addrs(&self) -> Result[Vec[SocketAddr], Error]`
+
+**`impl ToSocketAddrs for SocketAddr`**
+
+- `fn to_socket_addrs(&self) -> Result[Vec[SocketAddr], Error]`
+
+**`impl ToSocketAddrs for (IpAddr, u16)`**
+
+- `fn to_socket_addrs(&self) -> Result[Vec[SocketAddr], Error]`
+
+**`impl ToSocketAddrs for (Ipv4Addr, u16)`**
+
+- `fn to_socket_addrs(&self) -> Result[Vec[SocketAddr], Error]`
+
+**`impl ToSocketAddrs for (Ipv6Addr, u16)`**
+
+- `fn to_socket_addrs(&self) -> Result[Vec[SocketAddr], Error]`
+
+**`impl['a] ToSocketAddrs for (&'a str, u16)`**
+
+- `fn to_socket_addrs(&self) -> Result[Vec[SocketAddr], Error]`
+
+**`impl ToSocketAddrs for (String, u16)`**
+
+- `fn to_socket_addrs(&self) -> Result[Vec[SocketAddr], Error]`
+
+**`impl['a] ToSocketAddrs for &'a str`**
+
+- `fn to_socket_addrs(&self) -> Result[Vec[SocketAddr], Error]`
+
+**`impl ToSocketAddrs for String`**
+
+- `fn to_socket_addrs(&self) -> Result[Vec[SocketAddr], Error]`
+
+**`impl['a] ToSocketAddrs for &'a []SocketAddr`**
+
+- `fn to_socket_addrs(&self) -> Result[Vec[SocketAddr], Error]`
+
+**`impl['a, T: ToSocketAddrs] ToSocketAddrs for &'a T`**
+
+- `fn to_socket_addrs(&self) -> Result[Vec[SocketAddr], Error]`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum Shutdown
+```
+`TcpStream.shutdown` で閉じる向き
+
+```tsurugi
+@derive(Debug)
+pub struct TcpStream
+```
+TCP の接続。`io.Read`・`io.Write` を実装し、drop で閉じる
+
+**`impl TcpStream`**
+
+- `pub fn connect[A: ToSocketAddrs](addr: A) -> Result[TcpStream, Error]` — 接続する。名前が複数のアドレスになれば、順に試して最初に接続できたものを使う
+- `pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> Result[TcpStream, Error]` — timeout までに接続できなければ ErrorKind.TimedOut（0 の時間は InvalidInput）
+- `pub fn peer_addr(&self) -> Result[SocketAddr, Error]`
+- `pub fn local_addr(&self) -> Result[SocketAddr, Error]`
+- `pub fn shutdown(&self, how: Shutdown) -> Result[(), Error]` — 読む側・書く側・両方を閉じる（Write を閉じると、相手は入力の終わりを読む）
+- `pub fn try_clone(&self) -> Result[TcpStream, Error]` — 同じ接続を指す別の値（ほかのスレッドで読み、こちらで書く、など）
+- `pub fn set_read_timeout(&self, d: Option[Duration]) -> Result[(), Error]` — 読込みで待つ時間の上限（None は上限なし）。過ぎると ErrorKind.TimedOut
+- `pub fn set_write_timeout(&self, d: Option[Duration]) -> Result[(), Error]`
+- `pub fn read_timeout(&self) -> Result[Option[Duration], Error]`
+- `pub fn write_timeout(&self) -> Result[Option[Duration], Error]`
+- `pub fn set_nodelay(&self, on: bool) -> Result[(), Error]` — 小さな書込みをまとめずにすぐ送る（Nagle のアルゴリズムを止める）
+- `pub fn nodelay(&self) -> Result[bool, Error]`
+- `pub fn set_ttl(&self, ttl: u32) -> Result[(), Error]`
+- `pub fn ttl(&self) -> Result[u32, Error]`
+- `pub fn peek(&self, buf: &mut []u8) -> Result[usize, Error]` — 読むが、受け取ったデータを取り除かない
+
+**`impl std.io.Read for TcpStream`**
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, Error]`
+
+**`impl std.io.Write for TcpStream`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+- `fn flush(&mut self) -> Result[(), Error]`
+
+**`impl std.ops.Drop for TcpStream`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+@derive(Debug)
+pub struct TcpListener
+```
+TCP の接続を待つソケット。drop で閉じる
+
+**`impl TcpListener`**
+
+- `pub fn bind[A: ToSocketAddrs](addr: A) -> Result[TcpListener, Error]` — アドレスで待ち始める。ポート 0 なら OS が空いているポートを選ぶ（local_addr で分かる）
+- `pub fn local_addr(&self) -> Result[SocketAddr, Error]`
+- `pub fn accept(&self) -> Result[(TcpStream, SocketAddr), Error]` — 次の接続を待ち、(接続, 相手のアドレス) を返す
+- `pub fn incoming(&self) -> Incoming` — 接続を順に受け取る反復子（終わらない。誤りは Err として返す）
+- `pub fn try_clone(&self) -> Result[TcpListener, Error]`
+- `pub fn set_ttl(&self, ttl: u32) -> Result[(), Error]`
+- `pub fn ttl(&self) -> Result[u32, Error]`
+
+**`impl std.ops.Drop for TcpListener`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct Incoming['a]
+```
+`TcpListener.incoming` の反復子
+
+**`impl['a] Iterator for Incoming['a]`**
+
+- `type Item = Result[TcpStream, Error]`
+- `fn next(&mut self) -> Option[Result[TcpStream, Error]]`
+
+```tsurugi
+@derive(Debug)
+pub struct UdpSocket
+```
+UDP のソケット。drop で閉じる
+
+**`impl UdpSocket`**
+
+- `pub fn bind[A: ToSocketAddrs](addr: A) -> Result[UdpSocket, Error]` — アドレスに結び付ける（ポート 0 なら OS が選ぶ）
+- `pub fn local_addr(&self) -> Result[SocketAddr, Error]`
+- `pub fn peer_addr(&self) -> Result[SocketAddr, Error]` — connect した相手
+- `pub fn send_to[A: ToSocketAddrs](&self, buf: &[]u8, addr: A) -> Result[usize, Error]` — buf を1つのデータグラムとして addr へ送る（名前は最初のアドレスを使う）。送ったバイト数を返す
+- `pub fn recv_from(&self, buf: &mut []u8) -> Result[(usize, SocketAddr), Error]` — データグラムを1つ受け取り、(バイト数, 送り手) を返す。buf に入らない部分は捨てられる
+- `pub fn peek_from(&self, buf: &mut []u8) -> Result[(usize, SocketAddr), Error]` — recv_from と同じだが、データグラムを取り除かない
+- `fn recv_from_impl(&self, buf: &mut []u8, peek: i32) -> Result[(usize, SocketAddr), Error]`
+- `pub fn connect[A: ToSocketAddrs](&self, addr: A) -> Result[(), Error]` — 相手を決める。以後 send・recv はその相手とだけやり取りする
+- `pub fn send(&self, buf: &[]u8) -> Result[usize, Error]` — connect した相手へ送る
+- `pub fn recv(&self, buf: &mut []u8) -> Result[usize, Error]` — connect した相手から受け取る
+- `pub fn peek(&self, buf: &mut []u8) -> Result[usize, Error]`
+- `pub fn set_read_timeout(&self, d: Option[Duration]) -> Result[(), Error]`
+- `pub fn set_write_timeout(&self, d: Option[Duration]) -> Result[(), Error]`
+- `pub fn read_timeout(&self) -> Result[Option[Duration], Error]`
+- `pub fn write_timeout(&self) -> Result[Option[Duration], Error]`
+- `pub fn set_broadcast(&self, on: bool) -> Result[(), Error]` — ブロードキャストのアドレスへ送れるようにする
+- `pub fn broadcast(&self) -> Result[bool, Error]`
+- `pub fn set_ttl(&self, ttl: u32) -> Result[(), Error]`
+- `pub fn ttl(&self) -> Result[u32, Error]`
+- `pub fn try_clone(&self) -> Result[UdpSocket, Error]`
+
+**`impl std.ops.Drop for UdpSocket`**
+
+- `fn drop(&mut self)`
+
 ## `std.num`
 
 数値の補助型（§13.8b）。このファイルは scripts/gen_num.py が生成する  - `Wrapping[T]`：演算があふれると折り返す整数（`Wrapping(250u8) + Wrapping(10u8) == Wrapping(4u8)`） - `Saturating[T]`：演算があふれると最大値・最小値に張り付く整数 - `NonZero[T]`（`NonZeroU32` など）：0 でないことが型で保証された整数。 `Option[NonZeroU32]` は 0 を `None` に使うので、`u32` と同じ大きさになる（§15.1.4）

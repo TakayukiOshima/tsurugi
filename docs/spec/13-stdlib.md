@@ -10,7 +10,7 @@
 |---|---|---|
 | core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt`（トレイトのみ） `hash` `slice` `array` `str` `prim` `atomic` `alloc`（`Layout`・`Allocator`・`Arena.from_buffer`・`Counting`） |
 | alloc | ヒープあり | `vec` `string` `boxed` `rc` `collections` `error` |
-| std | OS あり | `panic` `process` `env` `fs` `io` `time` `thread` `sync` `task` `sys`、および出力の組込み関数 |
+| std | OS あり | `panic` `process` `env` `fs` `net` `io` `time` `thread` `sync` `task` `sys`、および出力の組込み関数 |
 
 1. 標準ライブラリは Tsurugi で書かれており、OS とのやり取りだけを小さな C のランタイム（`runtime/tsr_rt.c`）に任せる。
 2. 標準ライブラリの `unsafe` には、すべて `// SAFETY:` の根拠を付ける（§11.7）。
@@ -513,6 +513,7 @@ fn main() {
 | `std.fs` | パスは `AsRef[Path]` を実装する値（`&str`・`String`・`&Path`・`PathBuf` とその参照、§13.9.3）で渡す。`read_to_string(path)`、`write(path, data)`、`read(path)`（バイト列）、`write_bytes`、`write_private`（所有者のみ読み書き可）、`exists`・`is_dir`・`create_dir`・`create_dir_all`・`remove_file`・`remove_dir`・`remove_dir_all`・`rename`・`copy`・`metadata`・`symlink_metadata`・`read_dir`・`current_dir`（§13.9.4）、位置を指定して読み書きする `File`（`open`・`open_rw`・`create`（あれば空にする）・`len`・`read_at`・`write_at`・`sync`、drop で閉じる）。`File` は `io.Read`・`io.Write` も実装し、`stream_position()` の位置から順に読み書きする（`seek_to` で変える）。失敗は `Result[_, IoError]` |
 | `std.io` | 標準入力の読込み（`read_line()`・`lines()`・`read_to_string()`・`stdin()`）、標準出力・標準エラー出力への書込み（`stdout()`・`stderr()`）、読み書きのトレイト `Read`・`Write`・`BufRead`、`BufReader`・`BufWriter`（§13.9.1）。失敗は `Result[_, std.io.Error]` |
 | `std.path` | 借用したパス `Path`・所有するパス `PathBuf`・構成要素 `Component`（§13.9.3） |
+| `std.net` | IP アドレス（`Ipv4Addr`・`Ipv6Addr`・`IpAddr`）とソケットアドレス（`SocketAddr`）、名前の解決（`ToSocketAddrs`）、TCP（`TcpStream`・`TcpListener`・`Incoming`・`Shutdown`）と UDP（`UdpSocket`）（§13.9.6） |
 | `std.process` | `exit(code)`、`abort()`、`id()`、`Command`（`new`/`arg`/`stdin`/`stdout`/`stderr`/`spawn`/`output`/`start`）、`Stdio`（`inherit`/`null`/`piped`）、`Child`（`stdin`/`stdout`/`stderr`/`try_wait`/`wait`/`wait_with_output`/`kill`/`id`）、`ChildStdin`・`ChildStdout`・`ChildStderr`（§13.9.5）、`ExitStatus`、`Supervisor`（`new`/`start`/`poll`/`stop`/`pid`/`gave_up`）、`SupervisorEvent` |
 | `std.target` | 出力の対象の性質の定数（§3.12）：`OS`（`"linux"`・`"windows"`・`"none"`・`"uefi"`）、`FAMILY`（`"unix"`・`"windows"`・`"none"`）、`ARCH`（`"x86_64"`・`"aarch64"`・`"riscv64"`）、`EXE_SUFFIX`（Windows は `".exe"`） |
 | `std.time` | `Duration`（時間の長さ）、`Instant.now()`・`elapsed()`・`duration_since`（単調時計）、`SystemTime.now()`・`duration_since(UNIX_EPOCH)`・`unix_secs()`（実時間）（§13.9.2） |
@@ -542,7 +543,7 @@ fn main() {
 4. `stdin().read_line(&mut s)` は改行を含む 1 行を s の後ろに足し、読んだバイト数を返す（終わりなら 0）。`std.io.read_to_string()` は残りをすべて読む。
 5. トレイト `Read`（`read`。既定のメソッド `read_to_end`・`read_to_string`・`read_exact`）を `Stdin` と `&[]u8` が、`Write`（`write`。既定のメソッド `flush`・`write_all`・`write_str`）を `Stdout`・`Stderr`・`Vec[u8]` が実装する。
 6. 標準出力・標準エラー出力は、`print`・`println` と同じく出力をためずにすぐ書く。`flush` は何もしない。
-7. 誤りは `std.io.Error`（`kind()` が `ErrorKind`：`Other`・`InvalidData`・`UnexpectedEof`・`WriteZero`）で表す。
+7. 誤りは `std.io.Error`（`kind()` が `ErrorKind`：`Other`・`InvalidData`・`UnexpectedEof`・`WriteZero`、ネットワーク（§13.9.6）では `NotFound`・`PermissionDenied`・`ConnectionRefused`・`ConnectionReset`・`ConnectionAborted`・`NotConnected`・`AddrInUse`・`AddrNotAvailable`・`BrokenPipe`・`TimedOut`・`InvalidInput`）で表す。
 8. 標準入力を読むことは入出力なので、コンパイル時評価の中では行えない。`comptime` の中で読もうとすると評価が失敗する（E4004・§10）。
 9. `BufRead`（`Read` を前提とする）は内部のバッファを見せる読み手で、`fill_buf`・`consume` を実装すれば、既定のメソッド `read_until(byte, &mut Vec[u8])`・`read_line(&mut String)`（正しい UTF-8 でなければ `InvalidData`）・`lines()`（`BufLines`、末尾の `\n`・`\r\n` を除く）・`split(byte)`（区切りを除いた `Vec[u8]`）・`has_data_left` を使える。`&[]u8`・`BufReader[R]`・`&mut B` が実装する。
 10. `BufReader.new(r)`（`with_capacity(n, r)`、既定は 8 KiB）は読み手 `r: Read` の前にバッファを置く。バッファが空で、求める量がバッファ以上なら、バッファを通さず直接読む。`get_ref`・`get_mut`・`into_inner`（残りのデータは捨てる）・`buffer`・`capacity` を持つ。
@@ -654,6 +655,34 @@ fn main() {
 ```
 
 > **[v1.97 実装]** ランタイムの関数 `tsr_spawn_stdio` が、POSIX では fork・dup2・execvp（exec の失敗は CLOEXEC のパイプで親に伝える）、Windows では `CreatePipe`・`CreateProcessW`（`STARTF_USESTDHANDLES`）で起動し、パイプは `tsr_pipe_read`・`tsr_pipe_write`・`tsr_pipe_close` で読み書きする。MIR インタプリタは処理系の `std::process` で同じことを行う（スレッドは協調的なので、パイプを読んで待つ間にほかのスレッドは動かない）。Kura では子プロセスを起動できない（`spawn` は `Err`）。
+
+### 13.9.6 ネットワーク（std.net）
+
+**条項 13.9.6**：
+1. `Ipv4Addr`・`Ipv6Addr`・`IpAddr`（`V4`・`V6`）・`SocketAddr` は `Copy`・`Eq`・`Ord`・`Hash` の値で、`parse`（`FromStr`、誤りは `AddrParseError`）と `Display` を持つ。IPv4 は "a.b.c.d"（各部分は 0〜255 の 10 進で、先頭の 0 は許さない）、IPv6 は ":" で区切った 16 進（"::" で 0 の並びを省いてよく、末尾を IPv4 の形で書いてよい）。IPv6 の表示は RFC 5952 の形（小文字、最も長い 2 つ以上の 0 の並びを "::"、`::ffff:a.b.c.d` は IPv4 の形）。`SocketAddr` は "a.b.c.d:port" か "[IPv6]:port"（"[IPv6%scope]:port" も可）。`Ipv4Addr` と `Ipv6Addr` は別の型で、混ぜれば E2001（`IpAddr` にするには `into()` か `IpAddr.V4`・`V6`）。
+2. アドレスを受け取る関数（`TcpStream.connect`・`TcpListener.bind`・`UdpSocket.bind`・`send_to`・`connect`）は `A: ToSocketAddrs` を受け取る。`ToSocketAddrs` は `SocketAddr`、`(IpAddr, u16)`・`(Ipv4Addr, u16)`・`(Ipv6Addr, u16)`、`(&str, u16)`・`(String, u16)`（名前を引く）、`&str`・`String`（"名前:port" か "IP:port"）、`&[]SocketAddr`、それらへの参照が実装する（整数などは E2020）。名前が見つからなければ `ErrorKind.NotFound`、":port" がなければ `InvalidInput`。名前が複数のアドレスになれば順に試し、最初に成功したものを使う（すべて失敗すれば最後の誤り）。
+3. `TcpStream` は接続で、`io.Read`・`io.Write` を実装し（§13.9.1）、`Send` なのでほかのスレッドへ移せる（移した後は使えない、E3001）。`peer_addr`・`local_addr`・`shutdown(Shutdown.Read/Write/Both)`（`Write` を閉じると、相手は入力の終わりを読む）・`try_clone`（同じ接続を指す別の値。ほかのスレッドで読み、こちらで書く）・`peek`・`set_nodelay`・`set_ttl` を持ち、drop で閉じる。`connect_timeout(&addr, d)` は d までに接続できなければ `TimedOut`。
+4. `TcpListener.bind(addr)` は待ち始める（ポート 0 なら OS が空いているポートを選び、`local_addr` で分かる。使われているアドレスは `AddrInUse`）。`accept()` は次の接続を待って `(TcpStream, SocketAddr)` を返す。`incoming()` は接続を順に返す終わらない反復子で、リスナーを借りる（使う間はリスナーを動かせない、E3006）。
+5. `UdpSocket` はデータグラムのソケットで、`io.Read`・`io.Write` は実装しない（E2036）。`send_to(buf, addr)`・`recv_from(buf)`（`(バイト数, 送り手)`。buf に入らない部分は捨てられる）・`peek_from`、`connect(addr)` で相手を決めた後の `send`・`recv`・`peek`、`set_broadcast`・`set_ttl` を持つ。
+6. ソケットはブロックする。`set_read_timeout`・`set_write_timeout`（`TcpStream`・`UdpSocket`）に `Some(d)` を渡すと、d を過ぎた読み書きは `TimedOut`（`None` は上限なし、0 の時間は `InvalidInput`。上限はミリ秒に切り上げ、読み返す値は OS が丸めたもの）。相手が閉じた接続への書込みは `BrokenPipe` か `ConnectionReset` で、プロセスはシグナルで終わらない。接続を拒まれれば `ConnectionRefused`。
+7. ソケットは子プロセスに受け継がれない。
+
+```tsurugi
+use std.net.{TcpListener, TcpStream, Shutdown}
+use std.io.{Read, Write}
+fn main() {
+    let l = TcpListener.bind("127.0.0.1:0").unwrap()
+    let mut c = TcpStream.connect(l.local_addr().unwrap()).unwrap()
+    let (mut s, _) = l.accept().unwrap()
+    c.write_all(b"ping").unwrap()
+    c.shutdown(Shutdown.Write).unwrap()
+    let mut got = String.new()
+    s.read_to_string(&mut got).unwrap()
+    assert(got == "ping")
+}
+```
+
+> **[v1.98 実装]** ランタイムの関数 `tsr_net_*` が、POSIX では BSD ソケット（`SOCK_CLOEXEC`、`MSG_NOSIGNAL`、接続の時間切れは非ブロックの connect と poll、名前は getaddrinfo）、Windows では Winsock（`ws2_32` をリンクする。`WSA_FLAG_NO_HANDLE_INHERIT`、時間切れは select）で動く。アドレスは 32 バイトの形で std とやり取りする。MIR インタプリタは処理系の `std::net` で同じことを行う（スレッドは協調的なので、別のスレッドのサーバーと通信する使い方は止まる。1 つのスレッドでの接続と受付・UDP は動く）。Kura では Kura のソケット層（`kura_rt` の `socket`・`connect` など）の上で動き、誤りの種類は `Other` だけ、時間の上限・`set_nodelay` などの設定は受け付けるが使わず（読むと 0）、`try_clone`・`peek` は `Err`。
 
 ## 13.10 エラー型
 

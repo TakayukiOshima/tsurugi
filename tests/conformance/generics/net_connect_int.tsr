@@ -1,0 +1,6 @@
+// expect: error E2020
+// §13.9.6：connect は ToSocketAddrs を受け取る。ポートの番号だけ（整数）は実装していない
+use std.net.TcpStream
+fn main() {
+    let _ = TcpStream.connect(8080)
+}

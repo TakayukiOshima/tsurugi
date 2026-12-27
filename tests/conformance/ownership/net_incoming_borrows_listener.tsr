@@ -1,0 +1,10 @@
+// expect: error E3006
+// §13.9.6：incoming の反復子は TcpListener を借りる。反復子を使う間は、リスナーを動かせない
+use std.net.TcpListener
+fn main() {
+    let l = TcpListener.bind("127.0.0.1:0").unwrap()
+    let mut it = l.incoming()
+    let moved = l
+    let _ = it.next()
+    std.mem.drop(moved)
+}

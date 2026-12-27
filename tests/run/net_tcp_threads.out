@@ -1,0 +1,8 @@
+HELLO
+WORLD
+bye
+server counted 3000000
+served 3000000
+write after close: true
+failed true
+[exit 0]

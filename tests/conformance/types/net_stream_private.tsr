@@ -1,0 +1,7 @@
+// expect: error E1020
+// §13.9.6：TcpStream などの中身（OS のソケットの番号）は公開されていない
+use std.net.TcpStream
+fn main() {
+    let s = TcpStream.connect("127.0.0.1:1").unwrap()
+    println("{}", s.h)
+}

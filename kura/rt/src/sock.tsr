@@ -785,3 +785,152 @@ pub fn p_accept(fd: i32) -> (i32, [16]u8, u16) {
     let (x, p) = read_sa(&a as *const u8)
     (r, x, p)
 }
+
+// ---------------- std.net の入口（tsr_net_*、§13.9.6） ----------------
+// アドレスは 32 バイトの形（[0]=4 か 6、[2..4]=ポート（リトルエンディアン）、[12..]=IP）。誤りは負の値（Kura では -1 だけ）。
+// 時間の上限・TCP_NODELAY などの設定は受け付けるが使わない（読むと 0）。dup はできない。
+
+fn net_sa(a: *const u8, out: &mut [28]u8) -> (i32, u32) {
+    let mut ip6 = [0u8; 16]
+    // SAFETY: a は 32 バイトのアドレス
+    let (v6, port) = unsafe {
+        let mut i = 0usize
+        while i < 16 { ip6[i] = *a.add(12 + i); i += 1 }
+        (*a == 6u8, (*a.add(2) as u16) | ((*a.add(3) as u16) << 8))
+    }
+    let ipa = if v6 { ip6 } else { ip.v4([ip6[0], ip6[1], ip6[2], ip6[3]]) }
+    write_sa(out.as_mut_ptr(), ipa, port, v6)
+    (if v6 { 10 } else { 2 }, if v6 { 28u32 } else { 16u32 })
+}
+
+fn net_from_sa(sa: &[28]u8, out: *mut u8) {
+    let (a, port) = read_sa(sa.as_ptr())
+    let v4 = sa[0] == 2u8
+    // SAFETY: out は 32 バイトの書込み可能な領域
+    unsafe {
+        let mut i = 0usize
+        while i < 32 { *out.add(i) = 0u8; i += 1 }
+        *out = if v4 { 4u8 } else { 6u8 }
+        *out.add(2) = port as u8
+        *out.add(3) = (port >> 8) as u8
+        if v4 { i = 0; while i < 4 { *out.add(12 + i) = a[12 + i]; i += 1 } }
+        else { i = 0; while i < 16 { *out.add(12 + i) = a[i]; i += 1 } }
+    }
+}
+
+fn net_open(addr: *const u8, ty: i32) -> (i32, [28]u8, u32) {
+    let mut sa = [0u8; 28]
+    let (fam, len) = net_sa(addr, &mut sa)
+    (socket(fam, ty, 0), sa, len)
+}
+
+@export
+extern "C" fn tsr_net_tcp_connect(addr: *const u8, timeout_ms: u64) -> i64 {
+    let _ = timeout_ms
+    let (fd, sa, len) = net_open(addr, SOCK_STREAM)
+    if fd < 0 { return -1 }
+    if connect(fd, sa.as_ptr(), len) != 0 { let _ = close(fd); return -2 }
+    fd as i64
+}
+@export
+extern "C" fn tsr_net_tcp_listen(addr: *const u8) -> i64 {
+    let (fd, sa, len) = net_open(addr, SOCK_STREAM)
+    if fd < 0 { return -1 }
+    if bind(fd, sa.as_ptr(), len) != 0 || listen(fd, 128) != 0 { let _ = close(fd); return -4 }
+    fd as i64
+}
+@export
+extern "C" fn tsr_net_accept(h: i64, peer: *mut u8) -> i64 {
+    let mut sa = [0u8; 28]
+    let mut len = 28u32
+    let fd = accept(h as i32, sa.as_mut_ptr(), &mut len as *mut u32)
+    if fd < 0 { return -1 }
+    net_from_sa(&sa, peer)
+    fd as i64
+}
+@export
+extern "C" fn tsr_net_udp_bind(addr: *const u8) -> i64 {
+    let (fd, sa, len) = net_open(addr, SOCK_DGRAM)
+    if fd < 0 { return -1 }
+    if bind(fd, sa.as_ptr(), len) != 0 { let _ = close(fd); return -4 }
+    fd as i64
+}
+@export
+extern "C" fn tsr_net_udp_connect(h: i64, addr: *const u8) -> i32 {
+    let mut sa = [0u8; 28]
+    let (_, len) = net_sa(addr, &mut sa)
+    if connect(h as i32, sa.as_ptr(), len) != 0 { -1 } else { 0 }
+}
+@export
+extern "C" fn tsr_net_recv(h: i64, buf: *mut u8, len: usize, peek: i32) -> i64 {
+    if peek != 0 { return -1 }
+    let n = recv(h as i32, buf, len, 0)
+    if n < 0 { -1 } else { n as i64 }
+}
+@export
+extern "C" fn tsr_net_send(h: i64, buf: *const u8, len: usize) -> i64 {
+    let n = send(h as i32, buf, len, 0)
+    if n < 0 { -1 } else { n as i64 }
+}
+@export
+extern "C" fn tsr_net_send_to(h: i64, buf: *const u8, len: usize, addr: *const u8) -> i64 {
+    let mut sa = [0u8; 28]
+    let (_, alen) = net_sa(addr, &mut sa)
+    let n = sendto(h as i32, buf, len, 0, sa.as_ptr(), alen)
+    if n < 0 { -1 } else { n as i64 }
+}
+@export
+extern "C" fn tsr_net_recv_from(h: i64, buf: *mut u8, len: usize, from: *mut u8, peek: i32) -> i64 {
+    if peek != 0 { return -1 }
+    let mut sa = [0u8; 28]
+    let mut alen = 28u32
+    let n = recvfrom(h as i32, buf, len, 0, sa.as_mut_ptr(), &mut alen as *mut u32)
+    if n < 0 { return -1 }
+    net_from_sa(&sa, from)
+    n as i64
+}
+@export
+extern "C" fn tsr_net_addr(h: i64, which: i32, out: *mut u8) -> i32 {
+    let mut sa = [0u8; 28]
+    let mut len = 28u32
+    let r = if which != 0 { getpeername(h as i32, sa.as_mut_ptr(), &mut len as *mut u32) } else { getsockname(h as i32, sa.as_mut_ptr(), &mut len as *mut u32) }
+    if r != 0 { return if which != 0 { -8 } else { -1 } }
+    net_from_sa(&sa, out)
+    0
+}
+@export
+extern "C" fn tsr_net_shutdown(h: i64, how: i32) -> i32 { if shutdown(h as i32, how) != 0 { -1 } else { 0 } }
+@export
+extern "C" fn tsr_net_close(h: i64) { if h >= 0 { let _ = close(h as i32) } }
+@export
+extern "C" fn tsr_net_dup(h: i64) -> i64 { let _ = h; -1 }
+@export
+extern "C" fn tsr_net_option(h: i64, opt: i32, get: i32, val: u64) -> i64 { let _ = h; let _ = opt; let _ = get; let _ = val; 0 }
+@export
+extern "C" fn tsr_net_resolve(host: *const u8, host_len: usize, port: u16, out: *mut u8, max: usize) -> i64 {
+    if host_len == 0 || host_len > 253 { return -11 }
+    let mut name = [0u8; 254]
+    // SAFETY: host は host_len バイト
+    unsafe { std.intrinsics.copy_nonoverlapping(host, name.as_mut_ptr(), host_len) }
+    let mut res = 0 as *mut u8
+    if getaddrinfo(name.as_ptr(), 0 as *const u8, 0 as *const u8, &mut res as *mut *mut u8) != 0 { return -11 }
+    let mut n = 0usize
+    let mut cur = res
+    // SAFETY: getaddrinfo が作った列（ai_addr は 24 バイト目、ai_next は 40 バイト目）
+    unsafe {
+        while !cur.is_null() && n < max {
+            let sp = *(cur.add(24) as *const *mut u8)
+            let mut sa = [0u8; 28]
+            let mut i = 0usize
+            while i < 28 { sa[i] = *sp.add(i); i += 1 }
+            let o = out.add(32 * n)
+            net_from_sa(&sa, o)
+            *o.add(2) = port as u8
+            *o.add(3) = (port >> 8) as u8
+            n += 1
+            cur = *(cur.add(40) as *const *mut u8)
+        }
+    }
+    freeaddrinfo(res)
+    n as i64
+}

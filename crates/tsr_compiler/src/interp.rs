@@ -171,6 +171,8 @@ pub struct Interp<'a> {
     /// spawn（tsr_spawn_stdio）で作った子のパイプ（番号 → 端）
     pipes: HashMap<i64, ChildPipe>,
     next_pipe: i64,
+    /// std.net のソケット（番号 → ソケット。番号は next_pipe と共有する）
+    socks: HashMap<i64, NetSock>,
     panicking: bool,
     fn_ptrs: Vec<Instance>,
     /// std.thread で作ったスレッド：(関数ポインタ, 引数)。実行を始めたら None。
@@ -192,6 +194,63 @@ enum ChildPipe {
     In(std::process::ChildStdin),
     Out(std::process::ChildStdout),
     Err(std::process::ChildStderr),
+}
+
+/// std.net のソケット（ランタイムの tsr_net_* の番号 → 処理系のソケット）
+enum NetSock {
+    Tcp(std::net::TcpStream),
+    Listen(std::net::TcpListener),
+    Udp(std::net::UdpSocket),
+}
+
+/// io::Error をランタイムと同じ負の値（-種類、§13.9.6）にする
+fn net_code(e: &std::io::Error) -> i64 {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::ConnectionRefused => -2,
+        K::ConnectionReset => -3,
+        K::AddrInUse => -4,
+        K::AddrNotAvailable => -5,
+        K::TimedOut | K::WouldBlock => -6,
+        K::NotConnected => -8,
+        K::BrokenPipe => -9,
+        K::InvalidInput => -10,
+        K::ConnectionAborted => -12,
+        K::PermissionDenied => -13,
+        _ => -1,
+    }
+}
+
+/// 32 バイトのアドレス（runtime/tsr_rt.c の net_to_sa と同じ形）
+fn net_dec(a: &[u8]) -> std::net::SocketAddr {
+    let port = u16::from_le_bytes([a[2], a[3]]);
+    if a[0] == 6 {
+        let mut o = [0u8; 16];
+        o.copy_from_slice(&a[12..28]);
+        let scope = u32::from_le_bytes([a[4], a[5], a[6], a[7]]);
+        let flow = u32::from_le_bytes([a[8], a[9], a[10], a[11]]);
+        std::net::SocketAddr::V6(std::net::SocketAddrV6::new(o.into(), port, flow, scope))
+    } else {
+        std::net::SocketAddr::V4(std::net::SocketAddrV4::new([a[12], a[13], a[14], a[15]].into(), port))
+    }
+}
+
+fn net_enc(s: &std::net::SocketAddr) -> Vec<u8> {
+    let mut a = vec![0u8; 32];
+    a[2..4].copy_from_slice(&s.port().to_le_bytes());
+    match s {
+        std::net::SocketAddr::V4(v) => {
+            a[0] = 4;
+            a[12..16].copy_from_slice(&v.ip().octets());
+        }
+        std::net::SocketAddr::V6(v) => {
+            a[0] = 6;
+            a[4..8].copy_from_slice(&v.scope_id().to_le_bytes());
+            a[8..12].copy_from_slice(&v.flowinfo().to_le_bytes());
+            a[12..28].copy_from_slice(&v.ip().octets());
+        }
+    }
+    a
 }
 
 pub enum Halt {
@@ -242,6 +301,7 @@ impl<'a> Interp<'a> {
             children: HashMap::new(),
             pipes: HashMap::new(),
             next_pipe: 1 << 40,
+            socks: HashMap::new(),
             panicking: false,
             fn_ptrs: vec![],
             threads: vec![],
@@ -1958,6 +2018,196 @@ impl<'a> Interp<'a> {
                     _ => -1,
                 };
                 Bytes::from_u128(r as u64 as u128, 8)
+            }
+            "tsr_net_tcp_connect" | "tsr_net_tcp_listen" | "tsr_net_udp_bind" => {
+                let a = net_dec(&self.read_scalar(args[0].ptr(0), 32, span)?.data);
+                let r = match name.as_str() {
+                    "tsr_net_tcp_connect" => {
+                        let ms = args[1].to_u128() as u64;
+                        let c = if ms == 0 { std::net::TcpStream::connect(a) } else { std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_millis(ms)) };
+                        c.map(NetSock::Tcp)
+                    }
+                    "tsr_net_tcp_listen" => std::net::TcpListener::bind(a).map(NetSock::Listen),
+                    _ => std::net::UdpSocket::bind(a).map(NetSock::Udp),
+                };
+                let v = match r {
+                    Ok(sk) => {
+                        let h = self.next_pipe;
+                        self.next_pipe += 1;
+                        self.socks.insert(h, sk);
+                        h
+                    }
+                    Err(e) => net_code(&e),
+                };
+                Bytes::from_u128(v as u64 as u128, 8)
+            }
+            "tsr_net_accept" => {
+                let h = args[0].to_u128() as u64 as i64;
+                let r = match self.socks.get(&h) {
+                    Some(NetSock::Listen(l)) => l.accept(),
+                    _ => Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+                };
+                let v = match r {
+                    Ok((s, peer)) => {
+                        let a = net_enc(&peer);
+                        self.write(args[1].ptr(0), &Bytes { data: a, init: vec![true; 32], prov: vec![] }, span)?;
+                        let n = self.next_pipe;
+                        self.next_pipe += 1;
+                        self.socks.insert(n, NetSock::Tcp(s));
+                        n
+                    }
+                    Err(e) => net_code(&e),
+                };
+                Bytes::from_u128(v as u64 as u128, 8)
+            }
+            "tsr_net_udp_connect" => {
+                let h = args[0].to_u128() as u64 as i64;
+                let a = net_dec(&self.read_scalar(args[1].ptr(0), 32, span)?.data);
+                let v = match self.socks.get(&h) {
+                    Some(NetSock::Udp(u)) => u.connect(a).map(|_| 0).unwrap_or_else(|e| net_code(&e)),
+                    _ => -10,
+                };
+                Bytes::from_u128(v as i32 as u32 as u128, 4)
+            }
+            "tsr_net_recv" | "tsr_net_recv_from" => {
+                use std::io::Read;
+                let h = args[0].to_u128() as u64 as i64;
+                let n = args[2].to_u128() as usize;
+                let from = name.as_str() == "tsr_net_recv_from";
+                let peek = args[if from { 4 } else { 3 }].to_u128() != 0;
+                let mut buf = vec![0u8; n.min(1 << 20)];
+                let r: Result<(usize, Option<std::net::SocketAddr>), std::io::Error> = match self.socks.get_mut(&h) {
+                    Some(NetSock::Tcp(t)) => if peek { t.peek(&mut buf) } else { t.read(&mut buf) }.map(|k| (k, None)),
+                    Some(NetSock::Udp(u)) if from => if peek { u.peek_from(&mut buf) } else { u.recv_from(&mut buf) }.map(|(k, a)| (k, Some(a))),
+                    Some(NetSock::Udp(u)) => if peek { u.peek(&mut buf) } else { u.recv(&mut buf) }.map(|k| (k, None)),
+                    _ => Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+                };
+                let v = match r {
+                    Ok((k, a)) => {
+                        if k > 0 {
+                            self.write(args[1].ptr(0), &Bytes { data: buf[..k].to_vec(), init: vec![true; k], prov: vec![] }, span)?;
+                        }
+                        if let Some(a) = a {
+                            self.write(args[3].ptr(0), &Bytes { data: net_enc(&a), init: vec![true; 32], prov: vec![] }, span)?;
+                        }
+                        k as i64
+                    }
+                    Err(e) => net_code(&e),
+                };
+                Bytes::from_u128(v as u64 as u128, 8)
+            }
+            "tsr_net_send" | "tsr_net_send_to" => {
+                use std::io::Write;
+                let h = args[0].to_u128() as u64 as i64;
+                let data = self.read_scalar(args[1].ptr(0), args[2].to_u128() as u64, span)?.data;
+                let to = if name.as_str() == "tsr_net_send_to" { Some(net_dec(&self.read_scalar(args[3].ptr(0), 32, span)?.data)) } else { None };
+                let r = match (self.socks.get_mut(&h), to) {
+                    (Some(NetSock::Tcp(t)), None) => t.write(&data),
+                    (Some(NetSock::Udp(u)), Some(a)) => u.send_to(&data, a),
+                    (Some(NetSock::Udp(u)), None) => u.send(&data),
+                    _ => Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+                };
+                Bytes::from_u128(r.map(|k| k as i64).unwrap_or_else(|e| net_code(&e)) as u64 as u128, 8)
+            }
+            "tsr_net_addr" => {
+                let h = args[0].to_u128() as u64 as i64;
+                let peer = args[1].to_u128() != 0;
+                let r = match self.socks.get(&h) {
+                    Some(NetSock::Tcp(t)) => if peer { t.peer_addr() } else { t.local_addr() },
+                    Some(NetSock::Listen(l)) if !peer => l.local_addr(),
+                    Some(NetSock::Udp(u)) => if peer { u.peer_addr() } else { u.local_addr() },
+                    _ => Err(std::io::Error::from(std::io::ErrorKind::NotConnected)),
+                };
+                let v = match r {
+                    Ok(a) => {
+                        self.write(args[2].ptr(0), &Bytes { data: net_enc(&a), init: vec![true; 32], prov: vec![] }, span)?;
+                        0
+                    }
+                    Err(e) => net_code(&e),
+                };
+                Bytes::from_u128(v as i32 as u32 as u128, 4)
+            }
+            "tsr_net_shutdown" => {
+                let h = args[0].to_u128() as u64 as i64;
+                let how = match args[1].to_u128() { 0 => std::net::Shutdown::Read, 1 => std::net::Shutdown::Write, _ => std::net::Shutdown::Both };
+                let v = match self.socks.get(&h) {
+                    Some(NetSock::Tcp(t)) => t.shutdown(how).map(|_| 0).unwrap_or_else(|e| net_code(&e)),
+                    _ => -8,
+                };
+                Bytes::from_u128(v as i32 as u32 as u128, 4)
+            }
+            "tsr_net_close" => {
+                let h = args[0].to_u128() as u64 as i64;
+                self.socks.remove(&h);
+                Bytes::default()
+            }
+            "tsr_net_dup" => {
+                let h = args[0].to_u128() as u64 as i64;
+                let r = match self.socks.get(&h) {
+                    Some(NetSock::Tcp(t)) => t.try_clone().map(NetSock::Tcp),
+                    Some(NetSock::Listen(l)) => l.try_clone().map(NetSock::Listen),
+                    Some(NetSock::Udp(u)) => u.try_clone().map(NetSock::Udp),
+                    None => Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+                };
+                let v = match r {
+                    Ok(sk) => {
+                        let n = self.next_pipe;
+                        self.next_pipe += 1;
+                        self.socks.insert(n, sk);
+                        n
+                    }
+                    Err(e) => net_code(&e),
+                };
+                Bytes::from_u128(v as u64 as u128, 8)
+            }
+            "tsr_net_option" => {
+                // opt：0 読込みの時間切れ、1 書込みの時間切れ、2 TCP_NODELAY、3 SO_BROADCAST、4 TTL
+                let h = args[0].to_u128() as u64 as i64;
+                let opt = args[1].to_u128() as u32;
+                let get = args[2].to_u128() != 0;
+                let val = args[3].to_u128() as u64;
+                let dur = |v: u64| if v == 0 { None } else { Some(std::time::Duration::from_millis(v)) };
+                let ms = |d: Option<std::time::Duration>| d.map(|d| d.as_millis() as i64).unwrap_or(0);
+                let un = || Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+                let r: std::io::Result<i64> = match (self.socks.get(&h), opt) {
+                    (Some(NetSock::Tcp(t)), 0) => if get { t.read_timeout().map(ms) } else { t.set_read_timeout(dur(val)).map(|_| 0) },
+                    (Some(NetSock::Tcp(t)), 1) => if get { t.write_timeout().map(ms) } else { t.set_write_timeout(dur(val)).map(|_| 0) },
+                    (Some(NetSock::Tcp(t)), 2) => if get { t.nodelay().map(|b| b as i64) } else { t.set_nodelay(val != 0).map(|_| 0) },
+                    (Some(NetSock::Tcp(t)), 4) => if get { t.ttl().map(|b| b as i64) } else { t.set_ttl(val as u32).map(|_| 0) },
+                    (Some(NetSock::Listen(l)), 4) => if get { l.ttl().map(|b| b as i64) } else { l.set_ttl(val as u32).map(|_| 0) },
+                    (Some(NetSock::Udp(u)), 0) => if get { u.read_timeout().map(ms) } else { u.set_read_timeout(dur(val)).map(|_| 0) },
+                    (Some(NetSock::Udp(u)), 1) => if get { u.write_timeout().map(ms) } else { u.set_write_timeout(dur(val)).map(|_| 0) },
+                    (Some(NetSock::Udp(u)), 3) => if get { u.broadcast().map(|b| b as i64) } else { u.set_broadcast(val != 0).map(|_| 0) },
+                    (Some(NetSock::Udp(u)), 4) => if get { u.ttl().map(|b| b as i64) } else { u.set_ttl(val as u32).map(|_| 0) },
+                    _ => un(),
+                };
+                Bytes::from_u128(r.unwrap_or_else(|e| net_code(&e)) as u64 as u128, 8)
+            }
+            "tsr_net_resolve" => {
+                use std::net::ToSocketAddrs;
+                let host = self.read_scalar(args[0].ptr(0), args[1].to_u128() as u64, span)?.data;
+                let port = args[2].to_u128() as u16;
+                let max = args[4].to_u128() as usize;
+                let host = String::from_utf8_lossy(&host).into_owned();
+                let v = match (host.as_str(), port).to_socket_addrs() {
+                    Ok(it) => {
+                        let mut out: Vec<Vec<u8>> = Vec::new();
+                        for a in it {
+                            let e = net_enc(&a);
+                            if out.len() < max && !out.contains(&e) {
+                                out.push(e);
+                            }
+                        }
+                        let n = out.len();
+                        if n > 0 {
+                            let data: Vec<u8> = out.concat();
+                            self.write(args[3].ptr(0), &Bytes { data, init: vec![true; 32 * n], prov: vec![] }, span)?;
+                        }
+                        n as i64
+                    }
+                    Err(_) => -11,
+                };
+                Bytes::from_u128(v as u64 as u128, 8)
             }
             "tsr_pipe_close" => {
                 let h = args[0].to_u128() as u64 as i64;

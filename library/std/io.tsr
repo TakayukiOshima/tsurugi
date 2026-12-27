@@ -12,6 +12,28 @@ pub enum ErrorKind {
     UnexpectedEof
     /// 書込み先が 1 バイトも受け取らなかった（`write_all`）
     WriteZero
+    /// 名前（ホスト名など）が見つからない（§13.9.6）
+    NotFound
+    /// 許可がない
+    PermissionDenied
+    /// 相手が接続を拒んだ
+    ConnectionRefused
+    /// 相手が接続をリセットした
+    ConnectionReset
+    /// 接続が中断された
+    ConnectionAborted
+    /// 接続していない
+    NotConnected
+    /// アドレスがすでに使われている
+    AddrInUse
+    /// アドレスをこの機械で使えない
+    AddrNotAvailable
+    /// 相手が閉じた先に書いた
+    BrokenPipe
+    /// 時間切れ（読み書きの時間の上限・接続の時間の上限）
+    TimedOut
+    /// 引数が正しくない
+    InvalidInput
 }
 
 /// 入出力の誤り
