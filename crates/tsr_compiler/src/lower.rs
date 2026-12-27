@@ -217,8 +217,10 @@ impl<'t> Lowerer<'t> {
                             || n == "Self";
                         if !is_ty {
                             let e = ast::Expr { kind: ast::ExprKind::Name(p.segments[0].ident.clone()), span: t.span };
-                            if let Const::Val(v) = self.tcx.lower_const_expr(&self.scope, &e) {
-                                return Some(GenericArgHir::Const(v, None));
+                            match self.tcx.lower_const_expr(&self.scope, &e) {
+                                Const::Val(v) => return Some(GenericArgHir::Const(v, None)),
+                                Const::Error => {}
+                                c => return Some(GenericArgHir::ConstExpr(c)),
                             }
                         }
                     }
@@ -235,7 +237,8 @@ impl<'t> Lowerer<'t> {
                         _ => None,
                     },
                 )),
-                _ => None,
+                Const::Error => None,
+                c => Some(GenericArgHir::ConstExpr(c)),
             },
             ast::GenericArg::Lifetime(_) => None,
             ast::GenericArg::Binding(n, _) => {
@@ -252,9 +255,15 @@ impl<'t> Lowerer<'t> {
     fn index_args_as_generics(&self, args: &[ast::IndexArg]) -> Option<Vec<GenericArgHir>> {
         let mut v = vec![];
         for a in args {
-            let g = a.as_type.as_ref()?;
-            if let Some(x) = self.lower_generic_arg(g) {
-                v.push(x);
+            match (&a.as_type, &a.as_expr) {
+                (Some(g), _) => {
+                    if let Some(x) = self.lower_generic_arg(g) {
+                        v.push(x);
+                    }
+                }
+                // 型として読めない式（`N * 2`）は値引数として読む。コンパイル時に決まらなければ添字の式のまま
+                (None, Some(e)) => v.push(self.lower_generic_arg(&ast::GenericArg::Const(e.clone()))?),
+                (None, None) => return None,
             }
         }
         Some(v)

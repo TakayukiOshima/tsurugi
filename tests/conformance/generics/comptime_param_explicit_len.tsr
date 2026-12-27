@@ -1,0 +1,5 @@
+// expect: error E2001
+// §8.1 条項 3a：明示した長さの式（N + 1）が戻り値の型の長さ（N）と合わない
+fn zeros[comptime N: usize]() -> [N]u8 { [0u8; N] }
+fn g[comptime N: usize]() -> [N]u8 { zeros[N + 1]() }
+fn main() { println("{:?}", g[1]()) }
