@@ -1477,6 +1477,82 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         }
     }
 
+    /// 符号なし 128 ビットの積と溢れ（64 ビットの半分に分けて求める：
+    /// x·y = xh·yh·2^128 + (xh·yl + xl·yh)·2^64 + xl·yl なので、xh・yh がどちらも 0 でないか、
+    /// 中央の項と xl·yl の上位 64 ビットの和が 64 ビットに収まらなければ溢れる）
+    fn umul128_overflow(&mut self, x: Value, y: Value) -> (Value, Value) {
+        let (xl, xh) = self.b.ins().isplit(x);
+        let (yl, yh) = self.b.ins().isplit(y);
+        let r = self.b.ins().imul(x, y);
+        let xh_nz = self.b.ins().icmp_imm(IntCC::NotEqual, xh, 0);
+        let yh_nz = self.b.ins().icmp_imm(IntCC::NotEqual, yh, 0);
+        let both = self.b.ins().band(xh_nz, yh_nz);
+        let (c1, o1) = self.b.ins().umul_overflow(xh, yl);
+        let (c2, o2) = self.b.ins().umul_overflow(xl, yh);
+        let (cs, o3) = self.b.ins().uadd_overflow(c1, c2);
+        let lohi = self.b.ins().umulhi(xl, yl);
+        let (_, o4) = self.b.ins().uadd_overflow(lohi, cs);
+        let a = self.b.ins().bor(both, o1);
+        let b2 = self.b.ins().bor(o2, o3);
+        let c = self.b.ins().bor(a, b2);
+        let of = self.b.ins().bor(c, o4);
+        (r, of)
+    }
+
+    /// 128 ビットの加減乗の結果（折り返した値）と溢れ（i8 の 0・1）
+    fn checked128(&mut self, op: BinOp, signed: bool, x: Value, y: Value) -> (Value, Value) {
+        let zero = self.iconst(Prim::I128, 0);
+        match (op, signed) {
+            (BinOp::Add, false) => {
+                let r = self.b.ins().iadd(x, y);
+                let of = self.b.ins().icmp(IntCC::UnsignedLessThan, r, x);
+                (r, of)
+            }
+            (BinOp::Sub, false) => {
+                let r = self.b.ins().isub(x, y);
+                let of = self.b.ins().icmp(IntCC::UnsignedLessThan, x, y);
+                (r, of)
+            }
+            (BinOp::Add, true) => {
+                // 同じ符号の和で、結果の符号が変わったら溢れ
+                let r = self.b.ins().iadd(x, y);
+                let a = self.b.ins().bxor(x, r);
+                let b2 = self.b.ins().bxor(y, r);
+                let t = self.b.ins().band(a, b2);
+                let of = self.b.ins().icmp(IntCC::SignedLessThan, t, zero);
+                (r, of)
+            }
+            (BinOp::Sub, true) => {
+                // 異なる符号の差で、結果の符号が x と変わったら溢れ
+                let r = self.b.ins().isub(x, y);
+                let a = self.b.ins().bxor(x, y);
+                let b2 = self.b.ins().bxor(x, r);
+                let t = self.b.ins().band(a, b2);
+                let of = self.b.ins().icmp(IntCC::SignedLessThan, t, zero);
+                (r, of)
+            }
+            (_, false) => self.umul128_overflow(x, y),
+            (_, true) => {
+                // 絶対値の積（符号なし）が、結果が負なら 2^127 を、非負なら 2^127 - 1 を超えれば溢れ
+                let xneg = self.b.ins().icmp(IntCC::SignedLessThan, x, zero);
+                let yneg = self.b.ins().icmp(IntCC::SignedLessThan, y, zero);
+                let nx = self.b.ins().ineg(x);
+                let ny = self.b.ins().ineg(y);
+                let ax = self.b.ins().select(xneg, nx, x);
+                let ay = self.b.ins().select(yneg, ny, y);
+                let (up, uof) = self.umul128_overflow(ax, ay);
+                let neg = self.b.ins().bxor(xneg, yneg);
+                let lim = self.iconst(Prim::I128, 1u128 << 127);
+                let o_neg = self.b.ins().icmp(IntCC::UnsignedGreaterThan, up, lim);
+                let o_pos = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, up, lim);
+                let o = self.b.ins().select(neg, o_neg, o_pos);
+                let of = self.b.ins().bor(uof, o);
+                let r = self.b.ins().imul(x, y);
+                (r, of)
+            }
+        }
+    }
+
     fn checked(&mut self, op: BinOp, at: &Ty, a: &Operand, b: &Operand, dst: &PRef) {
         let p = self.layout(at).scalar.unwrap();
         let va = self.operand(a);
@@ -1485,13 +1561,8 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         let y = self.scalar(vb, p);
         let signed = Self::signed(at);
         let (r, of) = if p == Prim::I128 {
-            // i128 の溢れ検出は v0.1 では行わない
-            let r = match op {
-                BinOp::Add => self.b.ins().iadd(x, y),
-                BinOp::Sub => self.b.ins().isub(x, y),
-                _ => self.b.ins().imul(x, y),
-            };
-            (r, self.b.ins().iconst(types::I8, 0))
+            // Cranelift は 128 ビットの *_overflow を持たないので、溢れを自分で求める
+            self.checked128(op, signed, x, y)
         } else {
             match (op, signed) {
                 (BinOp::Add, true) => self.b.ins().sadd_overflow(x, y),

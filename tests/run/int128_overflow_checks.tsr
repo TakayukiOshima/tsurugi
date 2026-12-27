@@ -1,0 +1,36 @@
+// 128 ビット整数の溢れの検査（§5.8・§13.5）：checked・overflowing 系、算術の溢れのパニック、
+// 文字列からの解析（範囲の端・範囲外・符号）。どのバックエンドでも同じ結果になる
+use std.intrinsics.black_box
+
+fn main() {
+    let umax = u128.MAX
+    let imax = i128.MAX
+    let imin = i128.MIN
+    // 加算・減算
+    println("{:?} {:?} {:?}", umax.checked_add(1), (umax - 1).checked_add(1), 0u128.checked_sub(1))
+    println("{:?} {:?} {:?} {:?}", imax.checked_add(1), imin.checked_add(-1), imin.checked_sub(1), imax.checked_sub(-1))
+    println("{:?} {:?}", (-5i128).checked_add(imax), imin.checked_sub(-1))
+    // 乗算：上位 64 ビットどうし、中央の項、下位どうしの積の上位で溢れる場合
+    let h: u128 = 1u128 << 64
+    println("{:?} {:?} {:?}", h.checked_mul(h), (h - 1).checked_mul(h - 1), (h + 1).checked_mul(h - 1))
+    println("{:?} {:?} {:?}", (1u128 << 100).checked_mul(1u128 << 27), (1u128 << 100).checked_mul(1u128 << 28), umax.checked_mul(16))
+    println("{:?} {:?} {:?}", (umax / 3).checked_mul(3), (umax / 3 + 1).checked_mul(3), 0u128.checked_mul(umax))
+    println("{:?} {:?} {:?}", imax.checked_mul(2), imin.checked_mul(-1), imin.checked_mul(1))
+    println("{:?} {:?} {:?}", (imin / 2).checked_mul(2), (imin / 2).checked_mul(-2), (1i128 << 63).checked_mul(-(1i128 << 64)))
+    println("{:?} {:?}", (-(1i128 << 63)).checked_mul(-(1i128 << 63)), (-3i128).checked_mul(-7))
+    println("{} {} {}", umax.saturating_add(5), imin.saturating_sub(1), imax.saturating_mul(-3))
+    println("{} {}", umax.wrapping_mul(2), imax.wrapping_add(1))
+    // 解析
+    for s in ["340282366920938463463374607431768211455", "340282366920938463463374607431768211456", "9999999999999999999999999999999999999999", "-0", "-1", "+7", ""].iter() {
+        println("u128 {:?} -> {:?}", s, s.parse[u128]())
+    }
+    for s in ["170141183460469231731687303715884105727", "170141183460469231731687303715884105728", "-170141183460469231731687303715884105728", "-170141183460469231731687303715884105729", "-9999999999999999999999999999999999999999", "-", "1_0"].iter() {
+        println("i128 {:?} -> {:?}", s, s.parse[i128]())
+    }
+    println("{:?} {:?} {:?}", "-128".parse[i8](), "-129".parse[i8](), "-5".parse[u8]())
+    println("{:?} {:?}", u128.from_str_radix("ffffffffffffffffffffffffffffffff", 16), u128.from_str_radix("1ffffffffffffffffffffffffffffffff", 16))
+    println("{:?}", i128.from_str_radix("-80000000000000000000000000000000", 16))
+    // 算術の溢れはパニックする（デバッグでも最適化でも）
+    let a = black_box(imax)
+    println("{}", a + black_box(1))
+}

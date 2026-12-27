@@ -160,12 +160,7 @@ impl['a] std.iter.Product[&'a i8] for i8 {
 }
 impl std.str.FromStr for i8 {
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[i8, std.str.ParseIntError] {
-        match std.str.parse_i128(s, -128, 127) {
-            Ok(v) => Ok(v as i8)
-            Err(e) => Err(e)
-        }
-    }
+    fn from_str(s: &str) -> Result[i8, std.str.ParseIntError] { i8.from_str_radix(s, 10) }
 }
 impl i8 {
     pub const MIN: i8 = -127 - 1
@@ -558,12 +553,7 @@ impl['a] std.iter.Product[&'a i16] for i16 {
 }
 impl std.str.FromStr for i16 {
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[i16, std.str.ParseIntError] {
-        match std.str.parse_i128(s, -32768, 32767) {
-            Ok(v) => Ok(v as i16)
-            Err(e) => Err(e)
-        }
-    }
+    fn from_str(s: &str) -> Result[i16, std.str.ParseIntError] { i16.from_str_radix(s, 10) }
 }
 impl i16 {
     pub const MIN: i16 = -32767 - 1
@@ -956,12 +946,7 @@ impl['a] std.iter.Product[&'a i32] for i32 {
 }
 impl std.str.FromStr for i32 {
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[i32, std.str.ParseIntError] {
-        match std.str.parse_i128(s, -2147483648, 2147483647) {
-            Ok(v) => Ok(v as i32)
-            Err(e) => Err(e)
-        }
-    }
+    fn from_str(s: &str) -> Result[i32, std.str.ParseIntError] { i32.from_str_radix(s, 10) }
 }
 impl i32 {
     pub const MIN: i32 = -2147483647 - 1
@@ -1351,12 +1336,7 @@ impl['a] std.iter.Product[&'a i64] for i64 {
 }
 impl std.str.FromStr for i64 {
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[i64, std.str.ParseIntError] {
-        match std.str.parse_i128(s, -9223372036854775808, 9223372036854775807) {
-            Ok(v) => Ok(v as i64)
-            Err(e) => Err(e)
-        }
-    }
+    fn from_str(s: &str) -> Result[i64, std.str.ParseIntError] { i64.from_str_radix(s, 10) }
 }
 impl i64 {
     pub const MIN: i64 = -9223372036854775807 - 1
@@ -1743,12 +1723,7 @@ impl['a] std.iter.Product[&'a i128] for i128 {
 }
 impl std.str.FromStr for i128 {
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[i128, std.str.ParseIntError] {
-        match std.str.parse_i128(s, -170141183460469231731687303715884105728, 170141183460469231731687303715884105727) {
-            Ok(v) => Ok(v as i128)
-            Err(e) => Err(e)
-        }
-    }
+    fn from_str(s: &str) -> Result[i128, std.str.ParseIntError] { i128.from_str_radix(s, 10) }
 }
 impl i128 {
     pub const MIN: i128 = -170141183460469231731687303715884105727 - 1
@@ -2138,12 +2113,7 @@ impl['a] std.iter.Product[&'a isize] for isize {
 }
 impl std.str.FromStr for isize {
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[isize, std.str.ParseIntError] {
-        match std.str.parse_i128(s, -9223372036854775808, 9223372036854775807) {
-            Ok(v) => Ok(v as isize)
-            Err(e) => Err(e)
-        }
-    }
+    fn from_str(s: &str) -> Result[isize, std.str.ParseIntError] { isize.from_str_radix(s, 10) }
 }
 impl isize {
     pub const MIN: isize = -9223372036854775807 - 1
@@ -2536,12 +2506,7 @@ impl['a] std.iter.Product[&'a u8] for u8 {
 }
 impl std.str.FromStr for u8 {
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[u8, std.str.ParseIntError] {
-        match std.str.parse_i128(s, 0, 255) {
-            Ok(v) => Ok(v as u8)
-            Err(e) => Err(e)
-        }
-    }
+    fn from_str(s: &str) -> Result[u8, std.str.ParseIntError] { u8.from_str_radix(s, 10) }
 }
 impl u8 {
     pub const MIN: u8 = 0
@@ -2939,12 +2904,7 @@ impl['a] std.iter.Product[&'a u16] for u16 {
 }
 impl std.str.FromStr for u16 {
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[u16, std.str.ParseIntError] {
-        match std.str.parse_i128(s, 0, 65535) {
-            Ok(v) => Ok(v as u16)
-            Err(e) => Err(e)
-        }
-    }
+    fn from_str(s: &str) -> Result[u16, std.str.ParseIntError] { u16.from_str_radix(s, 10) }
 }
 impl u16 {
     pub const MIN: u16 = 0
@@ -3342,12 +3302,7 @@ impl['a] std.iter.Product[&'a u32] for u32 {
 }
 impl std.str.FromStr for u32 {
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[u32, std.str.ParseIntError] {
-        match std.str.parse_i128(s, 0, 4294967295) {
-            Ok(v) => Ok(v as u32)
-            Err(e) => Err(e)
-        }
-    }
+    fn from_str(s: &str) -> Result[u32, std.str.ParseIntError] { u32.from_str_radix(s, 10) }
 }
 impl u32 {
     pub const MIN: u32 = 0
@@ -3742,12 +3697,7 @@ impl['a] std.iter.Product[&'a u64] for u64 {
 }
 impl std.str.FromStr for u64 {
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[u64, std.str.ParseIntError] {
-        match std.str.parse_i128(s, 0, 18446744073709551615) {
-            Ok(v) => Ok(v as u64)
-            Err(e) => Err(e)
-        }
-    }
+    fn from_str(s: &str) -> Result[u64, std.str.ParseIntError] { u64.from_str_radix(s, 10) }
 }
 impl u64 {
     pub const MIN: u64 = 0
@@ -4139,12 +4089,7 @@ impl['a] std.iter.Product[&'a u128] for u128 {
 }
 impl std.str.FromStr for u128 {
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[u128, std.str.ParseIntError] {
-        match std.str.parse_i128(s, 0, 170141183460469231731687303715884105727) {
-            Ok(v) => Ok(v as u128)
-            Err(e) => Err(e)
-        }
-    }
+    fn from_str(s: &str) -> Result[u128, std.str.ParseIntError] { u128.from_str_radix(s, 10) }
 }
 impl u128 {
     pub const MIN: u128 = 0
@@ -4539,12 +4484,7 @@ impl['a] std.iter.Product[&'a usize] for usize {
 }
 impl std.str.FromStr for usize {
     type Err = std.str.ParseIntError
-    fn from_str(s: &str) -> Result[usize, std.str.ParseIntError] {
-        match std.str.parse_i128(s, 0, 18446744073709551615) {
-            Ok(v) => Ok(v as usize)
-            Err(e) => Err(e)
-        }
-    }
+    fn from_str(s: &str) -> Result[usize, std.str.ParseIntError] { usize.from_str_radix(s, 10) }
 }
 impl usize {
     pub const MIN: usize = 0
