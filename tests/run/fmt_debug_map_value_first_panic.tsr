@@ -1,0 +1,9 @@
+// §13.3.2：DebugMap の value を key より先に呼ぶとパニックする
+use std.fmt.Formatter
+struct M
+impl std.fmt.Debug for M {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.debug_map().value(&1).finish() }
+}
+fn main() {
+    println("{:?}", M)
+}

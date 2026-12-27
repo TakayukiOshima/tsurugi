@@ -101,6 +101,47 @@ impl Formatter {
         }
     }
 
+    /// 整数の数字の列 digits（符号なし）を書く。負なら `-`、`{:+}` で非負なら `+`、`{:#}` なら接頭辞 prefix（`0x` など）を前に付ける。
+    /// 幅・`0` 埋めは穴全体に対して処理系が行う（符号と接頭辞の後ろを埋める）
+    pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, digits: &str) -> Result {
+        if !is_nonnegative {
+            self.buf.push('-')
+        } else if self.sign_plus() {
+            self.buf.push('+')
+        }
+        if self.alternate() { self.buf.push_str(prefix) }
+        self.buf.push_str(digits)
+        Ok(())
+    }
+
+    // ---- Debug の出力を組み立てる補助（§13.3.2）。`{:#?}` の改行・字下げは穴全体に対して行う ----
+
+    /// `Name { a: 1, b: 2 }` の形
+    pub fn debug_struct(&mut self, name: &str) -> DebugStruct {
+        let result = self.write_str(name)
+        DebugStruct { fmt: self, result: result, has_fields: false }
+    }
+    /// `Name(1, 2)` の形（name が空なら `(1, 2)`）
+    pub fn debug_tuple(&mut self, name: &str) -> DebugTuple {
+        let result = self.write_str(name)
+        DebugTuple { fmt: self, result: result, fields: 0, empty_name: name.is_empty() }
+    }
+    /// `[1, 2]` の形
+    pub fn debug_list(&mut self) -> DebugList {
+        let result = self.write_str("[")
+        DebugList { inner: DebugInner { fmt: self, result: result, has_entries: false } }
+    }
+    /// `{1, 2}` の形
+    pub fn debug_set(&mut self) -> DebugSet {
+        let result = self.write_str("{")
+        DebugSet { inner: DebugInner { fmt: self, result: result, has_entries: false } }
+    }
+    /// `{k: v, k2: v2}` の形
+    pub fn debug_map(&mut self) -> DebugMap {
+        let result = self.write_str("{")
+        DebugMap { fmt: self, result: result, has_entries: false, has_key: false }
+    }
+
     /// 穴の書式化の開始：指定を設定し、出力の開始位置を返す
     @lang("fmt_begin")
     pub fn begin_arg(&mut self, fill: char, flags: u32, width: usize, precision: usize) -> usize {
@@ -205,7 +246,8 @@ fn pretty_debug(s: &str, out: &mut String) {
         if c == '}' || c == ']' || c == ')' {
             // 直前の空白を除き、最後の要素にも , を付ける
             while out.as_str().ends_with(" ") { out.truncate(out.len() - 1) }
-            out.push(',')
+            // 省略の印 `..`（finish_non_exhaustive）の後ろには付けない
+            if !out.as_str().ends_with(" ..") { out.push(',') }
             if depth > 0 { depth -= 1 }
             push_indent(out, depth)
             out.push(c)
@@ -213,6 +255,13 @@ fn pretty_debug(s: &str, out: &mut String) {
             continue
         }
         if c == ',' && depth > 0 {
+            // 閉じ括弧の直前の , （1要素の組 `(x,)`）は、閉じ括弧の側で付ける
+            let mut j = i + 1
+            while j < n && cs[j] == ' ' { j += 1 }
+            if j < n && (cs[j] == ')' || cs[j] == ']' || cs[j] == '}') {
+                i = j
+                continue
+            }
             out.push(',')
             push_indent(out, depth)
             i += 1
@@ -389,6 +438,13 @@ impl Debug for char {
 }
 impl Debug for () {
     fn fmt(&self, f: &mut Formatter) -> Result { f.write_str("()") }
+}
+impl[A: Debug] Debug for (A,) {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        f.write_str("(")?
+        Debug.fmt(&self.0, f)?
+        f.write_str(",)")
+    }
 }
 impl[A: Debug, B: Debug] Debug for (A, B) {
     fn fmt(&self, f: &mut Formatter) -> Result {
@@ -728,5 +784,189 @@ impl Debug for f32 {
         let v = *self as f64
         if f.precision().is_none() && v == std.intrinsics.floor_f64(v) && v < 1e16 && v > -1e16 { f.write_str(".0")? }
         Ok(())
+    }
+}
+
+// ---- Debug の組み立て（§13.3.2） ----
+
+/// `f.debug_struct("Name").field("a", &self.a).finish()`
+pub struct DebugStruct['a] {
+    fmt: &'a mut Formatter
+    result: Result
+    has_fields: bool
+}
+
+impl['a] DebugStruct['a] {
+    /// フィールドを1つ加える
+    pub fn field(&mut self, name: &str, value: &dyn Debug) -> &mut DebugStruct['a] {
+        if self.result.is_ok() {
+            let sep = if self.has_fields { ", " } else { " { " }
+            self.result = self.fmt.write_str(sep)
+            if self.result.is_ok() { self.result = self.fmt.write_str(name) }
+            if self.result.is_ok() { self.result = self.fmt.write_str(": ") }
+            if self.result.is_ok() { self.result = value.fmt(self.fmt) }
+        }
+        self.has_fields = true
+        self
+    }
+    /// 閉じる。フィールドがなければ名前だけ
+    pub fn finish(&mut self) -> Result {
+        if self.result.is_ok() && self.has_fields { self.result = self.fmt.write_str(" }") }
+        self.result
+    }
+    /// 省略したフィールドがあることを `..` で示して閉じる（`Name { a: 1, .. }`）
+    pub fn finish_non_exhaustive(&mut self) -> Result {
+        if self.result.is_ok() {
+            self.result = self.fmt.write_str(if self.has_fields { ", .. }" } else { " { .. }" })
+        }
+        self.result
+    }
+}
+
+/// `f.debug_tuple("Name").field(&self.0).finish()`
+pub struct DebugTuple['a] {
+    fmt: &'a mut Formatter
+    result: Result
+    fields: usize
+    empty_name: bool
+}
+
+impl['a] DebugTuple['a] {
+    pub fn field(&mut self, value: &dyn Debug) -> &mut DebugTuple['a] {
+        if self.result.is_ok() {
+            self.result = self.fmt.write_str(if self.fields > 0 { ", " } else { "(" })
+            if self.result.is_ok() { self.result = value.fmt(self.fmt) }
+        }
+        self.fields += 1
+        self
+    }
+    /// 閉じる。フィールドがなければ名前だけ。名前のない1要素の組は `(x,)`
+    pub fn finish(&mut self) -> Result {
+        if self.result.is_ok() && self.fields > 0 {
+            if self.fields == 1 && self.empty_name { self.result = self.fmt.write_str(",") }
+            if self.result.is_ok() { self.result = self.fmt.write_str(")") }
+        }
+        self.result
+    }
+    pub fn finish_non_exhaustive(&mut self) -> Result {
+        if self.result.is_ok() {
+            self.result = self.fmt.write_str(if self.fields > 0 { ", ..)" } else { "(..)" })
+        }
+        self.result
+    }
+}
+
+/// リストと集合の共通部分
+struct DebugInner['a] {
+    fmt: &'a mut Formatter
+    result: Result
+    has_entries: bool
+}
+
+impl['a] DebugInner['a] {
+    fn entry(&mut self, value: &dyn Debug) {
+        if self.result.is_ok() {
+            if self.has_entries { self.result = self.fmt.write_str(", ") }
+            if self.result.is_ok() { self.result = value.fmt(self.fmt) }
+        }
+        self.has_entries = true
+    }
+    fn finish(&mut self, close: &str) -> Result {
+        if self.result.is_ok() { self.result = self.fmt.write_str(close) }
+        self.result
+    }
+    fn finish_non_exhaustive(&mut self, close: &str) -> Result {
+        if self.result.is_ok() {
+            self.result = self.fmt.write_str(if self.has_entries { ", .." } else { ".." })
+        }
+        self.finish(close)
+    }
+}
+
+/// `f.debug_list().entries(self.iter()).finish()`
+pub struct DebugList['a] {
+    inner: DebugInner['a]
+}
+
+impl['a] DebugList['a] {
+    pub fn entry(&mut self, value: &dyn Debug) -> &mut DebugList['a] {
+        self.inner.entry(value)
+        self
+    }
+    pub fn entries[D: Debug, I: IntoIterator[Item = D]](&mut self, it: I) -> &mut DebugList['a] {
+        for x in it { self.inner.entry(&x) }
+        self
+    }
+    pub fn finish(&mut self) -> Result { self.inner.finish("]") }
+    pub fn finish_non_exhaustive(&mut self) -> Result { self.inner.finish_non_exhaustive("]") }
+}
+
+/// `f.debug_set().entries(self.iter()).finish()`
+pub struct DebugSet['a] {
+    inner: DebugInner['a]
+}
+
+impl['a] DebugSet['a] {
+    pub fn entry(&mut self, value: &dyn Debug) -> &mut DebugSet['a] {
+        self.inner.entry(value)
+        self
+    }
+    pub fn entries[D: Debug, I: IntoIterator[Item = D]](&mut self, it: I) -> &mut DebugSet['a] {
+        for x in it { self.inner.entry(&x) }
+        self
+    }
+    pub fn finish(&mut self) -> Result { self.inner.finish("}") }
+    pub fn finish_non_exhaustive(&mut self) -> Result { self.inner.finish_non_exhaustive("}") }
+}
+
+/// `f.debug_map().entries(self.iter()).finish()`
+pub struct DebugMap['a] {
+    fmt: &'a mut Formatter
+    result: Result
+    has_entries: bool
+    /// key を書いて value をまだ書いていない
+    has_key: bool
+}
+
+impl['a] DebugMap['a] {
+    /// キーと値の組を1つ加える
+    pub fn entry(&mut self, key: &dyn Debug, value: &dyn Debug) -> &mut DebugMap['a] {
+        self.key(key)
+        self.value(value)
+    }
+    /// キーだけを書く（続けて value を呼ぶ）
+    pub fn key(&mut self, key: &dyn Debug) -> &mut DebugMap['a] {
+        assert(!self.has_key, "DebugMap.key: attempted to begin a new map entry without completing the previous one")
+        if self.result.is_ok() {
+            if self.has_entries { self.result = self.fmt.write_str(", ") }
+            if self.result.is_ok() { self.result = key.fmt(self.fmt) }
+            if self.result.is_ok() { self.result = self.fmt.write_str(": ") }
+        }
+        self.has_key = true
+        self
+    }
+    /// key で始めた組の値を書く
+    pub fn value(&mut self, value: &dyn Debug) -> &mut DebugMap['a] {
+        assert(self.has_key, "DebugMap.value: attempted to format a map value before its key")
+        if self.result.is_ok() { self.result = value.fmt(self.fmt) }
+        self.has_key = false
+        self.has_entries = true
+        self
+    }
+    pub fn entries[K: Debug, V: Debug, I: IntoIterator[Item = (K, V)]](&mut self, it: I) -> &mut DebugMap['a] {
+        for (k, v) in it { self.entry(&k, &v) }
+        self
+    }
+    pub fn finish(&mut self) -> Result {
+        assert(!self.has_key, "DebugMap.finish: attempted to finish a map with a partial entry")
+        if self.result.is_ok() { self.result = self.fmt.write_str("}") }
+        self.result
+    }
+    pub fn finish_non_exhaustive(&mut self) -> Result {
+        assert(!self.has_key, "DebugMap.finish: attempted to finish a map with a partial entry")
+        if self.result.is_ok() {
+            self.result = self.fmt.write_str(if self.has_entries { ", ..}" } else { "..}" })
+        }
+        self.result
     }
 }

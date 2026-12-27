@@ -1,0 +1,8 @@
+// expect: error E2065
+// debug_map の entries はキーと値の組を返す反復子を取る
+use std.fmt.Formatter
+struct P { v: Vec[i32] }
+impl std.fmt.Debug for P {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.debug_map().entries(self.v.iter()).finish() }
+}
+fn main() {}
