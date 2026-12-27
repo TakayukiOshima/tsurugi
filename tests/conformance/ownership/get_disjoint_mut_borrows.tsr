@@ -1,0 +1,9 @@
+// expect: error E3016
+// §13.5b：get_disjoint_mut の可変参照を持つ間は、もとのスライスを使えない
+fn main() {
+    let mut v = [1, 2, 3]
+    let s = v.as_mut_slice()
+    let [a, b] = s.get_disjoint_mut([0, 1]).unwrap()
+    println("{}", s[2])
+    *a += *b
+}

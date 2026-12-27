@@ -1,0 +1,6 @@
+// expect: error E1020
+// §13.5a：エスケープの反復子の中身は公開されていない
+fn main() {
+    let e = 'a'.escape_unicode()
+    let _ = e.e
+}

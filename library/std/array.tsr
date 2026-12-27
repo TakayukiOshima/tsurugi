@@ -241,3 +241,145 @@ impl[T: Copy] []T {
 impl[T, comptime N: usize] std.iter.ExactSizeIterator for IntoIter[T, N] {
     fn len(&self) -> usize { self.end - self.start }
 }
+
+// ---------------- 配列として見る部分スライス（§13.5b） ----------------
+
+impl[T] []T {
+    /// 長さ N の連続した部分を、1 つずつずらしながら配列 `&[N]T` として返す反復子（`windows` の配列版。重なりあり）。
+    /// 長さが N 未満なら何も返さない。N が 0 ならパニック
+    @track_caller
+    pub fn array_windows['a, comptime N: usize](&'a self) -> ArrayWindows['a, T, N] {
+        if N == 0 { panic("array_windows: window size must be non-zero") }
+        let cnt = if self.len() >= N { self.len() - N + 1 } else { 0 }
+        ArrayWindows { s: self, i: 0, end: cnt }
+    }
+    /// 長さ N ずつに区切った部分を配列 `&[N]T` として返す反復子（重なりなし）。最後の N 未満の部分は返さず、`remainder()` で得る。
+    /// N が 0 ならパニック
+    @track_caller
+    pub fn array_chunks['a, comptime N: usize](&'a self) -> ArrayChunks['a, T, N] {
+        let (chunks, rest): (&'a [][N]T, &'a []T) = self.as_chunks()
+        ArrayChunks { c: chunks, i: 0, end: chunks.len(), rest: rest }
+    }
+    /// 先頭から長さ N ずつの配列のスライスと、残り（N 未満）に分ける。N が 0 ならパニック
+    @track_caller
+    pub fn as_chunks['a, comptime N: usize](&'a self) -> (&'a [][N]T, &'a []T) {
+        if N == 0 { panic("as_chunks: chunk size must be non-zero") }
+        let k = self.len() / N
+        // SAFETY: 先頭の k * N 個の要素は連続に並び、[N]T を k 個並べたものと同じ配置。借用の期間は self と同じ
+        let head = unsafe { std.intrinsics.slice_from_raw_parts(self.as_ptr() as *const [N]T, k) }
+        (head, &self[k * N..])
+    }
+    /// 末尾から長さ N ずつの配列のスライスと、先頭の残り（N 未満）に分ける：(残り, 配列のスライス)。N が 0 ならパニック
+    @track_caller
+    pub fn as_rchunks['a, comptime N: usize](&'a self) -> (&'a []T, &'a [][N]T) {
+        if N == 0 { panic("as_rchunks: chunk size must be non-zero") }
+        let k = self.len() / N
+        let r = self.len() - k * N
+        // SAFETY: as_chunks と同じ（r 番目から k * N 個）
+        let tail = unsafe { std.intrinsics.slice_from_raw_parts(std.intrinsics.ptr_offset(self.as_ptr(), r) as *const [N]T, k) }
+        (&self[0..r], tail)
+    }
+    /// as_chunks の可変版。N が 0 ならパニック
+    @track_caller
+    pub fn as_chunks_mut['a, comptime N: usize](&'a mut self) -> (&'a mut [][N]T, &'a mut []T) {
+        if N == 0 { panic("as_chunks_mut: chunk size must be non-zero") }
+        let k = self.len() / N
+        let (a, b) = self.split_at_mut(k * N)
+        // SAFETY: a は k * N 個の連続した要素で、[N]T を k 個並べたものと同じ配置。a の可変借用をそのまま引き継ぐ
+        let head = unsafe { std.intrinsics.slice_from_raw_parts_mut(a.as_mut_ptr() as *mut [N]T, k) }
+        (head, b)
+    }
+    /// 互いに異なる添字 N 個の要素の可変参照を同時に得る。範囲外の添字があれば `GetDisjointMutError.IndexOutOfBounds`、
+    /// 同じ添字が 2 回あれば `OverlappingIndices`
+    pub fn get_disjoint_mut['a, comptime N: usize](&'a mut self, idx: [N]usize) -> Result[[N]&'a mut T, std.slice.GetDisjointMutError] {
+        let len = self.len()
+        let mut i = 0usize
+        while i < N {
+            if idx[i] >= len { return Err(std.slice.GetDisjointMutError.IndexOutOfBounds) }
+            let mut j = 0usize
+            while j < i {
+                if idx[j] == idx[i] { return Err(std.slice.GetDisjointMutError.OverlappingIndices) }
+                j += 1
+            }
+            i += 1
+        }
+        // SAFETY: 添字はすべて範囲内で互いに異なることを確かめた
+        Ok(unsafe { self.get_disjoint_unchecked_mut(idx) })
+    }
+    /// get_disjoint_mut の確かめない版
+    ///
+    /// # Safety
+    /// 添字はすべて範囲内で、互いに異なること
+    pub unsafe fn get_disjoint_unchecked_mut['a, comptime N: usize](&'a mut self, idx: [N]usize) -> [N]&'a mut T {
+        let p = self.as_mut_ptr()
+        // SAFETY: 呼び出し側の約束により、異なる要素を指す可変参照を1つずつ作る。どれも self の可変借用（'a）の間だけ有効
+        from_fn(move |i| unsafe { &mut *std.intrinsics.ptr_offset_mut(p, idx[i]) })
+    }
+}
+
+/// `array_windows` の反復子
+pub struct ArrayWindows['a, T, comptime N: usize] {
+    s: &'a []T
+    i: usize
+    end: usize
+}
+
+impl['a, T, comptime N: usize] Clone for ArrayWindows['a, T, N] {
+    fn clone(&self) -> ArrayWindows['a, T, N] { ArrayWindows { s: self.s, i: self.i, end: self.end } }
+}
+
+impl['a, T, comptime N: usize] Iterator for ArrayWindows['a, T, N] {
+    type Item = &'a [N]T
+    fn next(&mut self) -> Option[&'a [N]T] {
+        if self.i >= self.end { return None }
+        let a = self.i
+        self.i += 1
+        self.s[a..a + N].as_array()
+    }
+    fn size_hint(&self) -> (usize, Option[usize]) { (self.end - self.i, Some(self.end - self.i)) }
+}
+impl['a, T, comptime N: usize] DoubleEndedIterator for ArrayWindows['a, T, N] {
+    fn next_back(&mut self) -> Option[&'a [N]T] {
+        if self.i >= self.end { return None }
+        self.end -= 1
+        self.s[self.end..self.end + N].as_array()
+    }
+}
+impl['a, T, comptime N: usize] ExactSizeIterator for ArrayWindows['a, T, N] {
+    fn len(&self) -> usize { self.end - self.i }
+}
+
+/// `array_chunks` の反復子
+pub struct ArrayChunks['a, T, comptime N: usize] {
+    c: &'a [][N]T
+    i: usize
+    end: usize
+    rest: &'a []T
+}
+
+impl['a, T, comptime N: usize] ArrayChunks['a, T, N] {
+    /// 最後の N 未満の部分（どの配列にも入らなかった要素）
+    pub fn remainder(&self) -> &'a []T { self.rest }
+}
+impl['a, T, comptime N: usize] Clone for ArrayChunks['a, T, N] {
+    fn clone(&self) -> ArrayChunks['a, T, N] { ArrayChunks { c: self.c, i: self.i, end: self.end, rest: self.rest } }
+}
+impl['a, T, comptime N: usize] Iterator for ArrayChunks['a, T, N] {
+    type Item = &'a [N]T
+    fn next(&mut self) -> Option[&'a [N]T] {
+        if self.i >= self.end { return None }
+        self.i += 1
+        Some(&self.c[self.i - 1])
+    }
+    fn size_hint(&self) -> (usize, Option[usize]) { (self.end - self.i, Some(self.end - self.i)) }
+}
+impl['a, T, comptime N: usize] DoubleEndedIterator for ArrayChunks['a, T, N] {
+    fn next_back(&mut self) -> Option[&'a [N]T] {
+        if self.i >= self.end { return None }
+        self.end -= 1
+        Some(&self.c[self.end])
+    }
+}
+impl['a, T, comptime N: usize] ExactSizeIterator for ArrayChunks['a, T, N] {
+    fn len(&self) -> usize { self.end - self.i }
+}

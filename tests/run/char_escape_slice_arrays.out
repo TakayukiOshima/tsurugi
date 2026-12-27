@@ -1,0 +1,39 @@
+'a' unicode=\u{61} default=a debug=a len=1 printable=true ext=false
+'\n' unicode=\u{a} default=\n debug=\n len=2 printable=false ext=false
+'\t' unicode=\u{9} default=\t debug=\t len=2 printable=false ext=false
+'\r' unicode=\u{d} default=\r debug=\r len=2 printable=false ext=false
+'\'' unicode=\u{27} default=\' debug=\' len=2 printable=true ext=false
+'"' unicode=\u{22} default=\" debug=\" len=2 printable=true ext=false
+'\\' unicode=\u{5c} default=\\ debug=\\ len=2 printable=true ext=false
+'\0' unicode=\u{0} default=\u{0} debug=\0 len=2 printable=false ext=false
+'\u{1}' unicode=\u{1} default=\u{1} debug=\u{1} len=5 printable=false ext=false
+'\u{7f}' unicode=\u{7f} default=\u{7f} debug=\u{7f} len=6 printable=false ext=false
+'é' unicode=\u{e9} default=\u{e9} debug=é len=1 printable=true ext=false
+'\u{301}' unicode=\u{301} default=\u{301} debug=\u{301} len=7 printable=true ext=true
+'\u{a0}' unicode=\u{a0} default=\u{a0} debug=\u{a0} len=6 printable=false ext=false
+'\u{200b}' unicode=\u{200b} default=\u{200b} debug=\u{200b} len=8 printable=false ext=false
+'\u{2028}' unicode=\u{2028} default=\u{2028} debug=\u{2028} len=8 printable=false ext=false
+'日' unicode=\u{65e5} default=\u{65e5} debug=日 len=1 printable=true ext=false
+'\u{e000}' unicode=\u{e000} default=\u{e000} debug=\u{e000} len=8 printable=false ext=false
+'\u{10ffff}' unicode=\u{10ffff} default=\u{10ffff} debug=\u{10ffff} len=10 printable=false ext=false
+'😀' unicode=\u{1f600} default=\u{1f600} debug=😀 len=1 printable=true ext=false
+' ' unicode=\u{20} default=  debug=  len=1 printable=true ext=false
+'~' unicode=\u{7e} default=~ debug=~ len=1 printable=true ext=false
+"tab\there \"q\" it's e\u{301} \u{1b}[0m \u{feff}\0"
+'"' '\''
+[\u{301}á\n\"\'] [\u{65e5}\t\"\'] [\u{61}\u{62}]
+\u{78} ['\\', 'n'] EscapeDebug(\u{301}) 10
+12 23 34 45 56 67 
+windows 5 last Some([5, 6, 7]) rev Some([5, 6, 7])
+sums [6, 9, 12, 15, 18]
+none 0
+chunks Some([1, 2, 3]) Some([4, 5, 6]) None rem [7]
+as_chunks [[1, 2], [3, 4], [5, 6]] [7]
+as_rchunks [1] [[2, 3], [4, 5], [6, 7]]
+as_chunks_mut [1, 0, 9, 2, 0, 9, 7]
+[40, 21, 30, 10]
+Some(OverlappingIndices) Some(IndexOutOfBounds)
+there were overlapping indices / an index is out of bounds
+empty ok true
+slept true
+[exit 0]

@@ -405,19 +405,10 @@ impl Debug for str {
     fn fmt(&self, f: &mut Formatter) -> Result {
         f.write_char('"')?
         for c in self.chars() {
-            write_escaped(f, c, '"')?
+            std.char.write_debug(f, c, true, false, true)?
         }
         f.write_char('"')
     }
-}
-
-fn write_escaped(f: &mut Formatter, c: char, quote: char) -> Result {
-    if c == '\n' { return f.write_str("\\n") }
-    if c == '\t' { return f.write_str("\\t") }
-    if c == '\r' { return f.write_str("\\r") }
-    if c == '\\' { return f.write_str("\\\\") }
-    if c == quote { f.write_char('\\')? }
-    f.write_char(c)
 }
 
 impl Display for bool {
@@ -432,7 +423,7 @@ impl Display for char {
 impl Debug for char {
     fn fmt(&self, f: &mut Formatter) -> Result {
         f.write_char('\'')?
-        write_escaped(f, *self, '\'')?
+        std.char.write_debug(f, *self, true, true, false)?
         f.write_char('\'')
     }
 }

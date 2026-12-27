@@ -15,6 +15,8 @@ my @props = (
     ['NUMERIC', 'N', '一般カテゴリ N（Nd・Nl・No）'],
     ['CASED', 'Cased', 'Cased'],
     ['CASE_IGNORABLE', 'Case_Ignorable', 'Case_Ignorable'],
+    ['GRAPHEME_EXTEND', 'Grapheme_Extend', 'Grapheme_Extend（直前の文字に結合する文字）'],
+    ['NOT_PRINTABLE', '', '表示できない文字（一般カテゴリ Cc・Cf・Co・Cn・Zl・Zp・Zs。ただし空白 U+0020 を除く）'],
 );
 
 sub ranges {
@@ -64,7 +66,7 @@ HEAD
 
 for my $p (@props) {
     my ($name, $prop, $desc) = @$p;
-    my $re = qr/\p{$prop}/;
+    my $re = $prop eq '' ? qr/(?!\x20)[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}]/ : qr/\p{$prop}/;
     my @r = ranges($re);
     my $n = 2 * scalar(@r);
     $code .= "/// $desc の文字の範囲\n";
@@ -120,6 +122,14 @@ pub fn is_numeric(c: char) -> bool { in_ranges(&NUMERIC, c as u32) }
 pub fn is_cased(c: char) -> bool { in_ranges(&CASED, c as u32) }
 /// 大文字・小文字の判定で読み飛ばす文字（Case_Ignorable）か
 pub fn is_case_ignorable(c: char) -> bool { in_ranges(&CASE_IGNORABLE, c as u32) }
+/// 直前の文字に結合する文字（Grapheme_Extend）か
+pub fn is_grapheme_extend(c: char) -> bool { (c as u32) >= 768u32 && in_ranges(&GRAPHEME_EXTEND, c as u32) }
+/// 表示できる文字か（制御文字・書式文字・私用文字・未割当て・空白以外の区切り文字でない。`char.escape_debug` が使う）
+pub fn is_printable(c: char) -> bool {
+    let v = c as u32
+    if v >= 32u32 && v < 127u32 { return true }
+    !in_ranges(&NOT_PRINTABLE, v)
+}
 
 fn map_single(t: &[]i64, c: char) -> char {
     let v = c as i64

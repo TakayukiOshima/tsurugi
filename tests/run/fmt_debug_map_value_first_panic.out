@@ -1,3 +1,3 @@
-panic at <std>/fmt.tsr:950:9: DebugMap.value: attempted to format a map value before its key
+panic at <std>/fmt.tsr:941:9: DebugMap.value: attempted to format a map value before its key
 note: run with `TSR_BACKTRACE=1` to display a backtrace
 [exit 134]

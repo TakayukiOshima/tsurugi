@@ -1,0 +1,56 @@
+// 文字のエスケープ（§13.5a：char・str の escape_debug・escape_default・escape_unicode、{:?} の形）、
+// 配列として見る部分スライス（§13.5b：array_windows・array_chunks・as_chunks・as_rchunks・as_chunks_mut）、
+// get_disjoint_mut、thread.sleep_until
+use std.slice.GetDisjointMutError
+use std.time.{Duration, Instant}
+
+fn main() {
+    for c in ['a', '\n', '\t', '\r', '\'', '"', '\\', '\0', '\u{1}', '\u{7f}', 'é', '\u{301}', '\u{a0}', '\u{200b}', '\u{2028}', '日', '\u{e000}', '\u{10ffff}', '😀', ' ', '~'].iter() {
+        println("{:?} unicode={} default={} debug={} len={} printable={} ext={}", c, c.escape_unicode(), c.escape_default(), c.escape_debug(), c.escape_debug().len(), c.is_printable(), c.is_grapheme_extend())
+    }
+    println("{:?}", "tab\there \"q\" it's e\u{301} \u{1b}[0m \u{feff}\0")
+    println("{:?} {:?}", '"', '\'')
+    println("[{}] [{}] [{}]", "\u{301}a\u{301}\n\"'".escape_debug(), "日\t\"'".escape_default(), "ab".escape_unicode())
+    let s: String = 'x'.escape_unicode().collect()
+    let v: Vec[char] = "\n".escape_default().collect()
+    println("{} {:?} {:?} {}", s, v, '\u{301}'.escape_debug(), '\u{10ffff}'.escape_unicode().len())
+
+    let a = [1, 2, 3, 4, 5, 6, 7]
+    let s = a.as_slice()
+    for [x, y] in s.array_windows[2]() { print("{}{} ", x, y) }
+    println("")
+    let w = s.array_windows[3]()
+    println("windows {} last {:?} rev {:?}", w.len(), w.clone().last(), w.clone().rev().next())
+    println("sums {:?}", s.array_windows().map(|[x, y, z]: &[3]i32| x + y + z).collect[Vec[i32]]())
+    println("none {}", s[0..2].array_windows[3]().count())
+    let mut c = s.array_chunks[3]()
+    println("chunks {:?} {:?} {:?} rem {:?}", c.next(), c.next_back(), c.next(), c.remainder())
+    let (h, r) = s.as_chunks[2]()
+    println("as_chunks {:?} {:?}", h, r)
+    let (r2, t) = s.as_rchunks[2]()
+    println("as_rchunks {:?} {:?}", r2, t)
+    let mut m = [0u8; 7]
+    {
+        let (h, r) = m.as_mut_slice().as_chunks_mut[3]()
+        for (i, ch) in h.iter_mut().enumerate() { ch[0] = i as u8 + 1; ch[2] = 9 }
+        r[0] = 7
+    }
+    println("as_chunks_mut {:?}", m)
+
+    let mut v = Vec.from_slice(&[10, 20, 30, 40])
+    match v.get_disjoint_mut([0, 3, 1]) {
+        Ok([a, b, c]) => { std.mem.swap(a, b); *c += 1 }
+        Err(e) => println("err {}", e)
+    }
+    println("{:?}", v)
+    println("{:?} {:?}", v.get_disjoint_mut([1, 1]).err(), v.get_disjoint_mut([0, 4]).err())
+    println("{} / {}", GetDisjointMutError.OverlappingIndices, GetDisjointMutError.IndexOutOfBounds)
+    let none: [0]usize = []
+    println("empty ok {}", v.get_disjoint_mut(none).is_ok())
+
+    let start = Instant.now()
+    std.thread.sleep_until(start + Duration.from_millis(20))
+    let waited = start.elapsed() >= Duration.from_millis(20)
+    std.thread.sleep_until(start)
+    println("slept {}", waited)
+}
