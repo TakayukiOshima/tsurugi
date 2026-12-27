@@ -1,0 +1,12 @@
+// expect: error E3016
+// debug_struct の組み立て中は Formatter を可変に借用しているので、直接は書けない
+use std.fmt.Formatter
+struct P { x: i32 }
+impl std.fmt.Debug for P {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result {
+        let mut d = f.debug_struct("P")
+        f.write_str("x")?
+        d.field("x", &self.x).finish()
+    }
+}
+fn main() {}

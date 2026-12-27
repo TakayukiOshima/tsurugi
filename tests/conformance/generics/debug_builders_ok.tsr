@@ -1,0 +1,28 @@
+// expect: ok
+// Formatter の Debug の組み立て（構造体・組・リスト・集合・マップ）と pad_integral を、汎用の型にも使う
+use std.fmt.{Formatter, Debug, Display}
+struct Pair[A, B] { a: A, b: B }
+impl[A: Debug, B: Debug] Debug for Pair[A, B] {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.debug_struct("Pair").field("a", &self.a).field("b", &self.b).finish() }
+}
+struct Wrap[T](T)
+impl[T: Debug] Debug for Wrap[T] {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.debug_tuple("Wrap").field(&self.0).finish_non_exhaustive() }
+}
+struct Many[T] { xs: Vec[T] }
+impl[T: Debug] Debug for Many[T] {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result {
+        f.debug_list().entries(self.xs.iter()).finish()?
+        f.debug_set().entry(&self.xs.len()).finish()?
+        f.debug_map().entries(self.xs.iter().enumerate()).finish()
+    }
+}
+struct Oct(u32)
+impl Display for Oct {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.pad_integral(true, "0o", format("{:o}", self.0).as_str()) }
+}
+fn main() {
+    let s = format("{:?} {:?} {:?} {}", Pair { a: 1, b: "x" }, Wrap(2.0), Many { xs: vec_of() }, Oct(8))
+    let _ = s
+}
+fn vec_of() -> Vec[i32] { let mut v = Vec.new(); v.push(3); v }

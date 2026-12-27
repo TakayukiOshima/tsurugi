@@ -148,6 +148,39 @@ fn main() {
 }
 ```
 
+### 13.3.2 Debug の組み立てと pad_integral
+
+**条項 13.3.2**：`Formatter` は、`Debug` を手で実装するための組み立て用の値を返すメソッドを持つ。どれも `@derive(Debug)` と同じ1行の形を書き、`{:#?}` の改行・字下げは処理系が穴の出力全体に対して行う（§13.3）。組み立て中の値は `Formatter` を可変に借用するので、その間は `Formatter` に直接は書けない（E3016）。
+
+| メソッド | 返す値 | 加えるメソッド | 出力の形 |
+|---|---|---|---|
+| `debug_struct(name)` | `DebugStruct` | `field(name, &dyn Debug)` | `Name { a: 1, b: 2 }`（フィールドがなければ `Name`） |
+| `debug_tuple(name)` | `DebugTuple` | `field(&dyn Debug)` | `Name(1, 2)`（名前が空で1要素なら `(1,)`） |
+| `debug_list()` | `DebugList` | `entry(&dyn Debug)`・`entries(it)` | `[1, 2]` |
+| `debug_set()` | `DebugSet` | `entry(&dyn Debug)`・`entries(it)` | `{1, 2}` |
+| `debug_map()` | `DebugMap` | `entry(&dyn Debug, &dyn Debug)`・`key(k)`・`value(v)`・`entries(it)` | `{"a": 1, "b": 2}` |
+
+1. 加えるメソッドは `&mut Self` を返すので続けて呼べる。`finish()` で閉じて `fmt.Result` を返す。`finish_non_exhaustive()` は省略した要素があることを `..` で示して閉じる（`Name { a: 1, .. }`）。途中の書込みが誤りを返せば、以後は何も書かず、その誤りを `finish` が返す。
+2. `entries(it)` は `IntoIterator` の要素を順に加える。`DebugMap.entries` の要素は `(K, V)` の組でなければならない（E2065）。値はすべて `Debug` を実装していなければならない（E2020）。
+3. `DebugMap.key` の後には `value` を呼ばなければならない。`key` を2度続けて呼ぶ、`key` より先に `value` を呼ぶ、`key` の後に `value` を呼ばずに `finish` を呼ぶと、パニックする。
+4. `pad_integral(is_nonnegative, prefix, digits)` は符号のない数字の列 `digits` を、負なら `-`、`{:+}` で非負なら `+`、`{:#}` なら接頭辞 `prefix` を前に付けて書く。幅と `0` 埋め（符号と接頭辞の後ろを埋める）は穴全体に対して処理系が行う。
+5. 1要素の組 `(A,)` も `Debug` を実装する（`(1,)`）。
+
+```tsurugi
+use std.fmt.{Debug, Formatter}
+struct Point { x: i32, y: i32, cache: u64 }
+impl Debug for Point {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result {
+        f.debug_struct("Point").field("x", &self.x).field("y", &self.y).finish_non_exhaustive()
+    }
+}
+fn main() {
+    let p = Point { x: 1, y: 2, cache: 0 }
+    assert(format("{:?}", p) == "Point { x: 1, y: 2, .. }")
+    assert(format("{:#?}", p) == "Point {\n    x: 1,\n    y: 2,\n    ..\n}")
+}
+```
+
 ## 13.4 書式化のトレイト
 
 ```
@@ -157,7 +190,7 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 - `Display` は利用者向けの表示、`Debug` は開発者向けの表示である。`@derive(Debug)` で生成できる。
 - `ToString`（`fn to_string(&self) -> String`）は、`Display` を実装するすべての型が実装する（`impl[T: Display] ToString for T`）。値は `format("{}", x)` と同じ。`dyn Display` にも使える。整数・浮動小数点数・`bool`・`char`・`str` は同じ名前の固有のメソッドも持ち、それが優先する（結果は同じ）。
 - `LowerHex`・`UpperHex`・`Binary`・`Octal`・`LowerExp`・`UpperExp`（§13.3 の種類 `x`・`X`・`b`・`o`・`e`・`E`）も同じ形のトレイトで、標準ライブラリは整数（前の4つ）・浮動小数点数（後の2つ）に実装する。
-- `Formatter` は、実装から書式の指定を参照するメソッドを持つ：`width()`・`precision()`（`Option[usize]`）、`fill()`、`align()`（`Option[Alignment]`）、`sign_plus()`・`sign_minus()`・`alternate()`・`sign_aware_zero_pad()`、`{:x?}`・`{:X?}` を示す `debug_lower_hex()`・`debug_upper_hex()`（標準の整数の Debug はこれを見て16進で書く）、精度で切り詰めて書く `pad(s)`。幅の埋めは処理系が穴の出力全体に対して行うので、実装が幅を扱う必要はない。
+- `Formatter` は、実装から書式の指定を参照するメソッドを持つ：`width()`・`precision()`（`Option[usize]`）、`fill()`、`align()`（`Option[Alignment]`）、`sign_plus()`・`sign_minus()`・`alternate()`・`sign_aware_zero_pad()`、`{:x?}`・`{:X?}` を示す `debug_lower_hex()`・`debug_upper_hex()`（標準の整数の Debug はこれを見て16進で書く）、精度で切り詰めて書く `pad(s)`、符号と接頭辞を付けて整数を書く `pad_integral`（§13.3.2）。幅の埋めは処理系が穴の出力全体に対して行うので、実装が幅を扱う必要はない。
 - 基本型の表示：
 
 | 型 | `Display` | `Debug` |

@@ -1,0 +1,8 @@
+// expect: error E2001
+// pad_integral の最初の引数は非負かどうかを表す bool
+use std.fmt.Formatter
+struct P { x: i32 }
+impl std.fmt.Display for P {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.pad_integral(self.x, "", "1") }
+}
+fn main() {}

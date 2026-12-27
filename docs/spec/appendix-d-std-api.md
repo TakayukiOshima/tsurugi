@@ -1879,297 +1879,88 @@ pub enum Alignment
 - `pub fn debug_lower_hex(&self) -> bool` — `{:x?}`：Debug の中の整数を小文字の16進で書く
 - `pub fn debug_upper_hex(&self) -> bool` — `{:X?}`：Debug の中の整数を大文字の16進で書く
 - `pub fn pad(&mut self, s: &str) -> Result` — 文字列を書く。精度が指定されていれば、その文字数で切り詰める（幅は穴全体に対して処理系が埋める）
-- `pub fn begin_arg(&mut self, fill: char, flags: u32, width: usize, precision: usize) -> usize` — 穴の書式化の開始：指定を設定し、出力の開始位置を返す
-- `pub fn end_arg(&mut self, start: usize)` — 穴の書式化の終了：`{:#?}` の整形と、幅に合わせた埋め・揃えを行い、指定を消す
+- `pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, digits: &str) -> Result` — 整数の数字の列 digits（符号なし）を書く。負なら `-`、`{:+}` で非負なら `+`、`{:#}` なら接頭辞 prefix（`0x` など）を前に付ける。 幅・`0` 埋めは穴全体に対して処理系が行う（符号と接頭辞の後ろを埋める）
+- `pub fn debug_struct(&mut self, name: &str) -> DebugStruct` — `Name { a: 1, b: 2 }` の形
+- `pub fn debug_tuple(&mut self, name: &str) -> DebugTuple` — `Name(1, 2)` の形（name が空なら `(1, 2)`）
+- `pub fn debug_list(&mut self) -> DebugList` — `[1, 2]` の形
+- `pub fn debug_set(&mut self) -> DebugSet` — `{1, 2}` の形
+- `pub trait Display`
+- `pub trait Debug`
+- `pub trait ToString` — 値を文字列にする（§13.4）。`Display` を実装したすべての型が実装する（`format("{}", x)` と同じ）。 整数・浮動小数点数・真偽値・文字・`str` は同じ名前の固有のメソッドも持つ
+- `pub fn print_formatter(f: Formatter, newline: bool, stderr: bool)`
+- `pub trait Write` — 文字列を書き込める先（§13.3.1）。組込み関数 `write(dst, "…", 引数…)` の書込み先は `&mut W`（`W: Write`）
+- `pub struct NestedState` — 入れ子の `write(f, …)` の間、外側の穴の指定を退避する
+- `pub fn nested_begin(f: &mut Formatter) -> NestedState` — `write(f, …)`（f: &mut Formatter）の始まり：外側の穴の指定を退避して消す（f の出力にそのまま書き足す）
+- `pub fn nested_end(f: &mut Formatter, st: NestedState) -> Result` — `write(f, …)` の終わり：外側の穴の指定を戻す
+- `pub fn from_string(s: &mut String) -> Formatter` — `write(&mut s, …)`（s: String）の始まり：s の中身をそのまま書式化の出力先にする（複写しない）
+- `pub fn into_string(s: &mut String, f: Formatter) -> Result` — `write(&mut s, …)` の終わり：出力を s に戻す
+- `pub fn write_to[W: Write](w: &mut W, f: Formatter) -> Result` — そのほかの `W: Write` への `write`：書式化した結果を write_str で渡す
+- `pub fn finish(f: Formatter) -> String`
+- `fn write_escaped(f: &mut Formatter, c: char, quote: char) -> Result`
+- `fn write_u64_digits(v: u64, f: &mut Formatter) -> Result`
+- `pub fn fmt_u64(v: u64, f: &mut Formatter) -> Result`
+- `pub fn fmt_i64(v: i64, f: &mut Formatter) -> Result`
+- `fn write_u128_digits(v: u128, f: &mut Formatter) -> Result`
+- `pub fn fmt_u128(v: u128, f: &mut Formatter) -> Result`
+- `pub fn fmt_i128(v: i128, f: &mut Formatter) -> Result`
+- `pub fn fmt_hex(v: u64, f: &mut Formatter) -> Result`
+- `fn write_radix(v: u128, radix: u128, upper: bool, f: &mut Formatter) -> Result`
+- `pub fn fmt_radix(v: u128, radix: u32, upper: bool, f: &mut Formatter) -> Result` — 整数の16進・2進・8進表記（`{:x}`・`{:X}`・`{:b}`・`{:o}`）。負の数は2の補数のビット列で表す。 `#` フラグで接頭辞（0x・0b・0o）を付ける
+- `pub fn fmt_f64(v: f64, f: &mut Formatter) -> Result` — 浮動小数点数を書く。精度が指定されていれば固定小数点でその桁数に丸める
+- `pub fn fmt_f32(d: f64, f: &mut Formatter) -> Result` — f32 を書く（§13.3）。f64 の fmt_f64 と同じ形（整数値は整数で、それ以外は C の `%g` の形）で、 桁数は f32 として往復で同じ値に戻る最短のもの（`0.1f32` は `0.1`。f64 に広げた値の桁は出さない） d は f32 の値を f64 に広げたもの（f32 の値は f64 で正確に表せる）
+- `fn fmt_float_spec(v: f64, mode: u64, prec: u64, f: &mut Formatter) -> Result` — mode：0 固定小数点、1 指数（e）、2 指数（E）、+4 で f32。prec が u64 の最大値なら最短表現
+- `pub fn fmt_exp(v: f64, upper: bool, is_f32: bool, f: &mut Formatter) -> Result` — 指数表記（`{:e}`・`{:E}`）。精度がなければ最短表現
+- `pub trait LowerHex` — `{:x}`：小文字の16進表記
+- `pub trait UpperHex` — `{:X}`：大文字の16進表記
+- `pub trait Binary` — `{:b}`：2進表記
+- `pub trait Octal` — `{:o}`：8進表記
+- `pub trait LowerExp` — `{:e}`：指数表記（小文字の e）
+- `pub trait UpperExp` — `{:E}`：指数表記（大文字の E）
+- `pub struct DebugStruct['a]` — `f.debug_struct("Name").field("a", &self.a).finish()`
 
 ```tsurugi
-pub trait Display
+pub struct DebugTuple['a]
 ```
+`f.debug_tuple("Name").field(&self.0).finish()`
 
-- `fn fmt(&self, f: &mut Formatter) -> Result`
+**`impl['a] DebugTuple['a]`**
+
+- `pub fn field(&mut self, value: &dyn Debug) -> &mut DebugTuple['a]`
+- `pub fn finish(&mut self) -> Result` — 閉じる。フィールドがなければ名前だけ。名前のない1要素の組は `(x,)`
+- `pub fn finish_non_exhaustive(&mut self) -> Result`
+
+**`impl['a] DebugInner['a]`**
+
+- `fn entry(&mut self, value: &dyn Debug)`
+- `fn finish(&mut self, close: &str) -> Result`
+- `fn finish_non_exhaustive(&mut self, close: &str) -> Result`
 
 ```tsurugi
-pub trait Debug
+pub struct DebugList['a]
 ```
+`f.debug_list().entries(self.iter()).finish()`
 
-- `fn fmt(&self, f: &mut Formatter) -> Result`
+**`impl['a] DebugList['a]`**
+
+- `pub fn entry(&mut self, value: &dyn Debug) -> &mut DebugList['a]`
+- `pub fn entries[D: Debug, I: IntoIterator[Item = D]](&mut self, it: I) -> &mut DebugList['a]`
+- `pub fn finish(&mut self) -> Result`
+- `pub fn finish_non_exhaustive(&mut self) -> Result`
 
 ```tsurugi
-pub trait ToString
+pub struct DebugSet['a]
 ```
-値を文字列にする（§13.4）。`Display` を実装したすべての型が実装する（`format("{}", x)` と同じ）。 整数・浮動小数点数・真偽値・文字・`str` は同じ名前の固有のメソッドも持つ
+`f.debug_set().entries(self.iter()).finish()`
 
-- `fn to_string(&self) -> String`
+**`impl['a] DebugSet['a]`**
 
-**`impl[T: Display] ToString for T`**
-
-- `fn to_string(&self) -> String`
+- `pub fn entry(&mut self, value: &dyn Debug) -> &mut DebugSet['a]`
+- `pub fn entries[D: Debug, I: IntoIterator[Item = D]](&mut self, it: I) -> &mut DebugSet['a]`
+- `pub fn finish(&mut self) -> Result`
 
 ```tsurugi
-pub fn print_formatter(f: Formatter, newline: bool, stderr: bool)
+pub fn finish_non_exhaustive(&mut self) -> Result
 ```
-
-```tsurugi
-pub trait Write
-```
-文字列を書き込める先（§13.3.1）。組込み関数 `write(dst, "…", 引数…)` の書込み先は `&mut W`（`W: Write`）
-
-- `fn write_str(&mut self, s: &str) -> Result`
-- `fn write_char(&mut self, c: char) -> Result`
-
-**`impl Write for String`**
-
-- `fn write_str(&mut self, s: &str) -> Result`
-- `fn write_char(&mut self, c: char) -> Result`
-
-**`impl Write for Formatter`**
-
-- `fn write_str(&mut self, s: &str) -> Result`
-- `fn write_char(&mut self, c: char) -> Result`
-
-```tsurugi
-pub struct NestedState
-```
-入れ子の `write(f, …)` の間、外側の穴の指定を退避する
-
-```tsurugi
-pub fn nested_begin(f: &mut Formatter) -> NestedState
-```
-`write(f, …)`（f: &mut Formatter）の始まり：外側の穴の指定を退避して消す（f の出力にそのまま書き足す）
-
-```tsurugi
-pub fn nested_end(f: &mut Formatter, st: NestedState) -> Result
-```
-`write(f, …)` の終わり：外側の穴の指定を戻す
-
-```tsurugi
-pub fn from_string(s: &mut String) -> Formatter
-```
-`write(&mut s, …)`（s: String）の始まり：s の中身をそのまま書式化の出力先にする（複写しない）
-
-```tsurugi
-pub fn into_string(s: &mut String, f: Formatter) -> Result
-```
-`write(&mut s, …)` の終わり：出力を s に戻す
-
-```tsurugi
-pub fn write_to[W: Write](w: &mut W, f: Formatter) -> Result
-```
-そのほかの `W: Write` への `write`：書式化した結果を write_str で渡す
-
-```tsurugi
-pub fn finish(f: Formatter) -> String
-```
-
-**`impl['a, T: Display] Display for &'a T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl['a, T: Debug] Debug for &'a T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl['a, T: Display] Display for &'a mut T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl['a, T: Debug] Debug for &'a mut T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl Display for str`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl Debug for str`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl Display for bool`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl Debug for bool`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl Display for char`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl Debug for char`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl Debug for ()`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl[A: Debug, B: Debug] Debug for (A, B)`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl[A: Debug, B: Debug, C: Debug] Debug for (A, B, C)`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl[A: Debug, B: Debug, C: Debug, D: Debug] Debug for (A, B, C, D)`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl[T: Debug] Debug for []T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl[T: Debug, comptime N: usize] Debug for [N]T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl[T] Debug for *const T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl[T] Debug for *mut T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-```tsurugi
-pub fn fmt_u64(v: u64, f: &mut Formatter) -> Result
-```
-
-```tsurugi
-pub fn fmt_i64(v: i64, f: &mut Formatter) -> Result
-```
-
-```tsurugi
-pub fn fmt_u128(v: u128, f: &mut Formatter) -> Result
-```
-
-```tsurugi
-pub fn fmt_i128(v: i128, f: &mut Formatter) -> Result
-```
-
-```tsurugi
-pub fn fmt_hex(v: u64, f: &mut Formatter) -> Result
-```
-
-```tsurugi
-pub fn fmt_radix(v: u128, radix: u32, upper: bool, f: &mut Formatter) -> Result
-```
-整数の16進・2進・8進表記（`{:x}`・`{:X}`・`{:b}`・`{:o}`）。負の数は2の補数のビット列で表す。 `#` フラグで接頭辞（0x・0b・0o）を付ける
-
-```tsurugi
-pub fn fmt_f64(v: f64, f: &mut Formatter) -> Result
-```
-浮動小数点数を書く。精度が指定されていれば固定小数点でその桁数に丸める
-
-```tsurugi
-pub fn fmt_f32(d: f64, f: &mut Formatter) -> Result
-```
-f32 を書く（§13.3）。f64 の fmt_f64 と同じ形（整数値は整数で、それ以外は C の `%g` の形）で、 桁数は f32 として往復で同じ値に戻る最短のもの（`0.1f32` は `0.1`。f64 に広げた値の桁は出さない） d は f32 の値を f64 に広げたもの（f32 の値は f64 で正確に表せる）
-
-```tsurugi
-pub fn fmt_exp(v: f64, upper: bool, is_f32: bool, f: &mut Formatter) -> Result
-```
-指数表記（`{:e}`・`{:E}`）。精度がなければ最短表現
-
-```tsurugi
-pub trait LowerHex
-```
-`{:x}`：小文字の16進表記
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-```tsurugi
-pub trait UpperHex
-```
-`{:X}`：大文字の16進表記
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-```tsurugi
-pub trait Binary
-```
-`{:b}`：2進表記
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-```tsurugi
-pub trait Octal
-```
-`{:o}`：8進表記
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-```tsurugi
-pub trait LowerExp
-```
-`{:e}`：指数表記（小文字の e）
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-```tsurugi
-pub trait UpperExp
-```
-`{:E}`：指数表記（大文字の E）
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl['a, T: LowerHex] LowerHex for &'a T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl['a, T: UpperHex] UpperHex for &'a T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl['a, T: Binary] Binary for &'a T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl['a, T: Octal] Octal for &'a T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl['a, T: LowerExp] LowerExp for &'a T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl['a, T: UpperExp] UpperExp for &'a T`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl LowerExp for f64`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl UpperExp for f64`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl LowerExp for f32`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl UpperExp for f32`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl Display for f64`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl Debug for f64`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl Display for f32`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
-
-**`impl Debug for f32`**
-
-- `fn fmt(&self, f: &mut Formatter) -> Result`
 
 ## `std.hash`
 

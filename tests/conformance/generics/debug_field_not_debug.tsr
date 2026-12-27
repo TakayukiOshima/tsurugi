@@ -1,0 +1,9 @@
+// expect: error E2020
+// debug_struct の field の値は Debug を実装していなければならない
+use std.fmt.Formatter
+struct NoDebug
+struct P { n: NoDebug }
+impl std.fmt.Debug for P {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.debug_struct("P").field("n", &self.n).finish() }
+}
+fn main() {}

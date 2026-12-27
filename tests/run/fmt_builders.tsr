@@ -1,0 +1,76 @@
+// §13.3.2：Formatter の Debug の組み立て（debug_struct・debug_tuple・debug_list・debug_set・debug_map、finish_non_exhaustive、{:#?}）と pad_integral
+use std.fmt.{Formatter, Debug, Display}
+use std.collections.{HashMap, BTreeMap}
+struct Point { x: i32, y: i32, secret: u64 }
+impl Debug for Point {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result {
+        f.debug_struct("Point").field("x", &self.x).field("y", &self.y).finish_non_exhaustive()
+    }
+}
+struct Meters(f64)
+impl Debug for Meters {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.debug_tuple("Meters").field(&self.0).finish() }
+}
+struct Bag { items: Vec[String] }
+impl Debug for Bag {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.debug_list().entries(self.items.iter()).entry(&"end").finish() }
+}
+struct Uniq { xs: [3]u8 }
+impl Debug for Uniq {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.debug_set().entries(self.xs.iter()).finish() }
+}
+struct Table { m: BTreeMap[String, Point] }
+impl Debug for Table {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result {
+        let mut d = f.debug_map()
+        d.key(&"first").value(&1)
+        d.entries(self.m.iter())
+        d.finish()
+    }
+}
+struct Hex(u32)
+impl Display for Hex {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result {
+        let s = format("{:x}", self.0)
+        f.pad_integral(true, "0x", s.as_str())
+    }
+}
+struct Signed(i64)
+impl Display for Signed {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result {
+        let s = format("{}", self.0.unsigned_abs())
+        f.pad_integral(self.0 >= 0, "", s.as_str())
+    }
+}
+struct Empty
+impl Debug for Empty {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.debug_struct("Empty").finish() }
+}
+struct Anon
+impl Debug for Anon {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { f.debug_tuple("").field(&1).finish() }
+}
+fn main() {
+    let p = Point { x: 1, y: -2, secret: 99 }
+    println("{:?}", p)
+    println("{:?} {:?} {:?} {:?}", Meters(2.5), Empty, Anon, Uniq { xs: [3, 1, 2] })
+    let mut items = Vec.new()
+    items.push(String.from("a"))
+    items.push(String.from("b"))
+    let bag = Bag { items: items }
+    println("{:?}", bag)
+    let mut m = BTreeMap.new()
+    m.insert(String.from("p"), Point { x: 5, y: 6, secret: 0 })
+    let t = Table { m: m }
+    println("{:?}", t)
+    println("{:#?}", t)
+    println("{:#?}", bag)
+    println("[{:>12?}] [{:.1?}]", Meters(1.25), Meters(1.25))
+    println("[{}] [{:#}] [{:#010}] [{:>8}]", Hex(255), Hex(255), Hex(255), Hex(16))
+    println("[{}] [{:+}] [{:+}] [{:06}]", Signed(-5), Signed(5), Signed(-5), Signed(-42))
+    extra()
+}
+fn extra() {
+    println("{:#?}", Anon)
+    println("{:#?} {:#?}", Some(0..), (1,))
+}
