@@ -1,0 +1,20 @@
+// §13.9.4：std.env.set_var・remove_var（unsafe）と var・vars
+use std.env
+fn main() {
+    println("{:?}", env.var("TSR_SET_VAR_TEST"))
+    unsafe { env.set_var("TSR_SET_VAR_TEST", "v1") }
+    println("{:?}", env.var("TSR_SET_VAR_TEST"))
+    unsafe { env.set_var("TSR_SET_VAR_TEST", "日本語 = ok") }
+    println("{:?}", env.var("TSR_SET_VAR_TEST"))
+    println("in vars: {}", env.vars().any(|(k, v)| k == "TSR_SET_VAR_TEST" && v == "日本語 = ok"))
+    println("count: {}", env.vars().filter(|(k, _)| k == "TSR_SET_VAR_TEST").count())
+    unsafe { env.set_var("TSR_SET_VAR_EMPTY", "") }
+    println("empty: {:?}", env.var("TSR_SET_VAR_EMPTY"))
+    unsafe { env.remove_var("TSR_SET_VAR_TEST") }
+    unsafe { env.remove_var("TSR_SET_VAR_TEST") }
+    println("{:?} {}", env.var("TSR_SET_VAR_TEST"), env.vars().any(|(k, _)| k == "TSR_SET_VAR_TEST"))
+    unsafe { env.remove_var("TSR_SET_VAR_EMPTY") }
+    // 名前に = を含めるとパニックする
+    unsafe { env.set_var("A=B", "x") }
+    println("unreachable")
+}

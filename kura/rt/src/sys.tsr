@@ -338,6 +338,34 @@ extern "C" fn tsr_getenv(name: *const u8, name_len: usize, out_len: *mut usize) 
     }
 }
 
+/// 環境変数を設定する（std.env.set_var。unsafe：他のスレッドが同時に読み書きしないこと）
+@export
+extern "C" fn tsr_setenv(name: *const u8, name_len: usize, val: *const u8, val_len: usize) -> i32 {
+    // SAFETY: ENV は init_args で設定済み、name・val はそれぞれの長さのバイト列（UTF-8）
+    unsafe {
+        if ENV == 0 { return -1 }
+        let env = &mut *(ENV as *mut Vec[String])
+        let key = std.intrinsics.str_from_utf8_unchecked(std.intrinsics.slice_from_raw_parts(name, name_len))
+        let v = std.intrinsics.str_from_utf8_unchecked(std.intrinsics.slice_from_raw_parts(val, val_len))
+        env.retain(|e| !(e.len() > name_len && e.as_bytes()[name_len] == 61u8 && e.starts_with(key)))
+        env.push(format("{}={}", key, v))
+        0
+    }
+}
+
+/// 環境変数を消す（std.env.remove_var）
+@export
+extern "C" fn tsr_unsetenv(name: *const u8, name_len: usize) -> i32 {
+    // SAFETY: tsr_setenv と同じ
+    unsafe {
+        if ENV == 0 { return -1 }
+        let env = &mut *(ENV as *mut Vec[String])
+        let key = std.intrinsics.str_from_utf8_unchecked(std.intrinsics.slice_from_raw_parts(name, name_len))
+        env.retain(|e| !(e.len() > name_len && e.as_bytes()[name_len] == 61u8 && e.starts_with(key)))
+        0
+    }
+}
+
 // スレッド（tsr_thread_spawn・tsr_futex_wait など）は thread.tsr
 
 // ---------------- 子プロセス（Kura の上では使えない） ----------------

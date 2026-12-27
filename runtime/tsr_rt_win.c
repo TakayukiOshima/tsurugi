@@ -407,6 +407,93 @@ int32_t tsr_path_kind(const uint8_t *path, size_t path_len) {
     return (a & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1;
 }
 
+/* メタデータ（§13.9.1）：out[0]=種類（1 ファイル・2 ディレクトリ・3 リンク（再解析点）・4 その他）、out[1]=大きさ、
+ * out[2]=更新時刻（UNIX 時刻のナノ秒）、out[3]=読み取り専用なら 1。follow が 0 なら再解析点をたどらない */
+int32_t tsr_path_meta(const uint8_t *path, size_t path_len, int32_t follow, uint64_t *out) {
+    wchar_t *w = wide(path, path_len);
+    if (!w) return -1;
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    BOOL ok = GetFileAttributesExW(w, GetFileExInfoStandard, &d);
+    if (ok && follow && (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        /* リンクの先を開いて調べる */
+        HANDLE h = CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        BY_HANDLE_FILE_INFORMATION bi;
+        ok = h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &bi);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        if (ok) {
+            d.dwFileAttributes = bi.dwFileAttributes;
+            d.ftLastWriteTime = bi.ftLastWriteTime;
+            d.nFileSizeHigh = bi.nFileSizeHigh;
+            d.nFileSizeLow = bi.nFileSizeLow;
+        }
+    }
+    free(w);
+    if (!ok) return -1;
+    DWORD a = d.dwFileAttributes;
+    out[0] = (!follow && (a & FILE_ATTRIBUTE_REPARSE_POINT)) ? 3 : (a & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1;
+    out[1] = (a & FILE_ATTRIBUTE_DIRECTORY) ? 0 : (((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow);
+    /* FILETIME は 1601 年からの 100 ナノ秒単位 */
+    uint64_t t = ((uint64_t)d.ftLastWriteTime.dwHighDateTime << 32) | d.ftLastWriteTime.dwLowDateTime;
+    const uint64_t epoch = 116444736000000000ULL;
+    out[2] = t > epoch ? (t - epoch) * 100 : 0;
+    out[3] = (a & FILE_ATTRIBUTE_READONLY) != 0;
+    return 0;
+}
+
+int32_t tsr_create_dir(const uint8_t *path, size_t path_len) {
+    wchar_t *w = wide(path, path_len);
+    if (!w) return -1;
+    BOOL ok = CreateDirectoryW(w, NULL);
+    free(w);
+    return ok ? 0 : -1;
+}
+
+/* 空のディレクトリだけを消す */
+int32_t tsr_remove_dir(const uint8_t *path, size_t path_len) {
+    wchar_t *w = wide(path, path_len);
+    if (!w) return -1;
+    BOOL ok = RemoveDirectoryW(w);
+    free(w);
+    return ok ? 0 : -1;
+}
+
+/* 内容と属性を写す。写したバイト数（失敗なら -1） */
+int64_t tsr_copy_file(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
+    wchar_t *a = wide(from, from_len), *b = wide(to, to_len);
+    if (!a || !b) { free(a); free(b); return -1; }
+    BOOL ok = CopyFileW(a, b, FALSE);
+    int64_t n = -1;
+    if (ok) {
+        WIN32_FILE_ATTRIBUTE_DATA d;
+        if (GetFileAttributesExW(b, GetFileExInfoStandard, &d)) n = (int64_t)(((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow);
+    }
+    free(a); free(b);
+    return n;
+}
+
+int32_t tsr_chdir(const uint8_t *path, size_t path_len) {
+    wchar_t *w = wide(path, path_len);
+    if (!w) return -1;
+    BOOL ok = SetCurrentDirectoryW(w);
+    free(w);
+    return ok ? 0 : -1;
+}
+
+/* 環境変数の設定・削除（std.env.set_var・remove_var は unsafe：他のスレッドが同時に読み書きしないこと） */
+int32_t tsr_setenv(const uint8_t *name, size_t name_len, const uint8_t *val, size_t val_len) {
+    wchar_t *k = wide(name, name_len), *v = wide(val, val_len);
+    BOOL ok = k && v && SetEnvironmentVariableW(k, v);
+    free(k); free(v);
+    return ok ? 0 : -1;
+}
+
+int32_t tsr_unsetenv(const uint8_t *name, size_t name_len) {
+    wchar_t *k = wide(name, name_len);
+    BOOL ok = k && (SetEnvironmentVariableW(k, NULL) || GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    free(k);
+    return ok ? 0 : -1;
+}
+
 static int is_sep(wchar_t c) { return c == L'/' || c == L'\\'; }
 
 int32_t tsr_create_dir_all(const uint8_t *path, size_t path_len) {

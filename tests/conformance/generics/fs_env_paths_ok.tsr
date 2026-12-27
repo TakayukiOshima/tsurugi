@@ -1,0 +1,23 @@
+// expect: ok
+// §13.9.4：metadata・create_dir・remove_dir・copy・set_current_dir は AsRef[Path] を受け取り、Metadata・FileType は Copy
+use std.path.{Path, PathBuf}
+use std.fs.{Metadata, FileType, IoError}
+fn size_of_file[P: AsRef[Path]](p: P) -> Result[u64, IoError] { Ok(std.fs.metadata(p)?.len()) }
+fn main() {
+    let dir = PathBuf.from("d")
+    let _ = std.fs.create_dir(&dir)
+    let _ = std.fs.copy(dir.join("a"), String.from("d/b"))
+    let m: Result[Metadata, IoError] = std.fs.symlink_metadata(Path.new("d/b"))
+    if let Ok(m) = m {
+        let t: FileType = m.file_type()
+        let m2 = m
+        println("{} {} {} {}", m.is_file(), m2.readonly(), t.is_symlink(), m.modified() > std.time.UNIX_EPOCH)
+    }
+    let _ = size_of_file("d/b")
+    let _ = std.fs.remove_dir(dir.as_path())
+    let _ = std.env.set_current_dir(".")
+    unsafe {
+        std.env.set_var("K", "v")
+        std.env.remove_var("K")
+    }
+}

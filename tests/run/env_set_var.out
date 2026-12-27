@@ -1,0 +1,10 @@
+None
+Some("v1")
+Some("日本語 = ok")
+in vars: true
+count: 1
+empty: Some("")
+None false
+panic at <std>/env.tsr:59:5: set_var: invalid environment variable name or value
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

@@ -166,6 +166,85 @@ pub fn current_dir() -> Result[String, IoError] {
     }
 }
 
+// ---- メタデータ・ディレクトリ・複写（§13.9.1） ----
+
+/// ファイルの種類
+@derive(Debug, Clone, Copy, Eq)
+pub struct FileType {
+    kind: u64
+}
+
+impl FileType {
+    pub fn is_file(&self) -> bool { self.kind == 1 }
+    pub fn is_dir(&self) -> bool { self.kind == 2 }
+    /// シンボリックリンク（symlink_metadata のときだけ。metadata はリンクの先を調べる）
+    pub fn is_symlink(&self) -> bool { self.kind == 3 }
+}
+
+/// ファイル・ディレクトリの情報（`metadata` を呼んだ時点のもの）
+@derive(Debug, Clone, Copy, Eq)
+pub struct Metadata {
+    kind: u64
+    len: u64
+    modified_ns: u64
+    readonly: bool
+}
+
+impl Metadata {
+    pub fn file_type(&self) -> FileType { FileType { kind: self.kind } }
+    pub fn is_file(&self) -> bool { self.kind == 1 }
+    pub fn is_dir(&self) -> bool { self.kind == 2 }
+    pub fn is_symlink(&self) -> bool { self.kind == 3 }
+    /// 大きさ（バイト数）
+    pub fn len(&self) -> u64 { self.len }
+    /// 最後に内容を変えた時刻
+    pub fn modified(&self) -> std.time.SystemTime { std.time.SystemTime.UNIX_EPOCH + std.time.Duration.from_nanos(self.modified_ns) }
+    /// 書込みが禁じられているか（Unix では書込みの許可の bit がどれも立っていない）
+    pub fn readonly(&self) -> bool { self.readonly }
+}
+
+fn path_meta(path: &str, follow: bool) -> Result[Metadata, IoError] {
+    let mut out = [0u64; 4]
+    let r = unsafe { std.sys.tsr_path_meta(path.as_ptr(), path.len(), if follow { 1 } else { 0 }, out.as_mut_ptr()) }
+    if r != 0 { return Err(IoError { path: String.from(path) }) }
+    Ok(Metadata { kind: out[0], len: out[1], modified_ns: out[2], readonly: out[3] != 0 })
+}
+
+/// パスの情報。シンボリックリンクはたどった先を調べる
+pub fn metadata[P: AsRef[Path]](path: P) -> Result[Metadata, IoError] {
+    path_meta(path.as_ref().as_str(), true)
+}
+
+/// パスの情報。シンボリックリンクはたどらず、リンクそのものを調べる
+pub fn symlink_metadata[P: AsRef[Path]](path: P) -> Result[Metadata, IoError] {
+    path_meta(path.as_ref().as_str(), false)
+}
+
+/// ディレクトリを1つ作る（親がなければ、またはすでにあれば誤り。途中も作るには create_dir_all）
+pub fn create_dir[P: AsRef[Path]](path: P) -> Result[(), IoError] {
+    let path = path.as_ref().as_str()
+    let r = unsafe { std.sys.tsr_create_dir(path.as_ptr(), path.len()) }
+    if r != 0 { return Err(IoError { path: String.from(path) }) }
+    Ok(())
+}
+
+/// 空のディレクトリを消す（中身があれば誤り。中身ごと消すには remove_dir_all）
+pub fn remove_dir[P: AsRef[Path]](path: P) -> Result[(), IoError] {
+    let path = path.as_ref().as_str()
+    let r = unsafe { std.sys.tsr_remove_dir(path.as_ptr(), path.len()) }
+    if r != 0 { return Err(IoError { path: String.from(path) }) }
+    Ok(())
+}
+
+/// ファイルの内容（と許可）を写し、写したバイト数を返す。写す先はあれば上書きする
+pub fn copy[P: AsRef[Path], Q: AsRef[Path]](from: P, to: Q) -> Result[u64, IoError] {
+    let from = from.as_ref().as_str()
+    let to = to.as_ref().as_str()
+    let n = unsafe { std.sys.tsr_copy_file(from.as_ptr(), from.len(), to.as_ptr(), to.len()) }
+    if n < 0 { return Err(IoError { path: String.from(from) }) }
+    Ok(n as u64)
+}
+
 /// 開いたファイル。位置を指定して読み書きする（大きなファイルを全体を読まずに扱う）
 pub struct File {
     fd: i32

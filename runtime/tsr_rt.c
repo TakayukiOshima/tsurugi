@@ -352,6 +352,90 @@ int32_t tsr_remove_file(const uint8_t *path, size_t path_len) {
     return unlink(p) == 0 ? 0 : -1;
 }
 
+/* メタデータ（§13.9.1）：out[0]=種類（1 ファイル・2 ディレクトリ・3 シンボリックリンク・4 その他）、out[1]=大きさ、
+ * out[2]=更新時刻（UNIX 時刻のナノ秒）、out[3]=読み取り専用なら 1。follow が 0 ならリンクをたどらない */
+int32_t tsr_path_meta(const uint8_t *path, size_t path_len, int32_t follow, uint64_t *out) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return -1;
+    struct stat st;
+    if ((follow ? stat(p, &st) : lstat(p, &st)) != 0) return -1;
+    out[0] = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 : 4;
+    out[1] = (uint64_t)st.st_size;
+    int64_t ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+    out[2] = ns < 0 ? 0 : (uint64_t)ns;
+    out[3] = (st.st_mode & 0222) == 0;
+    return 0;
+}
+
+int32_t tsr_create_dir(const uint8_t *path, size_t path_len) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return -1;
+    return mkdir(p, 0777) == 0 ? 0 : -1;
+}
+
+/* 空のディレクトリだけを消す */
+int32_t tsr_remove_dir(const uint8_t *path, size_t path_len) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return -1;
+    return rmdir(p) == 0 ? 0 : -1;
+}
+
+/* 内容と許可の bit を写す。写したバイト数（失敗なら -1） */
+int64_t tsr_copy_file(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
+    char a[4096], b[4096];
+    if (path_cstr(a, sizeof a, from, from_len) || path_cstr(b, sizeof b, to, to_len)) return -1;
+    int in = open(a, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return -1;
+    struct stat st;
+    if (fstat(in, &st) != 0 || S_ISDIR(st.st_mode)) { close(in); return -1; }
+    int out = open(b, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 07777);
+    if (out < 0) { close(in); return -1; }
+    char buf[65536];
+    int64_t total = 0;
+    for (;;) {
+        ssize_t n = read(in, buf, sizeof buf);
+        if (n == 0) break;
+        if (n < 0) { if (errno == EINTR) continue; total = -1; break; }
+        char *q = buf;
+        while (n > 0) {
+            ssize_t w = write(out, q, (size_t)n);
+            if (w < 0) { if (errno == EINTR) continue; total = -1; break; }
+            q += w; n -= w; total += w;
+        }
+        if (total < 0) break;
+    }
+    if (total >= 0) fchmod(out, st.st_mode & 07777);
+    close(in);
+    if (close(out) != 0) total = -1;
+    return total;
+}
+
+int32_t tsr_chdir(const uint8_t *path, size_t path_len) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return -1;
+    return chdir(p) == 0 ? 0 : -1;
+}
+
+/* 環境変数の設定・削除（std.env.set_var・remove_var は unsafe：他のスレッドが同時に読み書きしないこと） */
+int32_t tsr_setenv(const uint8_t *name, size_t name_len, const uint8_t *val, size_t val_len) {
+    char *k = malloc(name_len + 1), *v = malloc(val_len + 1);
+    if (!k || !v) { free(k); free(v); return -1; }
+    memcpy(k, name, name_len); k[name_len] = 0;
+    memcpy(v, val, val_len); v[val_len] = 0;
+    int r = setenv(k, v, 1);
+    free(k); free(v);
+    return r == 0 ? 0 : -1;
+}
+
+int32_t tsr_unsetenv(const uint8_t *name, size_t name_len) {
+    char *k = malloc(name_len + 1);
+    if (!k) return -1;
+    memcpy(k, name, name_len); k[name_len] = 0;
+    int r = unsetenv(k);
+    free(k);
+    return r == 0 ? 0 : -1;
+}
+
 int32_t tsr_rename_file(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
     char a[4096], b[4096];
     if (path_cstr(a, sizeof a, from, from_len) || path_cstr(b, sizeof b, to, to_len)) return -1;

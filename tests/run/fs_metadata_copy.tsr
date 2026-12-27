@@ -1,0 +1,57 @@
+// backends: native
+// §13.9.4：std.fs.metadata・symlink_metadata・create_dir・remove_dir・copy と std.env.set_current_dir、子プロセスに見える set_var
+use std.fs
+use std.env
+use std.process.Command
+fn main() {
+    let dir = "fs_metadata_tmp.d"
+    let _ = fs.remove_dir_all(dir)
+    fs.create_dir(dir).unwrap()
+    println("create twice: {}", fs.create_dir(dir).is_err())
+    println("nested without parent: {}", fs.create_dir("fs_metadata_tmp.d/a/b").is_err())
+    fs.write("fs_metadata_tmp.d/x.txt", "hello").unwrap()
+    let m = fs.metadata("fs_metadata_tmp.d/x.txt").unwrap()
+    println("file {} dir {} symlink {} len {} ro {}", m.is_file(), m.is_dir(), m.is_symlink(), m.len(), m.readonly())
+    let age = m.modified().elapsed().unwrap_or(std.time.Duration.ZERO)
+    println("modified recently: {}", age.as_secs() < 3600)
+    let d = fs.metadata(dir).unwrap()
+    println("dir {} type.is_dir {} type.is_file {}", d.is_dir(), d.file_type().is_dir(), d.file_type().is_file())
+    println("missing: {}", fs.metadata("fs_metadata_tmp.d/none").is_err())
+    // コピー
+    println("copy: {:?}", fs.copy("fs_metadata_tmp.d/x.txt", "fs_metadata_tmp.d/y.txt"))
+    println("copied content: {:?}", fs.read_to_string("fs_metadata_tmp.d/y.txt"))
+    fs.write("fs_metadata_tmp.d/y.txt", "overwritten later").unwrap()
+    println("copy over: {:?} {:?}", fs.copy("fs_metadata_tmp.d/x.txt", "fs_metadata_tmp.d/y.txt"), fs.read_to_string("fs_metadata_tmp.d/y.txt"))
+    println("copy missing: {}", fs.copy("fs_metadata_tmp.d/none", "fs_metadata_tmp.d/z").is_err())
+    println("copy a dir: {}", fs.copy(dir, "fs_metadata_tmp.d/z").is_err())
+    // シンボリックリンク：metadata はたどり、symlink_metadata はたどらない
+    let st = Command.new("ln").arg("-s").arg("x.txt").arg("fs_metadata_tmp.d/link").output().unwrap()
+    println("ln ok: {}", st.status == 0)
+    let a = fs.metadata("fs_metadata_tmp.d/link").unwrap()
+    let b = fs.symlink_metadata("fs_metadata_tmp.d/link").unwrap()
+    println("follow: file {} symlink {} len {}", a.is_file(), a.is_symlink(), a.len())
+    println("no follow: file {} symlink {} type.is_symlink {}", b.is_file(), b.is_symlink(), b.file_type().is_symlink())
+    fs.remove_file("fs_metadata_tmp.d/link").unwrap()
+    // 空のディレクトリだけを消す
+    println("remove non-empty: {}", fs.remove_dir(dir).is_err())
+    fs.create_dir("fs_metadata_tmp.d/sub").unwrap()
+    println("remove empty: {:?} {}", fs.remove_dir("fs_metadata_tmp.d/sub"), fs.exists("fs_metadata_tmp.d/sub"))
+    println("remove missing: {}", fs.remove_dir("fs_metadata_tmp.d/sub").is_err())
+    // 作業ディレクトリ
+    let before = env.current_dir().unwrap()
+    env.set_current_dir(dir).unwrap()
+    println("cwd ends with dir: {}", env.current_dir().unwrap().ends_with("fs_metadata_tmp.d"))
+    println("relative read: {:?}", fs.read_to_string("y.txt"))
+    println("chdir missing: {}", env.set_current_dir("nowhere").is_err())
+    println("chdir to a file: {}", env.set_current_dir("x.txt").is_err())
+    env.set_current_dir(before.as_str()).unwrap()
+    fs.remove_dir_all(dir).unwrap()
+    println("gone: {}", !fs.exists(dir))
+    // set_var は以後に起動する子プロセスにも見える
+    unsafe { env.set_var("TSR_FS_CHILD", "from parent") }
+    let out = Command.new("sh").arg("-c").arg("echo $TSR_FS_CHILD").output().unwrap()
+    print("child: {}", String.from_utf8_lossy(out.stdout.as_slice()))
+    unsafe { env.remove_var("TSR_FS_CHILD") }
+    let out = Command.new("sh").arg("-c").arg("echo [$TSR_FS_CHILD]").output().unwrap()
+    print("child after remove: {}", String.from_utf8_lossy(out.stdout.as_slice()))
+}
