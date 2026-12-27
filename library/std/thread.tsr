@@ -43,6 +43,8 @@ fn thread_main[F: FnOnce() -> T, T](arg: *mut u8) {
     let slot = start.slot
     let f = start.f
     let v = f()
+    // スレッドごとの値を、join から戻り値が見える前に後始末する（§7.12.10）
+    run_locals_now()
     unsafe {
         // SAFETY: slot は参照数を持っているので有効。value を書くのはこのスレッドだけで、
         // join はこのスレッドの終了後に読む
@@ -257,4 +259,143 @@ impl[T] Drop for ScopedJoinHandle[T] {
         // SAFETY: slot は参照数を持っているので有効
         unsafe { release_slot(self.slot) }
     }
+}
+
+// ---- スレッドごとの値（§7.12.10） ----
+
+/// スレッドごとに別の値を持つ大域変数。`static` で宣言し、`with` で今のスレッドの値を借りる。
+///
+/// ```
+/// static COUNT: LocalKey[Cell[u32]] = LocalKey.new(|| Cell.new(0))
+/// COUNT.with(|c| c.set(c.get() + 1))
+/// ```
+///
+/// 値は各スレッドで最初に使うときに `init` で作り、スレッドが終わるとき（`std.thread` で作ったスレッドは f が戻った後、
+/// 最初のスレッドは main が戻った後）に、作った順と逆の順に drop する。値を借りられるのは `with` に渡した関数の中だけで、
+/// 参照をその外へ持ち出すことはできない。T は Send でも Share でもなくてよい（ほかのスレッドから見えないため）
+pub struct LocalKey[T: 'static] {
+    init: fn() -> T
+}
+
+/// 後始末の最中・後のスレッドで、まだ値のない LocalKey を使おうとした（`try_with` の誤り）
+@derive(Debug, Clone, Copy, Eq)
+pub struct AccessError {}
+
+impl std.fmt.Display for AccessError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.write_str("cannot access a thread-local value during or after destruction")
+    }
+}
+
+/// スレッドの値の表。スレッドごとに1つで、ランタイムのスレッドごとのポインタが指す
+struct LocalTable {
+    /// (キー（LocalKey の番地）, 値（Box[T] を into_raw したもの）, 値を drop する関数)。作った順
+    entries: Vec[(usize, *mut u8, fn(*mut u8))]
+    /// 作っている最中のキー（init の中で同じキーを使うとパニックする）
+    initializing: Vec[usize]
+    /// 後始末を始めた
+    destroying: bool
+}
+
+fn drop_local[T](p: *mut u8) {
+    // SAFETY: p は LocalKey[T] の値を Box.into_raw したもので、表から外した後に1回だけ呼ぶ
+    unsafe { std.mem.drop(Box.from_raw(p as *mut T)) }
+}
+
+/// 今のスレッドの表（なければ作ってランタイムに登録する）
+fn local_table() -> *mut LocalTable {
+    // SAFETY: ランタイムのスレッドごとのポインタは、このスレッドの表か null
+    let p = unsafe { std.sys.tsr_tls_get() } as *mut LocalTable
+    if !p.is_null() { return p }
+    let t = Box.into_raw(Box.new(LocalTable { entries: Vec.new(), initializing: Vec.new(), destroying: false }))
+    let d: fn(*mut u8) = run_locals
+    // SAFETY: d は *mut u8 を1つ受け取る関数。ランタイムは最初のスレッドの終わりに d(t) を呼ぶ
+    unsafe { std.sys.tsr_tls_set(t as *mut u8, std.intrinsics.transmute[fn(*mut u8), *const u8](d)) }
+    t
+}
+
+/// 表の値を、作った順と逆に drop して表を解放する。drop の中で、まだ drop していない値は使える
+fn run_locals(p: *mut u8) {
+    let t = p as *mut LocalTable
+    // SAFETY: t はこのスレッドの表。要素を取り出してから drop するので、drop の中で表を触ってもよい
+    unsafe {
+        (*t).destroying = true
+        loop {
+            let e = match (*t).entries.pop() { Some(e) => e, None => break }
+            let d = e.2
+            d(e.1)
+        }
+        std.sys.tsr_tls_set(0 as *mut u8, 0 as *const u8)
+        std.mem.drop(Box.from_raw(t))
+    }
+}
+
+/// 今のスレッドに表があれば後始末する（std.thread の入口から呼ぶ）
+fn run_locals_now() {
+    // SAFETY: 同上
+    let p = unsafe { std.sys.tsr_tls_get() }
+    if !p.is_null() { run_locals(p) }
+}
+
+impl[T: 'static] LocalKey[T] {
+    /// init は各スレッドで最初に使うときに1回呼ぶ（捕捉のないクロージャも渡せる）
+    pub fn new(init: fn() -> T) -> LocalKey[T] { LocalKey { init: init } }
+
+    /// 今のスレッドの値への参照を f に渡し、f の結果を返す。後始末の最中・後で値がなければパニックする
+    @track_caller
+    pub fn with[R, F: FnOnce(&T) -> R](&'static self, f: F) -> R {
+        match self.try_with(f) {
+            Ok(r) => r,
+            Err(_) => panic("cannot access a thread-local value during or after destruction")
+        }
+    }
+
+    /// with と同じだが、後始末の最中・後で値がなければ Err(AccessError)（f は呼ばない）
+    @track_caller
+    pub fn try_with[R, F: FnOnce(&T) -> R](&'static self, f: F) -> Result[R, AccessError] {
+        let key = self as *const LocalKey[T] as usize
+        let t = local_table()
+        let mut v = 0 as *mut u8
+        // SAFETY: t はこのスレッドの表で、ほかのスレッドは触らない。値は Box の中にあり、表の Vec が伸びても動かない。
+        // 値は後始末まで解放しないので、f の間は有効
+        unsafe {
+            for e in (*t).entries.iter() { if e.0 == key { v = e.1; break } }
+            if v.is_null() {
+                if (*t).destroying { return Err(AccessError {}) }
+                if (*t).initializing.contains(&key) { panic("a thread-local value was used during its own initialization") }
+                (*t).initializing.push(key)
+                let init = self.init
+                let x = init()
+                (*t).initializing.retain(|k| *k != key)
+                v = Box.into_raw(Box.new(x)) as *mut u8
+                (*t).entries.push((key, v, drop_local[T]))
+            }
+            Ok(f(&*(v as *const T)))
+        }
+    }
+}
+
+impl[T: Copy + 'static] LocalKey[std.cell.Cell[T]] {
+    /// 今のスレッドの値を写して返す
+    pub fn get(&'static self) -> T { self.with(|c| c.get()) }
+    /// 今のスレッドの値を v にする
+    pub fn set(&'static self, v: T) { self.with(|c| c.set(v)) }
+    /// 今のスレッドの値を v にして、前の値を返す
+    pub fn replace(&'static self, v: T) -> T { self.with(|c| c.replace(v)) }
+}
+
+impl[T: 'static] LocalKey[std.cell.RefCell[T]] {
+    /// 今のスレッドの値を共有で借りて f に渡す（可変で借りられていればパニック）
+    pub fn with_borrow[R, F: FnOnce(&T) -> R](&'static self, f: F) -> R { self.with(|c| f(&*c.borrow())) }
+    /// 今のスレッドの値を可変で借りて f に渡す（借りられていればパニック）
+    pub fn with_borrow_mut[R, F: FnOnce(&mut T) -> R](&'static self, f: F) -> R { self.with(|c| f(&mut *c.borrow_mut())) }
+    /// 今のスレッドの値を v にする
+    pub fn set(&'static self, v: T) { self.with(|c| { let _ = c.replace(v) }) }
+    /// 今のスレッドの値を v にして、前の値を返す
+    pub fn replace(&'static self, v: T) -> T { self.with(|c| c.replace(v)) }
+}
+
+impl[T: Default + 'static] LocalKey[std.cell.RefCell[T]] {
+    /// 今のスレッドの値を既定の値にして、前の値を返す
+    pub fn take(&'static self) -> T { self.with(|c| c.replace(Default.default())) }
 }

@@ -1,0 +1,7 @@
+// expect: error E3003
+// §7.12.11：with は &'static self を取るので、局所変数の LocalKey には使えない（static で宣言する）
+use std.thread.LocalKey
+fn main() {
+    let k: LocalKey[u32] = LocalKey.new(|| 1)
+    k.with(|v| println("{}", v))
+}

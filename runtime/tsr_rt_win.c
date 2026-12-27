@@ -62,6 +62,19 @@ static char *narrow(const wchar_t *w, size_t *out_len) {
 
 /* ---------- 起動 ---------- */
 
+/* スレッドごとの値（std.thread.LocalKey、§7.12.10）：スレッドごとにポインタ1つと、その後始末の関数を持つ。
+ * 中身（値の表）は std が作る。std.thread で作ったスレッドでは std が自分で後始末し、
+ * 最初のスレッドでは main が戻った後にランタイムが後始末の関数を呼ぶ（process.exit では呼ばない） */
+static _Thread_local void *g_tls_ptr;
+static _Thread_local void (*g_tls_dtor)(void *);
+void *tsr_tls_get(void) { return g_tls_ptr; }
+void tsr_tls_set(void *p, const void *dtor) { g_tls_ptr = p; g_tls_dtor = (void (*)(void *))dtor; }
+static void tls_run_main_dtor(void) {
+    void *p = g_tls_ptr;
+    void (*d)(void *) = g_tls_dtor;
+    if (p && d) d(p);
+}
+
 int main(void) {
     int n = 0;
     wchar_t **wa = CommandLineToArgvW(GetCommandLineW(), &n);
@@ -74,7 +87,9 @@ int main(void) {
     if (wa) LocalFree(wa);
     /* 標準出力が端末なら UTF-8 で表示させる（パイプ・ファイルにはバイトをそのまま書く） */
     SetConsoleOutputCP(CP_UTF8);
-    return (int)tsr_main();
+    int r = (int)tsr_main();
+    tls_run_main_dtor();
+    return r;
 }
 
 /* ---------- 標準入力（std.io。tsr_rt.c と同じ約束） ---------- */

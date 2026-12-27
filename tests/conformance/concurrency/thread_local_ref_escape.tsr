@@ -1,0 +1,9 @@
+// expect: error E3024
+// §7.12.11・§8.12.1：with の関数の引数の参照は、with の外へ持ち出せない
+use std.cell.Cell
+use std.thread.LocalKey
+static K: LocalKey[Cell[u32]] = LocalKey.new(|| Cell.new(0))
+fn main() {
+    let r: &Cell[u32] = K.with(|c| c)
+    println("{}", r.get())
+}

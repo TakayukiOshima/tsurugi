@@ -42,10 +42,25 @@ static char **g_argv;
 static _Thread_local int g_panicking;
 static const void *g_hook;
 
+/* スレッドごとの値（std.thread.LocalKey、§7.12.10）：スレッドごとにポインタ1つと、その後始末の関数を持つ。
+ * 中身（値の表）は std が作る。std.thread で作ったスレッドでは std が自分で後始末し、
+ * 最初のスレッドでは main が戻った後にランタイムが後始末の関数を呼ぶ（process.exit では呼ばない） */
+static _Thread_local void *g_tls_ptr;
+static _Thread_local void (*g_tls_dtor)(void *);
+void *tsr_tls_get(void) { return g_tls_ptr; }
+void tsr_tls_set(void *p, const void *dtor) { g_tls_ptr = p; g_tls_dtor = (void (*)(void *))dtor; }
+static void tls_run_main_dtor(void) {
+    void *p = g_tls_ptr;
+    void (*d)(void *) = g_tls_dtor;
+    if (p && d) d(p);
+}
+
 int main(int argc, char **argv) {
     g_argc = argc;
     g_argv = argv;
-    return (int)tsr_main();
+    int r = (int)tsr_main();
+    tls_run_main_dtor();
+    return r;
 }
 
 void tsr_write(int32_t fd, const uint8_t *p, size_t len) {

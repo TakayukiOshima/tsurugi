@@ -1,0 +1,4 @@
+// §7.12.11：init の中で同じ LocalKey を使うとパニックする
+use std.thread.LocalKey
+static A: LocalKey[u32] = LocalKey.new(|| A.with(|v| *v + 1))
+fn main() { println("{}", A.with(|v| *v)) }

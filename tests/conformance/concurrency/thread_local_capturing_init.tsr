@@ -1,0 +1,7 @@
+// expect: error E2054
+// §7.12.11：init は関数ポインタなので、局所変数を捕捉するクロージャは渡せない
+use std.thread.LocalKey
+fn main() {
+    let n = 5u32
+    let k: LocalKey[u32] = LocalKey.new(|| n)
+}

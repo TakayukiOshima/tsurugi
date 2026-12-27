@@ -1,0 +1,4 @@
+in drop
+panic at thread_local_destroyed_panic.tsr:5:60: cannot access a thread-local value during or after destruction
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

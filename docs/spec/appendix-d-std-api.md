@@ -5711,6 +5711,44 @@ pub fn scope['env, T, F: FnOnce(&'env Scope['env]) -> T](f: F) -> T
 
 - `fn drop(&mut self)`
 
+```tsurugi
+pub struct LocalKey[T: 'static]
+```
+スレッドごとに別の値を持つ大域変数。`static` で宣言し、`with` で今のスレッドの値を借りる。  ``` static COUNT: LocalKey[Cell[u32]] = LocalKey.new(|| Cell.new(0)) COUNT.with(|c| c.set(c.get() + 1)) ```  値は各スレッドで最初に使うときに `init` で作り、スレッドが終わるとき（`std.thread` で作ったスレッドは f が戻った後、 最初のスレッドは main が戻った後）に、作った順と逆の順に drop する。値を借りられるのは `with` に渡した関数の中だけで、 参照をその外へ持ち出すことはできない。T は Send でも Share でもなくてよい（ほかのスレッドから見えないため）
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct AccessError
+```
+後始末の最中・後のスレッドで、まだ値のない LocalKey を使おうとした（`try_with` の誤り）
+
+**`impl std.fmt.Display for AccessError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: 'static] LocalKey[T]`**
+
+- `pub fn new(init: fn() -> T) -> LocalKey[T]` — init は各スレッドで最初に使うときに1回呼ぶ（捕捉のないクロージャも渡せる）
+- `@track_caller pub fn with[R, F: FnOnce(&T) -> R](&'static self, f: F) -> R` — 今のスレッドの値への参照を f に渡し、f の結果を返す。後始末の最中・後で値がなければパニックする
+- `@track_caller pub fn try_with[R, F: FnOnce(&T) -> R](&'static self, f: F) -> Result[R, AccessError]` — with と同じだが、後始末の最中・後で値がなければ Err(AccessError)（f は呼ばない）
+
+**`impl[T: Copy + 'static] LocalKey[std.cell.Cell[T]]`**
+
+- `pub fn get(&'static self) -> T` — 今のスレッドの値を写して返す
+- `pub fn set(&'static self, v: T)` — 今のスレッドの値を v にする
+- `pub fn replace(&'static self, v: T) -> T` — 今のスレッドの値を v にして、前の値を返す
+
+**`impl[T: 'static] LocalKey[std.cell.RefCell[T]]`**
+
+- `pub fn with_borrow[R, F: FnOnce(&T) -> R](&'static self, f: F) -> R` — 今のスレッドの値を共有で借りて f に渡す（可変で借りられていればパニック）
+- `pub fn with_borrow_mut[R, F: FnOnce(&mut T) -> R](&'static self, f: F) -> R` — 今のスレッドの値を可変で借りて f に渡す（借りられていればパニック）
+- `pub fn set(&'static self, v: T)` — 今のスレッドの値を v にする
+- `pub fn replace(&'static self, v: T) -> T` — 今のスレッドの値を v にして、前の値を返す
+
+**`impl[T: Default + 'static] LocalKey[std.cell.RefCell[T]]`**
+
+- `pub fn take(&'static self) -> T` — 今のスレッドの値を既定の値にして、前の値を返す
+
 ## `std.sync`
 
 スレッド間の共有と同期（§7.12）  - `Arc[T]`：スレッド間で共有できる参照カウント（参照数をアトミックに数える `Rc`）。`Weak[T]` はその弱参照 - `Mutex[T]`：中身への排他的なアクセスを与えるロック。`lock()` が返す `MutexGuard` が生きている間だけ中身に触れられる - `Condvar`：条件が成り立つまで Mutex を手放して待つ - `RwLock[T]`：複数の読み手か1つの書き手に中身へのアクセスを与えるロック - `channel()`：複数の送り手から1つの受け手へ値を送る通路（`Sender`・`Receiver`）。`sync_channel(n)` は容量に上限のある通路（`SyncSender`）

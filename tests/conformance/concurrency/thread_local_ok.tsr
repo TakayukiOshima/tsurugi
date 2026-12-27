@@ -1,0 +1,19 @@
+// expect: ok
+// §7.12.11：LocalKey の T は Send でも Share でもなくてよい（Rc・Cell）。init には関数も捕捉のないクロージャも渡せる
+use std.cell.{Cell, RefCell}
+use std.rc.Rc
+use std.thread.LocalKey
+fn make_rc() -> Rc[String] { Rc.new(String.from("shared within one thread")) }
+static NAME: LocalKey[Rc[String]] = LocalKey.new(make_rc)
+static DEPTH: LocalKey[Cell[u32]] = LocalKey.new(|| Cell.new(0))
+static STACK: LocalKey[RefCell[Vec[u32]]] = LocalKey.new(|| RefCell.new(Vec.new()))
+fn main() {
+    let n: Rc[String] = NAME.with(|r| r.clone())
+    let len: usize = NAME.with(|r| r.len())
+    DEPTH.set(DEPTH.get() + 1)
+    STACK.with_borrow_mut(|v| v.push(DEPTH.get()))
+    let top: Option[u32] = STACK.with_borrow(|v| v.last().copied())
+    let r: Result[u32, std.thread.AccessError] = DEPTH.try_with(|c| c.get())
+    let h = std.thread.spawn(|| DEPTH.get())
+    println("{} {} {:?} {:?} {}", n, len, top, r, h.join())
+}

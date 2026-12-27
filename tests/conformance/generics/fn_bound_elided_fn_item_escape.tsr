@@ -1,0 +1,11 @@
+// expect: error E3024
+// §8.12.1：引数の参照を返す関数も、FnOnce(&u32) -> R には渡せない
+fn call[R, F: FnOnce(&u32) -> R](f: F) -> R {
+    let x = 5u32
+    f(&x)
+}
+fn id(v: &u32) -> &u32 { v }
+fn main() {
+    let r = call(id)
+    println("{}", r)
+}

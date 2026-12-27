@@ -1,0 +1,20 @@
+// §7.12.11：std.thread.LocalKey（スレッドごとの値）。with・Cell と RefCell の get・set・replace・take・with_borrow・with_borrow_mut
+use std.cell.{Cell, RefCell}
+use std.thread.LocalKey
+static COUNT: LocalKey[Cell[u32]] = LocalKey.new(|| Cell.new(0))
+static NAMES: LocalKey[RefCell[Vec[String]]] = LocalKey.new(|| RefCell.new(Vec.new()))
+fn bump() -> u32 { COUNT.with(|c| { c.set(c.get() + 1); c.get() }) }
+fn main() {
+    bump(); bump()
+    println("main: {}", bump())
+    NAMES.with_borrow_mut(|v| v.push(String.from("main")))
+    let h = std.thread.spawn(|| {
+        bump()
+        NAMES.with_borrow_mut(|v| v.push(String.from("child")))
+        (bump(), NAMES.with_borrow(|v| v.clone()))
+    })
+    println("child: {:?}", h.join())
+    println("main again: {} {:?}", COUNT.get(), NAMES.take())
+    COUNT.set(10)
+    println("{} {}", COUNT.replace(20), COUNT.get())
+}

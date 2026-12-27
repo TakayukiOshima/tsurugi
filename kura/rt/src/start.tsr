@@ -46,5 +46,6 @@ extern "C" fn _start(info: u64) -> ! {
     }
     // SAFETY: tsr_main はコンパイラが main から作る入口
     let code = unsafe { tsr_main() }
+    kura_rt.thread.run_main_tls_dtor()
     kura_rt.sys.exit_code(code)
 }

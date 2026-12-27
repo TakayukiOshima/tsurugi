@@ -1010,8 +1010,17 @@ impl Tcx {
                 }
             });
         }
-        // `Fn(&str) -> usize` の中の省略した参照は、関数ポインタ型と同じく消去する
+        // `Fn(&str) -> usize` の引数の中の省略した参照は、呼出しごとに選ばれる高階のライフタイムにする（§8.12.1。
+        // 1つずつ別のもの）。戻り値の中の省略した参照は消去する（どの引数から作られてもよいとみなす）
         let is_fn_sugar = path.segments.last().map(|s| matches!(s.ident.name.as_str(), "Fn" | "FnMut" | "FnOnce")).unwrap_or(false);
+        if is_fn_sugar {
+            if let Some(args) = &mut path.segments.last_mut().unwrap().args {
+                if let Some(ast::GenericArg::Type(t)) = args.first_mut() {
+                    let mut k = 1000u32;
+                    late_fill(t, &mut k);
+                }
+            }
+        }
         let mut erased = Elided::Erased;
         let elided: &mut Elided = if is_fn_sugar { &mut erased } else { elided };
         let Some(tr) = self.lower_trait_path(scope, &path, self_ty, elided, holes) else { return vec![] };
@@ -2771,5 +2780,32 @@ pub fn fold_predicate(f: &mut dyn TyFolder, p: &Predicate) -> Predicate {
         Predicate::Projection(tr, a, t) => Predicate::Projection(TraitRef { def: tr.def, substs: f.fold_substs(&tr.substs) }, *a, f.fold_ty(t)),
         Predicate::Outlives(a, b) => Predicate::Outlives(f.fold_region(*a), f.fold_region(*b)),
         Predicate::TypeOutlives(t, r) => Predicate::TypeOutlives(f.fold_ty(t), f.fold_region(*r)),
+    }
+}
+
+/// Fn の糖衣構文の引数の中の省略した参照に、高階のライフタイム（`^k`、1つずつ別の番号）を付ける。
+/// 関数ポインタ型・入れ子の Fn 系・dyn の中はそれぞれの規則に任せる
+fn late_fill(t: &mut ast::Type, k: &mut u32) {
+    match &mut t.kind {
+        ast::TypeKind::Ref { lifetime, inner, .. } => {
+            if lifetime.is_none() {
+                *lifetime = Some(ast::Ident { name: format!("^{}", *k), span: t.span });
+                *k += 1;
+            }
+            late_fill(inner, k);
+        }
+        ast::TypeKind::Path(p) if !p.segments.last().map_or(false, |s| matches!(s.ident.name.as_str(), "Fn" | "FnMut" | "FnOnce")) => {
+            for s in p.segments.iter_mut() {
+                for g in s.args.iter_mut().flatten() {
+                    if let ast::GenericArg::Type(t) = g {
+                        late_fill(t, k);
+                    }
+                }
+            }
+        }
+        ast::TypeKind::Array { elem, .. } => late_fill(elem, k),
+        ast::TypeKind::Slice(e) => late_fill(e, k),
+        ast::TypeKind::Tuple(ts) => ts.iter_mut().for_each(|t| late_fill(t, k)),
+        _ => {}
     }
 }

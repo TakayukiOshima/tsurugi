@@ -532,6 +532,30 @@ fn main() {
 }
 ```
 
+**条項 7.12.11（スレッドごとの値）**：`std.thread.LocalKey[T]` はスレッドごとに別の値を持つ大域変数で、`static K: LocalKey[T] = LocalKey.new(init)` と宣言する（`init: fn() -> T`。関数か、捕捉のないクロージャ。捕捉するクロージャは E2054）。
+
+1. `K.with(f)` は今のスレッドの値への共有参照を `f: FnOnce(&T) -> R` に渡し、`f` の結果を返す。値は各スレッドで最初に使うときに `init()` で作る。`with` は `&'static self` を取るので、局所変数の `LocalKey` には使えない（E3003）。
+2. 参照は `f` の中でしか使えない：`f` の引数の生存期間は高階で（§8.12.1）、`K.with(|c| c)` のように参照を戻り値として持ち出すと E3024。値を変えるには `Cell`・`RefCell`（§7.11.5）で包む。
+3. `T` は `Send`・`Share` でなくてよい（値はそのスレッドからしか見えない）。`LocalKey` 自身は関数ポインタしか持たないので `Share` で、`static` に置ける（§7.12.8）。取り出した `Rc` などをほかのスレッドへ送れないことは、ふつうどおり `Send` で検査する（E2020）。
+4. 便利なメソッド：`LocalKey[Cell[T]]`（`T: Copy`）は `get`・`set`・`replace`、`LocalKey[RefCell[T]]` は `with_borrow`・`with_borrow_mut`・`set`・`replace`・`take`（`T: Default`）を持つ。
+5. 後始末：スレッドが終わるとき、そのスレッドで作った値を、作った順と逆の順に drop する。`std.thread.spawn`・`scope` のスレッドでは `f` が戻った後、`join` に戻り値が見える前。最初のスレッドでは `main` が戻った後（`std.process.exit` やパニックでは drop しない）。drop の中では、まだ drop していない値は使えるが、drop 済み・まだ作っていない値は使えない。
+6. `K.try_with(f)` は `with` と同じだが、5 の使えない場合に `Err(AccessError)` を返す（`f` は呼ばない）。`with` はその場合パニックする。`init` の中で同じ `K` を使うとパニックする。
+
+```tsurugi
+use std.cell.Cell
+use std.thread.LocalKey
+static CALLS: LocalKey[Cell[u32]] = LocalKey.new(|| Cell.new(0))
+fn count() -> u32 { CALLS.with(|c| { c.set(c.get() + 1); c.get() }) }
+fn main() {
+    count()
+    count()
+    let other = std.thread.spawn(|| count()).join()
+    assert(CALLS.get() == 2 && other == 1)
+}
+```
+
+> **[v1.96 実装]** ランタイムはスレッドごとにポインタ1つと後始末の関数を持ち（`tsr_tls_get`・`tsr_tls_set`。C の `_Thread_local`、Kura はワーカーごとの欄、MIR インタプリタは実行中のスレッドの入れ子ごと）、std がその先に (キー, 値, drop の関数) の表を作る。キーは `static` の番地である。
+
 > **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。同じスレッドが `Barrier` で何回も待ち合わせる処理も同じである（1回だけの待ち合わせは動く）。`OnceLock`・`LazyLock` の初期化の途中で `sleep` などによりほかのスレッドへ切り替わり、そのスレッドが同じ値を待つ場合も同じである。時間切れつきの待機（`wait_timeout`・`recv_timeout`）で起こせるスレッドがなければ、待つ時間だけ単調時計を進めて時間切れにする。コンパイル時実行（§10）ではスレッドを作れない。容量に上限のあるチャネルで、送り手がいっぱいのチャネルを待つ処理もインタプリタではデッドロックとして報告される。
 
 ## 7.13 非同期処理と構造化並行性

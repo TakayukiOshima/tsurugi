@@ -1,0 +1,13 @@
+child uses first
+child uses second
+drop second (LATER Err(AccessError), FIRST true)
+drop first (LATER Err(AccessError), FIRST false)
+joined 5
+scoped uses second
+drop second (LATER Err(AccessError), FIRST false)
+after scope
+main uses first
+main uses first again
+main returns
+drop first (LATER Err(AccessError), FIRST false)
+[exit 0]

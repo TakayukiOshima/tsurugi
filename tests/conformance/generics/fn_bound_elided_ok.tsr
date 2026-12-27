@@ -1,0 +1,16 @@
+// expect: ok
+// §8.12.1：引数から作った値・束縛の外のライフタイムを持つ参照（T = Vec[&str]）・戻り値の省略した参照は返せる
+fn call[R, F: FnOnce(&u32) -> R](f: F) -> R {
+    let x = 5u32
+    f(&x)
+}
+fn pick[T, R, F: FnOnce(&T) -> R](v: &T, f: F) -> R { f(v) }
+fn longest[F: Fn(&str) -> &str](f: F, s: &str) -> usize { f(s).len() }
+fn main() {
+    let a = call(|v| *v + 1)
+    let b = call(|v| v.to_string())
+    let words: Vec[&str] = Vec.from_slice(&["alpha", "beta"])
+    let first: &str = pick(&words, |v| v[0])
+    let n = longest(|s| s.trim(), " x ")
+    println("{} {} {} {}", a, b, first, n)
+}

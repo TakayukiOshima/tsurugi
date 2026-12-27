@@ -1,0 +1,33 @@
+// §7.12.11：スレッドの終わり（spawn・scope・main）に作った順と逆に drop し、後始末の中では drop 済み・未作成の値に try_with が Err
+use std.cell.{Cell, RefCell}
+use std.thread.LocalKey
+struct Noisy { name: String }
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        // 後始末の中：まだ drop していない値は使えるが、drop した値・新しい値は使えない
+        let a = LATER.try_with(|c| c.get())
+        let b = FIRST.try_with(|n| n.name.len())
+        println("drop {} (LATER {:?}, FIRST {:?})", self.name, a, b.is_ok())
+    }
+}
+static FIRST: LocalKey[Noisy] = LocalKey.new(|| Noisy { name: String.from("first") })
+static SECOND: LocalKey[Noisy] = LocalKey.new(|| Noisy { name: String.from("second") })
+static LATER: LocalKey[Cell[u32]] = LocalKey.new(|| Cell.new(7))
+static LOG: LocalKey[RefCell[Vec[u32]]] = LocalKey.new(|| RefCell.new(Vec.new()))
+fn main() {
+    let h = std.thread.spawn(|| {
+        FIRST.with(|n| println("child uses {}", n.name))
+        SECOND.with(|n| println("child uses {}", n.name))
+        LOG.with_borrow_mut(|v| v.push(1))
+        5
+    })
+    println("joined {}", h.join())
+    std.thread.scope(|s| {
+        s.spawn(|| { SECOND.with(|n| println("scoped uses {}", n.name)) })
+    })
+    println("after scope")
+    // 同じスレッドで何度使っても1回だけ作る
+    FIRST.with(|n| println("main uses {}", n.name))
+    FIRST.with(|n| println("main uses {} again", n.name))
+    println("main returns")
+}
