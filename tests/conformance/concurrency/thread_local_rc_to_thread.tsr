@@ -1,0 +1,9 @@
+// expect: error E2020
+// §7.12.11：LocalKey から取り出した Rc は、ほかのスレッドへ送れない
+use std.rc.Rc
+use std.thread.LocalKey
+static K: LocalKey[Rc[u32]] = LocalKey.new(|| Rc.new(1))
+fn main() {
+    let r = K.with(|c| c.clone())
+    std.thread.spawn(move || println("{}", r)).join()
+}

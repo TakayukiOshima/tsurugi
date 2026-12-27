@@ -1,0 +1,10 @@
+// expect: error E3024
+// §8.12.1：Fn 境界の引数の省略した参照は高階で、戻り値の型引数 R はそれを含められない（局所変数への参照が漏れる）
+fn call[R, F: FnOnce(&u32) -> R](f: F) -> R {
+    let x = 5u32
+    f(&x)
+}
+fn main() {
+    let r = call(|v| v)
+    println("{}", r)
+}

@@ -457,6 +457,36 @@ pub fn join(h: u64) -> i32 {
 extern "C" fn tsr_cpu_count() -> u64 { cpu_count() }
 @export
 extern "C" fn tsr_thread_spawn(f: *const u8, arg: *mut u8) -> u64 { spawn(f, arg) }
+
+// スレッドごとの値（std.thread.LocalKey）：最初のスレッド（0）とワーカー（1..）ごとにポインタと後始末の関数を1つずつ持つ。
+// ワーカーは仕事を続けて実行するが、std の入口が仕事の終わりに後始末して空に戻すので、次の仕事には残らない
+static mut TLS_PTR: [17]u64 = [0; 17]
+static mut TLS_DTOR: [17]u64 = [0; 17]
+
+@export
+extern "C" fn tsr_tls_get() -> *mut u8 {
+    let k = sys.current_thread() as usize
+    // SAFETY: 欄 k はスレッド k だけが読み書きする
+    unsafe { if k < 17 { TLS_PTR[k] as *mut u8 } else { 0 as *mut u8 } }
+}
+
+@export
+extern "C" fn tsr_tls_set(p: *mut u8, dtor: *const u8) {
+    let k = sys.current_thread() as usize
+    // SAFETY: 同上
+    unsafe { if k < 17 { TLS_PTR[k] = p as u64; TLS_DTOR[k] = dtor as u64 } }
+}
+
+/// 最初のスレッドの値の後始末（main が戻った後に start.tsr が呼ぶ）
+pub fn run_main_tls_dtor() {
+    // SAFETY: 欄 0 は最初のスレッドだけが使う。後始末の関数は std の fn(*mut u8)
+    unsafe {
+        if TLS_PTR[0] != 0 && TLS_DTOR[0] != 0 {
+            let f = intrinsics.transmute[u64, fn(*mut u8)](TLS_DTOR[0])
+            f(TLS_PTR[0] as *mut u8)
+        }
+    }
+}
 @export
 extern "C" fn tsr_thread_join(h: u64) -> i32 { join(h) }
 @export

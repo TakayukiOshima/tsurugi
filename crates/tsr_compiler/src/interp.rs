@@ -173,6 +173,8 @@ pub struct Interp<'a> {
     /// std.thread で作ったスレッド：(関数ポインタ, 引数)。実行を始めたら None。
     /// インタプリタはスレッドを協調的に動かす：join・待機（futex）・sleep・yield のときに、まだ動いていないスレッドを最後まで実行する
     threads: Vec<Option<(Ptr, Ptr)>>,
+    /// スレッドごとの値（std.thread.LocalKey）の (ポインタ, 後始末の関数)。実行中のスレッドの入れ子に合わせて積む（先頭は最初のスレッド）
+    tls: Vec<(Ptr, Ptr)>,
     /// sleep で進めた単調時計の量（ナノ秒）。インタプリタは実際には待たず、時計だけ進める
     sleep_offset: u128,
     /// vtable（項目の列）。トレイトオブジェクトの vtable へのポインタは VTABLE_BASE + 番号で表す
@@ -231,6 +233,7 @@ impl<'a> Interp<'a> {
             panicking: false,
             fn_ptrs: vec![],
             threads: vec![],
+            tls: vec![(Ptr { alloc: None, off: 0 }, Ptr { alloc: None, off: 0 })],
             sleep_offset: 0,
             vtables: vec![],
             vtable_ids: HashMap::new(),
@@ -388,6 +391,14 @@ impl<'a> Interp<'a> {
         let Some((f, arg)) = self.threads[i].take() else {
             return Ok(());
         };
+        self.tls.push((Ptr { alloc: None, off: 0 }, Ptr { alloc: None, off: 0 }));
+        let r = self.call_fn_ptr(f, arg, span);
+        self.tls.pop();
+        r
+    }
+
+    /// 関数ポインタ f（fn(*mut u8)）を arg で呼ぶ
+    fn call_fn_ptr(&mut self, f: Ptr, arg: Ptr, span: Span) -> R<()> {
         if f.alloc.is_some()
             || f.off < FN_PTR_BASE
             || ((f.off - FN_PTR_BASE) / 16) as usize >= self.fn_ptrs.len()
@@ -1564,6 +1575,13 @@ impl<'a> Interp<'a> {
                 self.threads.push(Some((args[0].ptr(0), args[1].ptr(0))));
                 Bytes::from_u128(self.threads.len() as u128, 8)
             }
+            "tsr_tls_get" => ptr_bytes(self.tls.last().map(|t| t.0).unwrap_or(Ptr { alloc: None, off: 0 })),
+            "tsr_tls_set" => {
+                if let Some(t) = self.tls.last_mut() {
+                    *t = (args[0].ptr(0), args[1].ptr(0));
+                }
+                Bytes::default()
+            }
             "tsr_thread_join" => {
                 let h = args[0].to_u128() as usize;
                 if h == 0 || h > self.threads.len() {
@@ -2028,7 +2046,15 @@ pub fn eval_comptime_block(tcx: &Tcx, owner: DefId, e: u32, substs: &Substs) -> 
 pub fn run_program(tcx: &Tcx, main: &Instance) -> (i32, Option<String>) {
     let lcx = LayoutCx::default();
     let mut it = Interp::new(tcx, &lcx, Mode::Run);
-    match it.call_instance(main, vec![], Span::DUMMY) {
+    // main が戻ったら、最初のスレッドのスレッドごとの値を後始末する（ネイティブのランタイムと同じ）
+    let r = it.call_instance(main, vec![], Span::DUMMY).and_then(|v| {
+        let (p, d) = it.tls[0];
+        if p.alloc.is_some() && (d.alloc.is_some() || d.off != 0) {
+            it.call_fn_ptr(d, p, Span::DUMMY)?;
+        }
+        Ok(v)
+    });
+    match r {
         Ok(_) => (0, None),
         Err(Halt::Exit(c)) => (c, None),
         Err(Halt::Panic(m)) => (101, Some(m)),

@@ -1,0 +1,8 @@
+// expect: error E3024
+// §8.12.1：Fn(&Vec[&str]) の内側の &str も高階なので、v[0] を R として返せない（T で受ければ返せる）
+fn pick[R, F: FnOnce(&Vec[&str]) -> R](v: &Vec[&str], f: F) -> R { f(v) }
+fn main() {
+    let words: Vec[&str] = Vec.from_slice(&["alpha"])
+    let first: &str = pick(&words, |v| v[0])
+    println("{}", first)
+}

@@ -49,6 +49,8 @@ extern "C" {
     pub fn tsr_alloc_failed(size: usize) -> !
     // スレッド（std.thread・std.sync）
     pub fn tsr_thread_spawn(f: *const u8, arg: *mut u8) -> u64
+    pub fn tsr_tls_get() -> *mut u8
+    pub fn tsr_tls_set(p: *mut u8, dtor: *const u8)
     pub fn tsr_thread_join(h: u64) -> i32
     pub fn tsr_futex_wait(addr: *mut u32, expected: u32)
     pub fn tsr_futex_wake(addr: *mut u32, n: u32)

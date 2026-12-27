@@ -1,0 +1,8 @@
+// §7.12.11：後始末の中で、drop 済み・未作成の LocalKey を with で使うとパニックする
+use std.cell.Cell
+use std.thread.LocalKey
+struct D {}
+impl Drop for D { fn drop(&mut self) { println("in drop"); C.with(|c| c.get()); println("unreachable") } }
+static K: LocalKey[D] = LocalKey.new(|| D {})
+static C: LocalKey[Cell[u32]] = LocalKey.new(|| Cell.new(0))
+fn main() { K.with(|_| {}) }

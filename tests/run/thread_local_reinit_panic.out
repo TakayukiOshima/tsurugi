@@ -1,0 +1,3 @@
+panic at thread_local_reinit_panic.tsr:3:43: a thread-local value was used during its own initialization
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

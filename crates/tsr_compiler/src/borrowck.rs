@@ -548,20 +548,16 @@ fn closure_flow(tcx: &Tcx, key: (DefId, u32)) -> Option<Vec<bool>> {
 }
 
 /// 高階のシグネチャ（引数, 戻り値）で、戻り値に流れてよい引数の位置（§8.12.1）。
-/// 戻り値の領域がすべて `for` で束縛したもの（か 'static）のときに限り決まる。決まらなければ None（どの引数も流れてよい）
+/// 引数が流れてよいのは、束縛の外のライフタイム・中身の分からない型（型引数など）を含むか、戻り値の型に現れる
+/// 束縛したライフタイムを含むとき。戻り値の型引数（`F: FnOnce(&T) -> R` の R）は呼出し側が束縛の外で決めるので、
+/// 束縛したライフタイムを含みえない。戻り値に束縛の外のライフタイムがあれば決めない（None：どの引数も流れてよい）
 pub fn late_mask(ins: &[Ty], out: &Ty) -> Option<Vec<bool>> {
-    // `for` で束縛したライフタイムを使うシグネチャに限る。戻り値に型引数・関連型など中身の分からない型があれば決めない
     let has_late = |t: &Ty| {
         let mut v = vec![];
         crate::collect::collect_regions(t, &mut v);
         v.iter().any(|r| matches!(r, Region::Late(_)))
     };
     if !has_late(out) && !ins.iter().any(has_late) {
-        return None;
-    }
-    let mut opaque = false;
-    out.walk(&mut |x| opaque |= matches!(x.kind(), TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) | TyKind::Infer(_) | TyKind::Error));
-    if opaque {
         return None;
     }
     let mut rs = vec![];
@@ -579,7 +575,13 @@ pub fn late_mask(ins: &[Ty], out: &Ty) -> Option<Vec<bool>> {
             .map(|t| {
                 let mut v = vec![];
                 crate::collect::collect_regions(t, &mut v);
-                v.iter().any(|r| matches!(r, Region::Late(i) if late.contains(i)))
+                let mut opaque = false;
+                t.walk(&mut |x| opaque |= matches!(x.kind(), TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) | TyKind::Infer(_) | TyKind::Error));
+                opaque || v.iter().any(|r| match r {
+                    Region::Late(i) => late.contains(i),
+                    Region::Static => false,
+                    _ => true,
+                })
             })
             .collect(),
     )
@@ -1497,7 +1499,10 @@ impl<'a> Checker<'a> {
                     }
                     let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(r))) = (tr.substs.get(1), tr.substs.get(2)) else { continue };
                     let TyKind::Tuple(ins) = a.kind() else { continue };
-                    let Some(m) = late_mask(ins, r) else { continue };
+                    // 引数の型は呼出しの型引数を代入して調べる（`F: FnOnce(&T) -> R` の T が分かれば、引数の中身が分かる）。
+                    // 戻り値の型引数 R は束縛の外で決まり、束縛したライフタイムを含みえないので代入しない
+                    let ins: Vec<Ty> = ins.iter().map(|t| self.tcx.normalize_concrete_env(&subst(t, &s), &self.env)).collect();
+                    let Some(m) = late_mask(&ins, r) else { continue };
                     let self_ty = subst(&tr.self_ty(), &s);
                     // 引数として渡した値（クロージャの定数など）を探す
                     let op = args.iter().zip(sig.inputs.iter()).find(|(_, f)| **f == tr.self_ty()).map(|(a, _)| a.clone());
