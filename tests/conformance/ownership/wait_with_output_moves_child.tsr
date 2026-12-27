@@ -1,0 +1,8 @@
+// expect: error E3001
+// §13.9.5：wait_with_output は Child を受け取る（その後は使えない）
+use std.process.{Command, Stdio}
+fn main() {
+    let c = Command.new("echo").stdout(Stdio.piped()).spawn().unwrap()
+    let o = c.wait_with_output()
+    println("{}", c.id())
+}

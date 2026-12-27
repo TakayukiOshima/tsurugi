@@ -1,0 +1,11 @@
+// expect: error E3001
+// §13.9.5：ほかの子の入力につないだ ChildStdout は、もう読めない
+use std.process.{Command, Stdio}
+use std.io.Read
+fn main() {
+    let mut a = Command.new("echo").stdout(Stdio.piped()).spawn().unwrap()
+    let out = a.stdout.take().unwrap()
+    let b = Command.new("cat").stdin(out)
+    let mut v = Vec.new()
+    let _ = out.read_to_end(&mut v)
+}

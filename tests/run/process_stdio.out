@@ -1,0 +1,15 @@
+tr: HELLO PIPES
+status: Some(Code(0))
+3 "out\n" "err\n"
+null: "done\n"
+bytes: 5
+sorted: a
+b
+c
+got line1
+got line2
+got line3
+cwd env: 42
+/
+missing: true
+[exit 0]

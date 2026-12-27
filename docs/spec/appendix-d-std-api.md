@@ -5127,15 +5127,90 @@ pub enum ExitStatus
 ```tsurugi
 pub struct Child
 ```
-起動した子プロセス
+起動した子プロセス。Command の stdin・stdout・stderr に Stdio.piped() を指定したものは、そのパイプを持つ （`take()` で取り出して使う。drop すると閉じる）
 
 **`impl Child`**
 
 - `pub fn id(&self) -> i64`
 - `pub fn try_wait(&mut self) -> Option[ExitStatus]` — 終わっていれば終わり方を返す（待たない）
-- `pub fn wait(&mut self) -> Option[ExitStatus]` — 終わるまで待つ
+- `pub fn wait(&mut self) -> Option[ExitStatus]` — 終わるまで待つ。標準入力のパイプは先に閉じる（子が入力の終わりを待って止まらないように）
+- `fn join_feeder(&mut self)` — 入力を書くスレッドを待つ（子が終わっていれば、読まれなかった分の書込みは失敗して終わっている）
 - `pub fn kill(&mut self) -> bool` — 終了を求める（SIGTERM）
+- `pub fn wait_with_output(mut self) -> Result[Output, std.io.Error]` — 標準入力のパイプを閉じ、標準出力・標準エラー出力のパイプを終わりまで読んで（両方あれば並行して）、終了を待つ。 パイプにしなかった出力は空。status は output と同じ（シグナルなら 128＋番号）
 
+```tsurugi
+pub struct Stdio
+```
+子プロセスの標準入出力の指定（Command.stdin・stdout・stderr）
+
+**`impl Stdio`**
+
+- `pub fn inherit() -> Stdio` — 親と同じものを使う（spawn の既定）
+- `pub fn null() -> Stdio` — 何もつながない（入力は空、出力は捨てる）
+- `pub fn piped() -> Stdio` — 親とのパイプにする（Child.stdin・stdout・stderr で読み書きする）
+- `fn take_fd(&mut self) -> i64`
+
+**`impl std.ops.Drop for Stdio`**
+
+- `fn drop(&mut self)`
+
+**`impl std.fmt.Debug for Stdio`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl From[&[]u8] for Stdio`**
+
+- `fn from(b: &[]u8) -> Stdio`
+
+**`impl['a, comptime N: usize] From[&'a [N]u8] for Stdio`**
+
+- `fn from(b: &'a [N]u8) -> Stdio`
+
+**`impl From[Vec[u8]] for Stdio`**
+
+- `fn from(b: Vec[u8]) -> Stdio`
+
+**`impl From[ChildStdout] for Stdio`**
+
+- `fn from(mut o: ChildStdout) -> Stdio`
+
+**`impl From[ChildStderr] for Stdio`**
+
+- `fn from(mut o: ChildStderr) -> Stdio`
+
+```tsurugi
+pub struct ChildStdin
+```
+子の標準入力へ書く端（io.Write）。drop で閉じる（子は入力の終わりを読む）
+
+```tsurugi
+pub struct ChildStdout
+```
+子の標準出力を読む端（io.Read）
+
+```tsurugi
+pub struct ChildStderr
+```
+子の標準エラー出力を読む端（io.Read）
+
+- `impl ChildStdout { fn take(&mut self) -> i64 { let h = self.h; self.h = -1; h } }`
+- `impl ChildStderr { fn take(&mut self) -> i64 { let h = self.h; self.h = -1; h } }`
+**`impl std.io.Write for ChildStdin`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, std.io.Error]`
+- `fn flush(&mut self) -> Result[(), std.io.Error]`
+
+**`impl std.io.Read for ChildStdout`**
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, std.io.Error]`
+
+**`impl std.io.Read for ChildStderr`**
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, std.io.Error]`
+
+- `impl std.ops.Drop for ChildStdin { fn drop(&mut self) { unsafe { std.sys.tsr_pipe_close(self.h) } } }`
+- `impl std.ops.Drop for ChildStdout { fn drop(&mut self) { unsafe { std.sys.tsr_pipe_close(self.h) } } }`
+- `impl std.ops.Drop for ChildStderr { fn drop(&mut self) { unsafe { std.sys.tsr_pipe_close(self.h) } } }`
 ```tsurugi
 @derive(Debug, Clone)
 pub struct Output
@@ -5161,7 +5236,7 @@ pub struct Limits
 ```tsurugi
 pub struct Command
 ```
-spawn は起動して待たない（作業ディレクトリ・環境変数・標準入力・時間の上限は output と start だけが使う）。 start は output と同じ指定で起動して待たず、Process.poll で終わったかを見る（結果は output と同じ形）
+spawn は起動して待たない（作業ディレクトリ・環境変数・標準入出力の指定を使う。時間の上限・資源の上限は output と start だけが使う）。 start は output と同じ指定で起動して待たず、Process.poll で終わったかを見る（結果は output と同じ形）。 output と start は標準出力・標準エラー出力を常に集め、標準入力はバイト列を指定したときだけ渡す（ほかは空）
 
 **`impl Command`**
 
@@ -5170,11 +5245,14 @@ spawn は起動して待たない（作業ディレクトリ・環境変数・�
 - `pub fn args(mut self, a: &[]&str) -> Command`
 - `pub fn current_dir(mut self, dir: &str) -> Command` — 作業ディレクトリ（空なら親と同じ）
 - `pub fn env(mut self, key: &str, value: &str) -> Command` — 環境変数を追加・上書きする
-- `pub fn stdin(mut self, data: &[]u8) -> Command` — 標準入力に渡すデータ
+- `pub fn stdin[S: Into[Stdio]](mut self, s: S) -> Command` — 標準入力：バイト列（`b"text"`・`&[]u8`・`Vec[u8]`）を渡すか、Stdio（inherit・null・piped、ほかの子の出力）を指定する
+- `pub fn stdout(mut self, s: Stdio) -> Command` — 標準出力の指定（spawn の既定は受け継ぐ。output・start は常に集める）
+- `pub fn stderr(mut self, s: Stdio) -> Command` — 標準エラー出力の指定（同上）
+- `fn input(&self) -> &[]u8` — output・start に渡す入力（バイト列を指定したときだけ。ほかの指定では data は空）
 - `pub fn timeout_ms(mut self, ms: u64) -> Command` — 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
 - `pub fn timeout(mut self, d: std.time.Duration) -> Command` — 時間の上限を Duration で（ミリ秒に切り上げる。0 は無制限）
 - `pub fn limits(mut self, l: Limits) -> Command` — 資源の上限（output と start だけが使う）
-- `pub fn spawn(&self) -> Result[Child, std.error.Error]`
+- `pub fn spawn(&self) -> Result[Child, std.error.Error]` — 起動して待たずに返す。標準入出力は stdin・stdout・stderr の指定どおり（既定は受け継ぐ）。 標準入力にバイト列を指定したときは、std が書いて閉じる（4 KiB を超えれば別のスレッドで。Child.stdin は None）。 プログラムが見つからない・実行できないときは Err
 - `pub fn start(&self) -> Result[Process, StartError]` — 起動して待たずに返す。作業ディレクトリ・環境変数・標準入力・時間の上限は output と同じに使い、 結果は Process.poll で受け取る（終わるまで標準出力・標準エラー出力を集める）
 - `pub fn output(&self) -> Result[Output, std.fs.IoError]` — 実行して終了を待ち、標準出力・標準エラー出力を集める。起動できなければ Err（見つからないプログラムは終了コード 127）
 
