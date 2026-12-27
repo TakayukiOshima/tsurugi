@@ -1,0 +1,51 @@
+192.168.1.20 private=true bits=3232235796 [192, 168, 1, 20]
+true true 10.0.0.1
+::1 -> ::1
+:: -> ::
+2001:db8::8:800:200c:417a -> 2001:db8::8:800:200c:417a
+2001:DB8:0:0:1:0:0:1 -> 2001:db8::1:0:0:1
+1:0:0:2:0:0:0:3 -> 1:0:0:2::3
+::ffff:10.0.0.1 -> ::ffff:10.0.0.1
+1:2:3:4:5:6:7:8 -> 1:2:3:4:5:6:7:8
+1:: -> 1::
+::2:3:4 -> ::2:3:4
+"1.2.3": ip=false sock=false
+"256.0.0.1": ip=false sock=false
+"01.2.3.4": ip=false sock=false
+"1.2.3.4.5": ip=false sock=false
+"": ip=false sock=false
+":::": ip=false sock=false
+"1::2::3": ip=false sock=false
+"12345::": ip=false sock=false
+"1:2:3:4:5:6:7:8:9": ip=false sock=false
+"1.2.3.4:99999": ip=false sock=false
+"[::1]": ip=false sock=false
+"1.2.3.4:080": ip=false sock=true
+"1.2.3.4:": ip=false sock=false
+invalid IPv4 address syntax / invalid socket address syntax
+[fe80::1%3]:8080 port=8080 scope=3 v6=true [     10.0.0.1:80] [127.0.0.1       ]
+::1 true Some(192.168.42.2)
+localhost has loopback: true
+ip literal: [127.0.0.1:9]
+resolve: NotFound
+no port: InvalidInput
+peer ok: true true
+nodelay true
+server read "hello"
+client peek 2 read "HELLO"
+bind in use: AddrInUse
+connect: ConnectionRefused
+connect_timeout: ConnectionRefused
+timeout before None
+timeout set true
+read: TimedOut
+zero: InvalidInput
+clone same peer: true
+sent 4
+udp 4 4 "ping" true
+connected to true
+udp "pong!"
+udp timeout: TimedOut
+broadcast true ttl 42
+unconnected peer: NotConnected
+[exit 0]

@@ -1,0 +1,27 @@
+// expect: ok
+// §13.9.6：TcpStream は io.Read・io.Write で Send、ToSocketAddrs はアドレス・(IP, ポート)・(名前, ポート)・"名前:ポート"・スライスを受け取り、総称の境界に使える
+use std.net.{TcpListener, TcpStream, UdpSocket, SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs, Incoming}
+use std.io.{Read, Write, Error}
+fn open[A: ToSocketAddrs](a: A) -> Result[TcpStream, Error] { TcpStream.connect(a) }
+fn talk[S: Read + Write + Send + 'static](mut s: S) -> std.thread.JoinHandle[usize] { std.thread.spawn(move || { let _ = s.write_all(b"x"); let mut v = Vec.new(); s.read_to_end(&mut v).unwrap_or(0) }) }
+fn main() {
+    let l: TcpListener = TcpListener.bind("127.0.0.1:0").unwrap()
+    let a: SocketAddr = l.local_addr().unwrap()
+    let s1 = open(a).unwrap()
+    let _s2 = open((Ipv4Addr.LOCALHOST, a.port())).unwrap()
+    let _s3 = open((IpAddr.V4(Ipv4Addr.LOCALHOST), a.port())).unwrap()
+    let _s4 = open(("localhost", a.port())).unwrap()
+    let _s5 = open(format("127.0.0.1:{}", a.port())).unwrap()
+    let list = [a]
+    let _s6 = open(&list[..]).unwrap()
+    let _s7 = open(&a).unwrap()
+    let mut it: Incoming = l.incoming()
+    let acc: Option[Result[TcpStream, Error]] = it.next()
+    let h = talk(s1)
+    std.mem.drop(acc)
+    let u = UdpSocket.bind((Ipv6Addr.UNSPECIFIED, 0u16)).or_else(|_| UdpSocket.bind("0.0.0.0:0")).unwrap()
+    let _ = u.send_to(b"", a)
+    let ip: IpAddr = "::1".parse().unwrap()
+    let sa = SocketAddr.from((ip, 1u16))
+    println("{} {} {}", h.join() <= 1, sa, std.mem.size_of[SocketAddr]() > 0)
+}

@@ -99,7 +99,7 @@ pub enum BuildKind {
 /// alloc 層のモジュール（ヒープを使う。std = "core" では使えない。§13.1、LR-07）
 const ALLOC_MODULES: &[&str] = &["vec", "string", "boxed", "rc", "collections", "error"];
 /// std 層のモジュール（OS を使う。std = "core"・"alloc" では使えない。§13.1）
-const OS_MODULES: &[&str] = &["fs", "process", "env", "sys", "time", "io", "panic", "thread", "sync", "task"];
+const OS_MODULES: &[&str] = &["fs", "net", "process", "env", "sys", "time", "io", "panic", "thread", "sync", "task"];
 
 /// 標準ライブラリの項目が属する層（core 層なら None）と、そのモジュールの名前
 pub fn std_layer_of(tcx: &Tcx, d: ty::DefId) -> Option<(ctx::StdLayer, String)> {

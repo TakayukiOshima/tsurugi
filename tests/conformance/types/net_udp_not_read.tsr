@@ -1,0 +1,9 @@
+// expect: error E2036
+// §13.9.6：UdpSocket はデータグラムのソケットで、io.Read を実装しない（recv・recv_from を使う）
+use std.net.UdpSocket
+use std.io.Read
+fn main() {
+    let mut u = UdpSocket.bind("127.0.0.1:0").unwrap()
+    let mut b = [0u8; 4]
+    let _ = u.read(&mut b)
+}

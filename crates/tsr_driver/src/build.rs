@@ -167,7 +167,7 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
     if target.is_windows() {
         // mingw-w64 の実行時ライブラリは静的にリンクし、Windows に標準で入っている DLL だけに依存させる。
         // PE の時刻欄には時刻の代わりに内容のハッシュを書く（同じ入力から同じ実行ファイル。N-S-05）
-        cmd.arg("-static").arg("-lshell32").arg("-lsynchronization").arg("-Wl,-Xlink=-Brepro");
+        cmd.arg("-static").arg("-lshell32").arg("-lsynchronization").arg("-lws2_32").arg("-Wl,-Xlink=-Brepro");
     } else {
         cmd.arg("-lm").arg("-pthread");
         if opts.static_link {

@@ -1,0 +1,82 @@
+// std.net（§13.9.6）：アドレスの解析と表示、名前の解決、1 つのスレッドの中での TCP（接続・受付・半分閉じる・
+// 拒否・使用中・時間切れ）と UDP（送受信・peek・connect・時間切れ）
+use std.net.{TcpListener, TcpStream, UdpSocket, SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, ToSocketAddrs}
+use std.io.{Read, Write, ErrorKind}
+use std.time.Duration
+
+fn main() {
+    let a: Ipv4Addr = "192.168.1.20".parse().unwrap()
+    println("{} private={} bits={} {:?}", a, a.is_private(), a.to_bits(), a.octets())
+    println("{} {} {}", Ipv4Addr.LOCALHOST.is_loopback(), Ipv4Addr.new(224, 0, 0, 1).is_multicast(), Ipv4Addr.from_bits(167772161))
+    for s in ["::1", "::", "2001:db8::8:800:200c:417a", "2001:DB8:0:0:1:0:0:1", "1:0:0:2:0:0:0:3", "::ffff:10.0.0.1", "1:2:3:4:5:6:7:8", "1::", "::2:3:4"].iter() {
+        let v: Ipv6Addr = s.parse().unwrap()
+        println("{} -> {}", s, v)
+    }
+    for s in ["1.2.3", "256.0.0.1", "01.2.3.4", "1.2.3.4.5", "", ":::", "1::2::3", "12345::", "1:2:3:4:5:6:7:8:9", "1.2.3.4:99999", "[::1]", "1.2.3.4:080", "1.2.3.4:"].iter() {
+        println("{:?}: ip={} sock={}", s, s.parse[IpAddr]().is_ok(), s.parse[SocketAddr]().is_ok())
+    }
+    let e = "1.2.3".parse[Ipv4Addr]().unwrap_err()
+    println("{} / {}", e, "x".parse[SocketAddr]().unwrap_err())
+    let sa: SocketAddr = "[fe80::1%3]:8080".parse().unwrap()
+    println("{} port={} scope={} v6={} [{:>16}] [{:<16}]", sa, sa.port(), sa.scope_id(), sa.is_ipv6(), SocketAddr.from((Ipv4Addr.new(10, 0, 0, 1), 80u16)), Ipv4Addr.LOCALHOST)
+    let ip: IpAddr = Ipv6Addr.LOCALHOST.into()
+    println("{} {} {:?}", ip, ip.is_loopback(), Ipv6Addr.new(0, 0, 0, 0, 0, 65535, 49320, 10754).to_ipv4_mapped())
+    println("localhost has loopback: {}", "localhost:80".to_socket_addrs().unwrap().iter().any(|a| a.ip().is_loopback() && a.port() == 80))
+    println("ip literal: {:?}", ("127.0.0.1", 9u16).to_socket_addrs().unwrap())
+    match ("no-such-host.invalid", 80u16).to_socket_addrs() { Ok(_) => println("resolved?"), Err(e) => println("resolve: {:?}", e.kind) }
+    match "no-port".to_socket_addrs() { Ok(_) => println("?"), Err(e) => println("no port: {:?}", e.kind) }
+
+    // TCP：同じスレッドで接続してから受け付ける（接続は OS が受付の列に入れておく）
+    let l = TcpListener.bind("127.0.0.1:0").unwrap()
+    let addr = l.local_addr().unwrap()
+    let mut c = TcpStream.connect(addr).unwrap()
+    let (mut s, peer) = l.accept().unwrap()
+    println("peer ok: {} {}", peer == c.local_addr().unwrap(), c.peer_addr().unwrap() == addr)
+    c.set_nodelay(true).unwrap()
+    println("nodelay {}", c.nodelay().unwrap())
+    c.write_all(b"hello").unwrap()
+    c.shutdown(Shutdown.Write).unwrap()
+    let mut got = String.new()
+    s.read_to_string(&mut got).unwrap()
+    println("server read {:?}", got)
+    s.write_all(b"HELLO").unwrap()
+    std.mem.drop(s)
+    let mut b = [0u8; 2]
+    let n = c.peek(&mut b).unwrap()
+    let mut back = String.new()
+    c.read_to_string(&mut back).unwrap()
+    println("client peek {} read {:?}", n, back)
+    match TcpListener.bind(addr) { Ok(_) => println("rebind ok?"), Err(e) => println("bind in use: {:?}", e.kind) }
+    let dead = { let l2 = TcpListener.bind("127.0.0.1:0").unwrap(); l2.local_addr().unwrap() }
+    match TcpStream.connect(dead) { Ok(_) => println("connected?"), Err(e) => println("connect: {:?}", e.kind) }
+    match TcpStream.connect_timeout(&dead, Duration.from_secs(2)) { Ok(_) => println("connected?"), Err(e) => println("connect_timeout: {:?}", e.kind) }
+    let mut c3 = TcpStream.connect(addr).unwrap()
+    let (_s3, _) = l.accept().unwrap()
+    println("timeout before {:?}", c3.read_timeout().unwrap())
+    c3.set_read_timeout(Some(Duration.from_millis(50))).unwrap()
+    println("timeout set {}", c3.read_timeout().unwrap().is_some())
+    match c3.read(&mut b) { Ok(n) => println("read {}", n), Err(e) => println("read: {:?}", e.kind) }
+    println("zero: {:?}", c3.set_read_timeout(Some(Duration.from_secs(0))).unwrap_err().kind)
+    let c4 = c3.try_clone().unwrap()
+    println("clone same peer: {}", c4.peer_addr().unwrap() == c3.peer_addr().unwrap())
+
+    // UDP
+    let u1 = UdpSocket.bind("127.0.0.1:0").unwrap()
+    let u2 = UdpSocket.bind((Ipv4Addr.LOCALHOST, 0u16)).unwrap()
+    println("sent {}", u1.send_to(b"ping", u2.local_addr().unwrap()).unwrap())
+    let mut buf = [0u8; 16]
+    let (n, from) = u2.peek_from(&mut buf).unwrap()
+    let (n2, from2) = u2.recv_from(&mut buf).unwrap()
+    println("udp {} {} {:?} {}", n, n2, std.str.from_utf8(&buf[0..n2]).unwrap(), from == u1.local_addr().unwrap() && from2 == from)
+    u2.connect(from).unwrap()
+    println("connected to {}", u2.peer_addr().unwrap() == from)
+    u2.send(b"pong!").unwrap()
+    let n = u1.recv(&mut buf).unwrap()
+    println("udp {:?}", std.str.from_utf8(&buf[0..n]).unwrap())
+    u1.set_read_timeout(Some(Duration.from_millis(30))).unwrap()
+    println("udp timeout: {:?}", u1.recv_from(&mut buf).unwrap_err().kind)
+    u1.set_broadcast(true).unwrap()
+    u1.set_ttl(42).unwrap()
+    println("broadcast {} ttl {}", u1.broadcast().unwrap(), u1.ttl().unwrap())
+    println("unconnected peer: {:?}", u1.peer_addr().unwrap_err().kind)
+}

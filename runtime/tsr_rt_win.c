@@ -15,6 +15,8 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
 #include <synchapi.h>
@@ -1274,6 +1276,246 @@ int64_t tsr_pipe_write(int64_t h, const uint8_t *buf, size_t len) {
     return (int64_t)put;
 }
 void tsr_pipe_close(int64_t h) { if (h >= 0) CloseHandle((HANDLE)(intptr_t)h); }
+
+/* ---------- ネットワーク（std.net、§13.9.6）。形と誤りの値は runtime/tsr_rt.c と同じ ---------- */
+static INIT_ONCE g_wsa_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK wsa_init(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o; (void)p; (void)c;
+    WSADATA d;
+    return WSAStartup(MAKEWORD(2, 2), &d) == 0;
+}
+static void net_ready(void) { InitOnceExecuteOnce(&g_wsa_once, wsa_init, NULL, NULL); }
+
+static int64_t net_err(int e) {
+    switch (e) {
+    case WSAECONNREFUSED: return -2;
+    case WSAECONNRESET: return -3;
+    case WSAEADDRINUSE: return -4;
+    case WSAEADDRNOTAVAIL: return -5;
+    case WSAETIMEDOUT: case WSAEWOULDBLOCK: return -6;
+    case WSAENOTCONN: return -8;
+    case WSAESHUTDOWN: return -9;
+    case WSAEINVAL: case WSAEAFNOSUPPORT: case WSAEDESTADDRREQ: return -10;
+    case WSAECONNABORTED: return -12;
+    case WSAEACCES: return -13;
+    default: return -1;
+    }
+}
+
+static int net_to_sa(const uint8_t *a, struct sockaddr_storage *ss) {
+    memset(ss, 0, sizeof *ss);
+    uint16_t port = (uint16_t)(a[2] | (a[3] << 8));
+    if (a[0] == 6) {
+        struct sockaddr_in6 *s = (struct sockaddr_in6 *)ss;
+        s->sin6_family = AF_INET6;
+        s->sin6_port = htons(port);
+        memcpy(&s->sin6_scope_id, a + 4, 4);
+        uint32_t fl;
+        memcpy(&fl, a + 8, 4);
+        s->sin6_flowinfo = htonl(fl);
+        memcpy(&s->sin6_addr, a + 12, 16);
+        return (int)sizeof *s;
+    }
+    struct sockaddr_in *s = (struct sockaddr_in *)ss;
+    s->sin_family = AF_INET;
+    s->sin_port = htons(port);
+    memcpy(&s->sin_addr, a + 12, 4);
+    return (int)sizeof *s;
+}
+
+static void net_from_sa(const struct sockaddr *sa, uint8_t *a) {
+    memset(a, 0, 32);
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *s = (const struct sockaddr_in6 *)sa;
+        uint16_t port = ntohs(s->sin6_port);
+        uint32_t fl = ntohl(s->sin6_flowinfo);
+        a[0] = 6; a[2] = (uint8_t)port; a[3] = (uint8_t)(port >> 8);
+        memcpy(a + 4, &s->sin6_scope_id, 4);
+        memcpy(a + 8, &fl, 4);
+        memcpy(a + 12, &s->sin6_addr, 16);
+    } else {
+        const struct sockaddr_in *s = (const struct sockaddr_in *)sa;
+        uint16_t port = ntohs(s->sin_port);
+        a[0] = 4; a[2] = (uint8_t)port; a[3] = (uint8_t)(port >> 8);
+        memcpy(a + 12, &s->sin_addr, 4);
+    }
+}
+
+static SOCKET net_sock(int fam, int type) {
+    net_ready();
+    /* 子プロセスに受け継がせない */
+    return WSASocketW(fam, type, type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+}
+
+int64_t tsr_net_tcp_connect(const uint8_t *addr, uint64_t timeout_ms) {
+    struct sockaddr_storage ss;
+    int sl = net_to_sa(addr, &ss);
+    SOCKET s = net_sock(ss.ss_family, SOCK_STREAM);
+    if (s == INVALID_SOCKET) return net_err(WSAGetLastError());
+    if (timeout_ms == 0) {
+        if (connect(s, (struct sockaddr *)&ss, sl) != 0) { int e = WSAGetLastError(); closesocket(s); return net_err(e); }
+        return (int64_t)s;
+    }
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    if (connect(s, (struct sockaddr *)&ss, sl) != 0) {
+        int e = WSAGetLastError();
+        if (e != WSAEWOULDBLOCK) { closesocket(s); return net_err(e); }
+        fd_set w, x;
+        FD_ZERO(&w); FD_SET(s, &w);
+        FD_ZERO(&x); FD_SET(s, &x);
+        struct timeval tv = { (long)(timeout_ms / 1000), (long)((timeout_ms % 1000) * 1000) };
+        int n = select(0, NULL, &w, &x, &tv);
+        if (n == 0) { closesocket(s); return -6; }
+        int se = 0, el = sizeof se;
+        if (n < 0 || FD_ISSET(s, &x)) {
+            getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&se, &el);
+            closesocket(s);
+            return net_err(se ? se : WSAECONNREFUSED);
+        }
+    }
+    nb = 0;
+    ioctlsocket(s, FIONBIO, &nb);
+    return (int64_t)s;
+}
+
+int64_t tsr_net_tcp_listen(const uint8_t *addr) {
+    struct sockaddr_storage ss;
+    int sl = net_to_sa(addr, &ss);
+    SOCKET s = net_sock(ss.ss_family, SOCK_STREAM);
+    if (s == INVALID_SOCKET) return net_err(WSAGetLastError());
+    BOOL one = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one);
+    if (bind(s, (struct sockaddr *)&ss, sl) != 0 || listen(s, 128) != 0) { int e = WSAGetLastError(); closesocket(s); return net_err(e); }
+    return (int64_t)s;
+}
+
+int64_t tsr_net_accept(int64_t h, uint8_t *peer) {
+    struct sockaddr_storage ss;
+    int sl = sizeof ss;
+    SOCKET s = accept((SOCKET)h, (struct sockaddr *)&ss, &sl);
+    if (s == INVALID_SOCKET) return net_err(WSAGetLastError());
+    SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+    net_from_sa((struct sockaddr *)&ss, peer);
+    return (int64_t)s;
+}
+
+int64_t tsr_net_udp_bind(const uint8_t *addr) {
+    struct sockaddr_storage ss;
+    int sl = net_to_sa(addr, &ss);
+    SOCKET s = net_sock(ss.ss_family, SOCK_DGRAM);
+    if (s == INVALID_SOCKET) return net_err(WSAGetLastError());
+    if (bind(s, (struct sockaddr *)&ss, sl) != 0) { int e = WSAGetLastError(); closesocket(s); return net_err(e); }
+    return (int64_t)s;
+}
+
+int32_t tsr_net_udp_connect(int64_t h, const uint8_t *addr) {
+    struct sockaddr_storage ss;
+    int sl = net_to_sa(addr, &ss);
+    return connect((SOCKET)h, (struct sockaddr *)&ss, sl) == 0 ? 0 : (int32_t)net_err(WSAGetLastError());
+}
+
+static int net_len(size_t len) { return len > 0x7fffffff ? 0x7fffffff : (int)len; }
+
+int64_t tsr_net_recv(int64_t h, uint8_t *buf, size_t len, int32_t peek) {
+    int n = recv((SOCKET)h, (char *)buf, net_len(len), peek ? MSG_PEEK : 0);
+    if (n == SOCKET_ERROR) {
+        int e = WSAGetLastError();
+        /* UDP でバッファより大きなデータグラムは切り詰めて返す（POSIX と同じ） */
+        if (e == WSAEMSGSIZE) return (int64_t)len;
+        if (e == WSAESHUTDOWN) return 0;
+        return net_err(e);
+    }
+    return n;
+}
+
+int64_t tsr_net_send(int64_t h, const uint8_t *buf, size_t len) {
+    int n = send((SOCKET)h, (const char *)buf, net_len(len), 0);
+    return n == SOCKET_ERROR ? net_err(WSAGetLastError()) : (int64_t)n;
+}
+
+int64_t tsr_net_send_to(int64_t h, const uint8_t *buf, size_t len, const uint8_t *addr) {
+    struct sockaddr_storage ss;
+    int sl = net_to_sa(addr, &ss);
+    int n = sendto((SOCKET)h, (const char *)buf, net_len(len), 0, (struct sockaddr *)&ss, sl);
+    return n == SOCKET_ERROR ? net_err(WSAGetLastError()) : (int64_t)n;
+}
+
+int64_t tsr_net_recv_from(int64_t h, uint8_t *buf, size_t len, uint8_t *from, int32_t peek) {
+    struct sockaddr_storage ss;
+    int sl = sizeof ss;
+    int n = recvfrom((SOCKET)h, (char *)buf, net_len(len), peek ? MSG_PEEK : 0, (struct sockaddr *)&ss, &sl);
+    if (n == SOCKET_ERROR) {
+        int e = WSAGetLastError();
+        if (e != WSAEMSGSIZE) return net_err(e);
+        n = net_len(len);
+    }
+    net_from_sa((struct sockaddr *)&ss, from);
+    return n;
+}
+
+int32_t tsr_net_addr(int64_t h, int32_t which, uint8_t *out) {
+    struct sockaddr_storage ss;
+    int sl = sizeof ss;
+    int r = which ? getpeername((SOCKET)h, (struct sockaddr *)&ss, &sl) : getsockname((SOCKET)h, (struct sockaddr *)&ss, &sl);
+    if (r != 0) return (int32_t)net_err(WSAGetLastError());
+    net_from_sa((struct sockaddr *)&ss, out);
+    return 0;
+}
+
+int32_t tsr_net_shutdown(int64_t h, int32_t how) {
+    return shutdown((SOCKET)h, how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH) == 0 ? 0 : (int32_t)net_err(WSAGetLastError());
+}
+
+void tsr_net_close(int64_t h) { if (h >= 0) closesocket((SOCKET)h); }
+
+int64_t tsr_net_dup(int64_t h) {
+    WSAPROTOCOL_INFOW pi;
+    if (WSADuplicateSocketW((SOCKET)h, GetCurrentProcessId(), &pi) != 0) return net_err(WSAGetLastError());
+    SOCKET s = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &pi, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    return s == INVALID_SOCKET ? net_err(WSAGetLastError()) : (int64_t)s;
+}
+
+int64_t tsr_net_option(int64_t h, int32_t opt, int32_t get, uint64_t val) {
+    SOCKET s = (SOCKET)h;
+    int level = opt <= 1 || opt == 3 ? SOL_SOCKET : opt == 2 ? IPPROTO_TCP : IPPROTO_IP;
+    int name = opt == 0 ? SO_RCVTIMEO : opt == 1 ? SO_SNDTIMEO : opt == 2 ? TCP_NODELAY : opt == 3 ? SO_BROADCAST : IP_TTL;
+    DWORD v = (DWORD)val;
+    if (get) {
+        int l = sizeof v;
+        v = 0;
+        if (getsockopt(s, level, name, (char *)&v, &l) != 0) return net_err(WSAGetLastError());
+        return (int64_t)v;
+    }
+    return setsockopt(s, level, name, (const char *)&v, sizeof v) == 0 ? 0 : net_err(WSAGetLastError());
+}
+
+int64_t tsr_net_resolve(const uint8_t *host, size_t host_len, uint16_t port, uint8_t *out, size_t max) {
+    net_ready();
+    char *h = malloc(host_len + 1);
+    if (!h) return -1;
+    memcpy(h, host, host_len);
+    h[host_len] = 0;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    int r = getaddrinfo(h, NULL, &hints, &res);
+    free(h);
+    if (r != 0) return -11;
+    size_t n = 0;
+    for (struct addrinfo *p = res; p && n < max; p = p->ai_next) {
+        if (p->ai_family != AF_INET && p->ai_family != AF_INET6) continue;
+        uint8_t a[32];
+        net_from_sa(p->ai_addr, a);
+        a[2] = (uint8_t)port; a[3] = (uint8_t)(port >> 8);
+        int dup = 0;
+        for (size_t k = 0; k < n; k++) if (memcmp(out + 32 * k, a, 32) == 0) dup = 1;
+        if (!dup) { memcpy(out + 32 * n, a, 32); n++; }
+    }
+    freeaddrinfo(res);
+    return (int64_t)n;
+}
 
 int64_t tsr_getpid(void) { return (int64_t)GetCurrentProcessId(); }
 
