@@ -591,6 +591,51 @@ int32_t tsr_file_open(const uint8_t *path, size_t path_len, int32_t mode) {
     return -1;
 }
 
+/* OpenOptions で開く（§13.9.4）。flags：1 読込み、2 書込み、4 なければ作る、8 必ず新しく作る、16 空にする */
+int32_t tsr_file_open_ex(const uint8_t *path, size_t path_len, int32_t flags) {
+    DWORD access = ((flags & 1) ? GENERIC_READ : 0) | ((flags & 2) ? GENERIC_WRITE : 0);
+    DWORD disp = (flags & 8) ? CREATE_NEW
+               : (flags & 4) ? ((flags & 16) ? CREATE_ALWAYS : OPEN_ALWAYS)
+               : (flags & 16) ? TRUNCATE_EXISTING : OPEN_EXISTING;
+    HANDLE h = open_path(path, path_len, access, disp);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    AcquireSRWLockExclusive(&g_lock);
+    for (int i = 3; i < TSR_FILE_MAX; i++) {
+        if (!g_files[i]) {
+            g_files[i] = h;
+            ReleaseSRWLockExclusive(&g_lock);
+            return i;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    CloseHandle(h);
+    SetLastError(ERROR_TOO_MANY_OPEN_FILES);
+    return -1;
+}
+
+/* 正規の絶対パス（§13.9.4）。`\\?\` を外し、区切りを `/` にする（tsr_getcwd と揃える）。なければ NULL */
+uint8_t *tsr_realpath(const uint8_t *path, size_t path_len, size_t *out_len) {
+    HANDLE h = open_path(path, path_len, 0, OPEN_EXISTING);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    DWORD n = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    wchar_t *w = n ? malloc(((size_t)n + 1) * sizeof(wchar_t)) : NULL;
+    if (!w || GetFinalPathNameByHandleW(h, w, n + 1, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) == 0) {
+        DWORD e = GetLastError();
+        free(w);
+        CloseHandle(h);
+        SetLastError(e);
+        return NULL;
+    }
+    CloseHandle(h);
+    wchar_t *s = w;
+    if (wcsncmp(s, L"\\\\?\\UNC\\", 8) == 0) { s += 6; s[0] = L'\\'; }
+    else if (wcsncmp(s, L"\\\\?\\", 4) == 0) s += 4;
+    for (wchar_t *q = s; *q; q++) if (*q == L'\\') *q = L'/';
+    char *r = narrow(s, out_len);
+    free(w);
+    return (uint8_t *)r;
+}
+
 int64_t tsr_file_read_at(int32_t fd, uint8_t *buf, size_t len, uint64_t off) {
     HANDLE h = file_of(fd);
     if (h == INVALID_HANDLE_VALUE) return -1;
@@ -627,6 +672,15 @@ int64_t tsr_file_write_at(int32_t fd, const uint8_t *buf, size_t len, uint64_t o
         done += put;
     }
     return (int64_t)done;
+}
+
+/* 長さを変える（File.set_len、§13.9.4） */
+int32_t tsr_file_set_len(int32_t fd, uint64_t size) {
+    HANDLE h = file_of(fd);
+    if (h == INVALID_HANDLE_VALUE) { SetLastError(ERROR_INVALID_HANDLE); return -1; }
+    FILE_END_OF_FILE_INFO info;
+    info.EndOfFile.QuadPart = (LONGLONG)size;
+    return SetFileInformationByHandle(h, FileEndOfFileInfo, &info, sizeof info) ? 0 : -1;
 }
 
 int64_t tsr_file_len(int32_t fd) {

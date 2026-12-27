@@ -602,3 +602,80 @@ impl[W: Write] Drop for BufWriter[W] {
         let _ = self.flush_buf()
     }
 }
+
+// ---- シーク（§13.9.1 条項 13） ----
+
+/// シークの基準：先頭から・終わりから・今の位置から
+@derive(Debug, Clone, Copy, Eq)
+pub enum SeekFrom {
+    Start(u64)
+    End(i64)
+    Current(i64)
+}
+
+/// 読み書きする位置を動かせるもの（`File`・`BufReader`・`BufWriter`、`&mut S`）
+pub trait Seek {
+    /// 位置を動かし、新しい位置（先頭からのバイト数）を返す。負の位置になるなら InvalidInput
+    fn seek(&mut self, pos: SeekFrom) -> Result[u64, Error]
+
+    /// 先頭に戻す
+    fn rewind(&mut self) -> Result[(), Error] {
+        self.seek(SeekFrom.Start(0))?
+        Ok(())
+    }
+    /// 今の位置
+    fn stream_position(&mut self) -> Result[u64, Error] { self.seek(SeekFrom.Current(0)) }
+    /// 全体の長さ（位置は元に戻す）
+    fn stream_len(&mut self) -> Result[u64, Error] {
+        let here = self.seek(SeekFrom.Current(0))?
+        let end = self.seek(SeekFrom.End(0))?
+        if here != end { let _ = self.seek(SeekFrom.Start(here))? }
+        Ok(end)
+    }
+    /// 今の位置から offset だけ動かす
+    fn seek_relative(&mut self, offset: i64) -> Result[(), Error] {
+        self.seek(SeekFrom.Current(offset))?
+        Ok(())
+    }
+}
+
+impl['a, S: Seek] Seek for &'a mut S {
+    fn seek(&mut self, pos: SeekFrom) -> Result[u64, Error] { (**self).seek(pos) }
+}
+
+/// 基準の位置 base に delta を足した位置。負・溢れなら InvalidInput（シークを実装する型が使う）
+pub fn seek_offset(base: u64, delta: i64) -> Result[u64, Error] {
+    let r = if delta >= 0 { base.checked_add(delta as u64) } else { base.checked_sub(delta.unsigned_abs()) }
+    match r {
+        Some(v) => Ok(v),
+        None => Err(Error.new(ErrorKind.InvalidInput, "invalid seek to a negative or overflowing position")),
+    }
+}
+
+/// バッファを捨ててから中の読み手をシークする。`Current` はバッファに残っていた分を差し引いて、利用者から見た位置を基準にする
+impl[R: Read + Seek] Seek for BufReader[R] {
+    fn seek(&mut self, pos: SeekFrom) -> Result[u64, Error] {
+        let remainder = (self.filled - self.pos) as i64
+        let r = match pos {
+            SeekFrom.Current(n) => {
+                let here = self.inner.seek(SeekFrom.Current(0))?
+                let base = seek_offset(here, 0 - remainder)?
+                let target = seek_offset(base, n)?
+                self.inner.seek(SeekFrom.Start(target))?
+            }
+            other => self.inner.seek(other)?
+        }
+        self.pos = 0
+        self.filled = 0
+        Ok(r)
+    }
+}
+
+/// 残りを書いてから中の書き手をシークする
+impl[W: Write + Seek] Seek for BufWriter[W] {
+    fn seek(&mut self, pos: SeekFrom) -> Result[u64, Error] {
+        self.flush_buf()?
+        self.get_mut().seek(pos)
+    }
+}
+

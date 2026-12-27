@@ -1,0 +1,6 @@
+// expect: error E1020
+// §13.9.4：OpenOptions のフィールドは非公開で、構造体式では作れない（OpenOptions.new() とメソッドで指定する）
+fn main() {
+    let o = std.fs.OpenOptions { read: true, write: false, append: false, truncate: false, create: false, create_new: false }
+    println("{:?}", o)
+}

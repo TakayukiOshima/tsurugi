@@ -5542,7 +5542,10 @@ pub struct File
 - `pub fn open[P: AsRef[Path]](path: P) -> Result[File, std.io.Error]` — 読込み用に開く
 - `pub fn open_rw[P: AsRef[Path]](path: P) -> Result[File, std.io.Error]` — 読み書き用に開く（なければ所有者だけが読み書きできる権限で作る）
 - `pub fn create[P: AsRef[Path]](path: P) -> Result[File, std.io.Error]` — 書込み用に作る（あれば中身を空にする）。`io.Write` で先頭から順に書く
-- `pub fn stream_position(&self) -> u64` — `io.Read`・`io.Write` で次に読み書きする位置
+- `pub fn options() -> OpenOptions` — 開き方を細かく指定する `OpenOptions`（`File.options().append(true).open(p)`）
+- `pub fn create_new[P: AsRef[Path]](path: P) -> Result[File, std.io.Error]` — 新しく作る。すでにあれば AlreadyExists（読み書き用）
+- `pub fn set_len(&self, size: u64) -> Result[(), std.io.Error]` — 長さを変える（短くすれば切り詰め、長くすれば 0 で埋める）。位置は変えない
+- `pub fn stream_position(&self) -> u64` — `io.Read`・`io.Write` で次に読み書きする位置（`io.Seek.stream_position` と違い、失敗しない）
 - `pub fn seek_to(&mut self, pos: u64)` — `io.Read`・`io.Write` で次に読み書きする位置を変える
 - `pub fn len(&self) -> Result[u64, std.io.Error]`
 - `pub fn read_at(&self, off: u64, len: usize) -> Result[Vec[u8], std.io.Error]` — off から最大 len バイトを読む（ファイルの終わりでは短くなる）
@@ -5558,9 +5561,35 @@ pub struct File
 - `fn write(&mut self, buf: &[]u8) -> Result[usize, std.io.Error]`
 - `fn flush(&mut self) -> Result[(), std.io.Error]`
 
+**`impl std.io.Seek for File`**
+
+- `fn seek(&mut self, pos: std.io.SeekFrom) -> Result[u64, std.io.Error]`
+
 **`impl std.ops.Drop for File`**
 
 - `fn drop(&mut self)`
+
+```tsurugi
+@derive(Debug, Clone)
+pub struct OpenOptions
+```
+ファイルの開き方。`OpenOptions.new()` は何も許さないので、`read`・`write`・`append` の少なくとも1つを指定する
+
+**`impl OpenOptions`**
+
+- `pub fn new() -> OpenOptions`
+- `pub fn read(&mut self, on: bool) -> &mut OpenOptions` — 読めるようにする
+- `pub fn write(&mut self, on: bool) -> &mut OpenOptions` — 書けるようにする
+- `pub fn append(&mut self, on: bool) -> &mut OpenOptions` — 書けるようにし、`io.Write` の書込みをいつも終わりに足す（`write_at` は指定した位置に書く）
+- `pub fn truncate(&mut self, on: bool) -> &mut OpenOptions` — 開くときに中身を空にする（write が必要。append とは併用できない）
+- `pub fn create(&mut self, on: bool) -> &mut OpenOptions` — なければ作る（write か append が必要）
+- `pub fn create_new(&mut self, on: bool) -> &mut OpenOptions` — 必ず新しく作る。すでにあれば AlreadyExists（create・truncate より優先。write か append が必要）
+- `pub fn open[P: AsRef[Path]](&self, path: P) -> Result[File, std.io.Error]` — 指定した開き方で開く。組合せが正しくなければ InvalidInput
+
+```tsurugi
+pub fn canonicalize[P: AsRef[Path]](path: P) -> Result[std.path.PathBuf, std.io.Error]
+```
+正規の絶対パス：作業ディレクトリを基準にし、`.`・`..`・シンボリックリンクを解く。なければ NotFound
 
 ## `std.time`
 
@@ -7946,6 +7975,40 @@ pub struct BufWriter[W: Write]
 **`impl[W: Write] Drop for BufWriter[W]`**
 
 - `fn drop(&mut self)`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum SeekFrom
+```
+シークの基準：先頭から・終わりから・今の位置から
+
+```tsurugi
+pub trait Seek
+```
+読み書きする位置を動かせるもの（`File`・`BufReader`・`BufWriter`、`&mut S`）
+
+- `fn seek(&mut self, pos: SeekFrom) -> Result[u64, Error]` — 位置を動かし、新しい位置（先頭からのバイト数）を返す。負の位置になるなら InvalidInput
+- `fn rewind(&mut self) -> Result[(), Error]` — 先頭に戻す
+- `fn stream_position(&mut self) -> Result[u64, Error]` — 今の位置
+- `fn stream_len(&mut self) -> Result[u64, Error]` — 全体の長さ（位置は元に戻す）
+- `fn seek_relative(&mut self, offset: i64) -> Result[(), Error]` — 今の位置から offset だけ動かす
+
+**`impl['a, S: Seek] Seek for &'a mut S`**
+
+- `fn seek(&mut self, pos: SeekFrom) -> Result[u64, Error]`
+
+```tsurugi
+pub fn seek_offset(base: u64, delta: i64) -> Result[u64, Error]
+```
+基準の位置 base に delta を足した位置。負・溢れなら InvalidInput（シークを実装する型が使う）
+
+**`impl[R: Read + Seek] Seek for BufReader[R]`**
+
+- `fn seek(&mut self, pos: SeekFrom) -> Result[u64, Error]`
+
+**`impl[W: Write + Seek] Seek for BufWriter[W]`**
+
+- `fn seek(&mut self, pos: SeekFrom) -> Result[u64, Error]`
 
 ## `std.math`
 

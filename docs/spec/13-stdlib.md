@@ -660,6 +660,14 @@ fn main() {
 3. `copy(from, to)` はファイルの内容と許可を写し、写したバイト数を `Result[u64, io.Error]` で返す。`to` があれば上書きする。`from` がディレクトリ・存在しないときは `Err`。
 4. `std.env.set_current_dir(path)` は作業ディレクトリを変える。以後の相対パスはそこから解釈する。プロセス全体に効く（すべてのスレッドに見える）。ディレクトリでなければ `Err`。`std.env.current_dir()` は `std.fs.current_dir()` と同じ。
 5. `std.env.set_var(name, value)` は環境変数を設定し（あれば置き換える）、`remove_var(name)` は消す（なければ何もしない）。以後の `var`・`vars` と、以後に起動する子プロセスに見える。環境はプロセスで1つの共有された値で、C のライブラリも同時に読むことがあるため、どちらも `unsafe fn` である（`unsafe` の外で呼ぶと E5001）。呼び手は、他のスレッドが同時に環境変数を読み書きしていないことを保証する（スレッドを起動する前に呼ぶのが安全）。名前が空・`=` を含む、または名前・値が NUL を含むとパニックする。
+6. `OpenOptions` はファイルの開き方を指定する。`OpenOptions.new()`（`File.options()`）は何も許さず、メソッドで `read`・`write`・`append`・`truncate`・`create`・`create_new` を指定してから `open(path)` で開く。メソッドは `&mut OpenOptions` を返し、続けて書ける。
+    - `append(true)` は書けるようにし、`io.Write` の書込みをいつもファイルの終わりに足す（`write_at` は指定した位置に書く）。`truncate(true)` は開くときに中身を空にする。`create(true)` はなければ作り、`create_new(true)` は必ず新しく作る（すでにあれば `AlreadyExists`。`create`・`truncate` より優先する）。新しく作るファイルの許可は POSIX で `0644`。
+    - 組合せが正しくなければ `InvalidInput`：`read`・`write`・`append` のどれもない、`write`・`append` なしの `create`・`create_new`・`truncate`、`append` と `truncate` の併用。
+    - `File.create_new(path)` は `create_new` で読み書き用に開く。`File.set_len(n)` は長さを変える（短くすれば切り詰め、長くすれば 0 で埋める。位置は変えない）。
+7. `std.io.Seek` は読み書きする位置を動かすトレイトで、`seek(SeekFrom) -> Result[u64, io.Error]` は新しい位置（先頭からのバイト数）を返す。`SeekFrom.Start(u64)` は先頭から、`End(i64)`・`Current(i64)` は終わり・今の位置から数える。負の位置・溢れになるなら `InvalidInput`。終わりより先に動かしてもよく、そこに書けば間は 0 で埋まる。
+    - 既定のメソッドは `rewind()`・`stream_position()`・`stream_len()`（位置を元に戻す）・`seek_relative(n)`。`File`・`BufReader[R]`（`R: Read + Seek`。バッファを捨て、`Current` はバッファに残っていた分を差し引いた位置を基準にする）・`BufWriter[W]`（`W: Write + Seek`。残りを書いてから動かす）・`&mut S` が実装する。
+    - `File` には固有のメソッド `stream_position(&self) -> u64`（失敗しない）もあり、メソッドの探索では固有のものが先に選ばれる（§5.7.2）。`Result` を返す `Seek` のものは `Seek.stream_position(&mut f)` で呼ぶ。総称の関数の中では `Seek` のものになる。
+8. `std.fs.canonicalize(path)` は正規の絶対パスを `PathBuf` で返す：作業ディレクトリを基準にし、`.`・`..`・シンボリックリンクを解く。パスがなければ `NotFound`。Windows では `\\?\` の接頭辞を外し、区切りを `/` にする（`current_dir` と揃える）。
 
 ```tsurugi
 use std.fs
@@ -677,7 +685,7 @@ fn main() {
 }
 ```
 
-> **[v0.1 実装]** ランタイムの関数 `tsr_path_meta`・`tsr_create_dir`・`tsr_remove_dir`・`tsr_copy_file`・`tsr_chdir`・`tsr_setenv`・`tsr_unsetenv` が POSIX（`stat`・`lstat`・`mkdir`・`rmdir`・`chdir`・`setenv`）と Windows（`GetFileAttributesExW`・`CopyFileW`・`SetCurrentDirectoryW`・`SetEnvironmentVariableW`）で実装する。MIR インタプリタはファイルの関数を扱わない（環境変数の設定・削除は扱う）。誤りの種類はランタイムの関数 `tsr_last_os_error()`（`(OS の番号 << 8) | 種類`）で得る。POSIX は `errno`、Windows は `GetLastError()` を対応づける。Kura のファイルの層は誤りの種類を持たないので `Other` を返し、std はパスがなければ `NotFound` に読み替える（OS の番号は `None`）。Kura のメモリ上のファイルシステムは時刻と許可を持たないので、`modified()` は `UNIX_EPOCH`、`readonly()` は `false` になる。
+> **[v0.1 実装]** ランタイムの関数 `tsr_path_meta`・`tsr_create_dir`・`tsr_remove_dir`・`tsr_copy_file`・`tsr_chdir`・`tsr_setenv`・`tsr_unsetenv` が POSIX（`stat`・`lstat`・`mkdir`・`rmdir`・`chdir`・`setenv`）と Windows（`GetFileAttributesExW`・`CopyFileW`・`SetCurrentDirectoryW`・`SetEnvironmentVariableW`）で実装する。MIR インタプリタはファイルの関数を扱わない（環境変数の設定・削除は扱う）。誤りの種類はランタイムの関数 `tsr_last_os_error()`（`(OS の番号 << 8) | 種類`）で得る。POSIX は `errno`、Windows は `GetLastError()` を対応づける。Kura のファイルの層は誤りの種類を持たないので `Other` を返し、std はパスがなければ `NotFound` に読み替える（OS の番号は `None`）。Kura のメモリ上のファイルシステムは時刻と許可を持たないので、`modified()` は `UNIX_EPOCH`、`readonly()` は `false` になる。 `OpenOptions` はランタイムの関数 `tsr_file_open_ex(path, flags)`（POSIX の `open` のフラグ・Windows の `CreateFileW` の作成方法に対応づける）、`set_len` は `tsr_file_set_len`（`ftruncate`・`SetFileInformationByHandle`）、`canonicalize` は `tsr_realpath`（`realpath`・`GetFinalPathNameByHandleW`）で実装する。追記は std が書くたびに位置を長さに合わせて行う（`O_APPEND` は使わない）。Kura のファイルの層にはシンボリックリンクがないので、`canonicalize` は `.`・`..` を解いて、あるものだけを返す。
 
 ### 13.9.5 子プロセスの標準入出力（std.process）
 

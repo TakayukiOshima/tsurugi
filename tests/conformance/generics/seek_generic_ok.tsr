@@ -1,0 +1,17 @@
+// expect: ok
+// §13.9.4：io.Seek を境界にした総称の関数（rewind・stream_len・seek_relative の既定メソッド、&mut S の実装）
+use std.io.{Read, Seek, SeekFrom}
+fn tail[S: Read + Seek](s: &mut S, n: i64) -> Result[Vec[u8], std.io.Error] {
+    let len = s.stream_len()?
+    if (len as i64) < n { s.rewind()? } else { let _ = s.seek(SeekFrom.End(0 - n))? }
+    let mut out = Vec.new()
+    let _ = s.read_to_end(&mut out)?
+    Ok(out)
+}
+fn skip_one[S: Seek](mut s: S) -> Result[u64, std.io.Error] { s.seek_relative(1)?; s.stream_position() }
+fn main() {
+    match std.fs.File.open("no-such-file") {
+        Ok(mut f) => { println("{:?}", tail(&mut f, 2)); println("{:?}", skip_one(&mut f)) }
+        Err(e) => println("{:?}", e.kind()),
+    }
+}

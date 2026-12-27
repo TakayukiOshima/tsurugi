@@ -489,6 +489,35 @@ extern "C" fn tsr_file_open(path: *const u8, path_len: usize, mode: i32) -> i32 
     fd
 }
 
+/// OpenOptions で開く（§13.9.4）。flags：1 読込み、2 書込み、4 なければ作る、8 必ず新しく作る、16 空にする
+@export
+extern "C" fn tsr_file_open_ex(path: *const u8, path_len: usize, flags: i32) -> i32 {
+    let p = path_of(path, path_len)
+    if fs().dirs.contains(&p) { return -1 }
+    let exists = fs().files.contains_key(&p)
+    if exists && (flags & 8) != 0 { return -1 }
+    if !exists {
+        if (flags & 12) == 0 || !fs().dirs.contains(&parent(p.as_str())) { return -1 }
+        let _ = fs().files.insert(p.clone(), Vec.new())
+        if !fs().dirty.contains(&p) { fs().dirty.push(p.clone()) }
+    } else if (flags & 16) != 0 {
+        let _ = fs().files.insert(p.clone(), Vec.new())
+        if !fs().dirty.contains(&p) { fs().dirty.push(p.clone()) }
+    }
+    let fd = fs().next_fd
+    fs().next_fd += 1
+    fs().open.push((fd, p))
+    fd
+}
+
+/// 正規の絶対パス（§13.9.4）。Kura のファイルの層にはシンボリックリンクがないので、`.`・`..` を解いて、あるものだけを返す
+@export
+extern "C" fn tsr_realpath(path: *const u8, path_len: usize, out_len: *mut usize) -> *mut u8 {
+    let p = path_of(path, path_len)
+    if !fs().files.contains_key(&p) && !fs().dirs.contains(&p) { return 0 as *mut u8 }
+    out_bytes(p.as_bytes(), out_len)
+}
+
 @export
 extern "C" fn tsr_file_read_at(fd: i32, buf: *mut u8, len: usize, off: u64) -> i64 {
     let p = match fd_path(fd) { Some(p) => p, None => return -1 }
@@ -524,6 +553,16 @@ fn flush_fd(fd: i32) {
         }
         None => {}
     }
+}
+
+/// 長さを変える（File.set_len、§13.9.4）
+@export
+extern "C" fn tsr_file_set_len(fd: i32, size: u64) -> i32 {
+    let p = match fd_path(fd) { Some(p) => p, None => return -1 }
+    let d = match fs().files.get_mut(&p) { Some(d) => d, None => return -1 }
+    d.resize(size as usize, 0u8)
+    if !fs().dirty.contains(&p) { fs().dirty.push(p) }
+    0
 }
 
 @export
