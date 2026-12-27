@@ -1,0 +1,6 @@
+// expect: error E2038
+// §13.9.1：fs.IoError は io.Error の別名になり、path のフィールドはなく、kind・msg などが足りない
+fn main() {
+    let e = std.fs.IoError { path: String.from("a") }
+    println("{}", e)
+}

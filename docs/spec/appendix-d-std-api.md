@@ -5117,9 +5117,9 @@ pub struct Error
 
 - `fn from(e: std.str.ParseCharError) -> Error`
 
-**`impl std.convert.From[std.fs.IoError] for Error`**
+**`impl std.convert.From[std.io.Error] for Error`**
 
-- `fn from(e: std.fs.IoError) -> Error`
+- `fn from(e: std.io.Error) -> Error`
 
 **`impl['a] std.convert.From[&'a str] for Error`**
 
@@ -5311,7 +5311,7 @@ spawn は起動して待たない（作業ディレクトリ・環境変数・�
 - `pub fn limits(mut self, l: Limits) -> Command` — 資源の上限（output と start だけが使う）
 - `pub fn spawn(&self) -> Result[Child, std.error.Error]` — 起動して待たずに返す。標準入出力は stdin・stdout・stderr の指定どおり（既定は受け継ぐ）。 標準入力にバイト列を指定したときは、std が書いて閉じる（4 KiB を超えれば別のスレッドで。Child.stdin は None）。 プログラムが見つからない・実行できないときは Err
 - `pub fn start(&self) -> Result[Process, StartError]` — 起動して待たずに返す。作業ディレクトリ・環境変数・標準入力・時間の上限は output と同じに使い、 結果は Process.poll で受け取る（終わるまで標準出力・標準エラー出力を集める）
-- `pub fn output(&self) -> Result[Output, std.fs.IoError]` — 実行して終了を待ち、標準出力・標準エラー出力を集める。起動できなければ Err（見つからないプログラムは終了コード 127）
+- `pub fn output(&self) -> Result[Output, std.io.Error]` — 実行して終了を待ち、標準出力・標準エラー出力を集める。起動できなければ Err（見つからないプログラムは終了コード 127）
 
 ```tsurugi
 @derive(Debug, Clone, Copy, Eq)
@@ -5384,12 +5384,12 @@ pub unsafe fn remove_var(name: &str)
 環境変数を消す（なければ何もしない）。  # Safety set_var と同じ
 
 ```tsurugi
-pub fn current_dir() -> Result[String, std.fs.IoError]
+pub fn current_dir() -> Result[String, std.io.Error]
 ```
 現在の作業ディレクトリ（std.fs.current_dir と同じ）
 
 ```tsurugi
-pub fn set_current_dir[P: AsRef[std.path.Path]](path: P) -> Result[(), std.fs.IoError]
+pub fn set_current_dir[P: AsRef[std.path.Path]](path: P) -> Result[(), std.io.Error]
 ```
 作業ディレクトリを変える。以後の相対パスはここから解釈する（プロセス全体に効く）
 
@@ -5408,34 +5408,30 @@ pub struct Vars
 ファイル入出力（v0.1 は全体の読み書きと、ディレクトリ・ファイルの基本操作）。 パスは `AsRef[Path]` を実装する値（`&str`・`String`・`Path`・`PathBuf` とその参照）で渡す（§13.9.3）
 
 ```tsurugi
-@derive(Debug, Clone, Eq)
-pub struct IoError
+pub type IoError = std.io.Error
 ```
-
-**`impl std.fmt.Display for IoError`**
-
-- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+ファイル・ディレクトリの操作の誤り。`std.io.Error` の別名（v1.102 で統一した、§13.9.1）。 `kind()` で種類（`NotFound`・`PermissionDenied`・`AlreadyExists` など）、`raw_os_error()` で OS の番号を得る
 
 ```tsurugi
-pub fn read_to_string[P: AsRef[Path]](path: P) -> Result[String, IoError]
+pub fn read_to_string[P: AsRef[Path]](path: P) -> Result[String, std.io.Error]
 ```
 
 ```tsurugi
-pub fn write[P: AsRef[Path]](path: P, data: &str) -> Result[(), IoError]
+pub fn write[P: AsRef[Path]](path: P, data: &str) -> Result[(), std.io.Error]
 ```
 
 ```tsurugi
-pub fn read[P: AsRef[Path]](path: P) -> Result[Vec[u8], IoError]
+pub fn read[P: AsRef[Path]](path: P) -> Result[Vec[u8], std.io.Error]
 ```
 ファイル全体をバイト列として読む
 
 ```tsurugi
-pub fn write_bytes[P: AsRef[Path]](path: P, data: &[]u8) -> Result[(), IoError]
+pub fn write_bytes[P: AsRef[Path]](path: P, data: &[]u8) -> Result[(), std.io.Error]
 ```
 バイト列をファイルに書く（既存の内容は置き換える）
 
 ```tsurugi
-pub fn write_private[P: AsRef[Path]](path: P, data: &[]u8) -> Result[(), IoError]
+pub fn write_private[P: AsRef[Path]](path: P, data: &[]u8) -> Result[(), std.io.Error]
 ```
 所有者だけが読み書きできる権限（0600）でバイト列を書く
 
@@ -5450,16 +5446,16 @@ pub fn is_dir[P: AsRef[Path]](path: P) -> bool
 パスがディレクトリか
 
 ```tsurugi
-pub fn create_dir_all[P: AsRef[Path]](path: P) -> Result[(), IoError]
+pub fn create_dir_all[P: AsRef[Path]](path: P) -> Result[(), std.io.Error]
 ```
 ディレクトリを親から順に作る（既にあれば何もしない）
 
 ```tsurugi
-pub fn remove_file[P: AsRef[Path]](path: P) -> Result[(), IoError]
+pub fn remove_file[P: AsRef[Path]](path: P) -> Result[(), std.io.Error]
 ```
 
 ```tsurugi
-pub fn rename[P: AsRef[Path], Q: AsRef[Path]](from: P, to: Q) -> Result[(), IoError]
+pub fn rename[P: AsRef[Path], Q: AsRef[Path]](from: P, to: Q) -> Result[(), std.io.Error]
 ```
 
 ```tsurugi
@@ -5469,17 +5465,17 @@ pub struct DirEntry
 ディレクトリの1項目（read_dir の結果）
 
 ```tsurugi
-pub fn read_dir[P: AsRef[Path]](path: P) -> Result[Vec[DirEntry], IoError]
+pub fn read_dir[P: AsRef[Path]](path: P) -> Result[Vec[DirEntry], std.io.Error]
 ```
 ディレクトリの項目を名前順に返す（"." と ".." は含まない）
 
 ```tsurugi
-pub fn remove_dir_all[P: AsRef[Path]](path: P) -> Result[(), IoError]
+pub fn remove_dir_all[P: AsRef[Path]](path: P) -> Result[(), std.io.Error]
 ```
 ディレクトリを中身ごと削除する（存在しなければ何もしない）
 
 ```tsurugi
-pub fn current_dir() -> Result[String, IoError]
+pub fn current_dir() -> Result[String, std.io.Error]
 ```
 現在の作業ディレクトリ
 
@@ -5512,27 +5508,27 @@ pub struct Metadata
 - `pub fn readonly(&self) -> bool` — 書込みが禁じられているか（Unix では書込みの許可の bit がどれも立っていない）
 
 ```tsurugi
-pub fn metadata[P: AsRef[Path]](path: P) -> Result[Metadata, IoError]
+pub fn metadata[P: AsRef[Path]](path: P) -> Result[Metadata, std.io.Error]
 ```
 パスの情報。シンボリックリンクはたどった先を調べる
 
 ```tsurugi
-pub fn symlink_metadata[P: AsRef[Path]](path: P) -> Result[Metadata, IoError]
+pub fn symlink_metadata[P: AsRef[Path]](path: P) -> Result[Metadata, std.io.Error]
 ```
 パスの情報。シンボリックリンクはたどらず、リンクそのものを調べる
 
 ```tsurugi
-pub fn create_dir[P: AsRef[Path]](path: P) -> Result[(), IoError]
+pub fn create_dir[P: AsRef[Path]](path: P) -> Result[(), std.io.Error]
 ```
 ディレクトリを1つ作る（親がなければ、またはすでにあれば誤り。途中も作るには create_dir_all）
 
 ```tsurugi
-pub fn remove_dir[P: AsRef[Path]](path: P) -> Result[(), IoError]
+pub fn remove_dir[P: AsRef[Path]](path: P) -> Result[(), std.io.Error]
 ```
 空のディレクトリを消す（中身があれば誤り。中身ごと消すには remove_dir_all）
 
 ```tsurugi
-pub fn copy[P: AsRef[Path], Q: AsRef[Path]](from: P, to: Q) -> Result[u64, IoError]
+pub fn copy[P: AsRef[Path], Q: AsRef[Path]](from: P, to: Q) -> Result[u64, std.io.Error]
 ```
 ファイルの内容（と許可）を写し、写したバイト数を返す。写す先はあれば上書きする
 
@@ -5543,15 +5539,15 @@ pub struct File
 
 **`impl File`**
 
-- `pub fn open[P: AsRef[Path]](path: P) -> Result[File, IoError]` — 読込み用に開く
-- `pub fn open_rw[P: AsRef[Path]](path: P) -> Result[File, IoError]` — 読み書き用に開く（なければ所有者だけが読み書きできる権限で作る）
-- `pub fn create[P: AsRef[Path]](path: P) -> Result[File, IoError]` — 書込み用に作る（あれば中身を空にする）。`io.Write` で先頭から順に書く
+- `pub fn open[P: AsRef[Path]](path: P) -> Result[File, std.io.Error]` — 読込み用に開く
+- `pub fn open_rw[P: AsRef[Path]](path: P) -> Result[File, std.io.Error]` — 読み書き用に開く（なければ所有者だけが読み書きできる権限で作る）
+- `pub fn create[P: AsRef[Path]](path: P) -> Result[File, std.io.Error]` — 書込み用に作る（あれば中身を空にする）。`io.Write` で先頭から順に書く
 - `pub fn stream_position(&self) -> u64` — `io.Read`・`io.Write` で次に読み書きする位置
 - `pub fn seek_to(&mut self, pos: u64)` — `io.Read`・`io.Write` で次に読み書きする位置を変える
-- `pub fn len(&self) -> Result[u64, IoError]`
-- `pub fn read_at(&self, off: u64, len: usize) -> Result[Vec[u8], IoError]` — off から最大 len バイトを読む（ファイルの終わりでは短くなる）
-- `pub fn write_at(&self, off: u64, data: &[]u8) -> Result[(), IoError]`
-- `pub fn sync(&self) -> Result[(), IoError]`
+- `pub fn len(&self) -> Result[u64, std.io.Error]`
+- `pub fn read_at(&self, off: u64, len: usize) -> Result[Vec[u8], std.io.Error]` — off から最大 len バイトを読む（ファイルの終わりでは短くなる）
+- `pub fn write_at(&self, off: u64, data: &[]u8) -> Result[(), std.io.Error]`
+- `pub fn sync(&self) -> Result[(), std.io.Error]`
 
 **`impl std.io.Read for File`**
 
@@ -7719,16 +7715,32 @@ pub enum ErrorKind
 ```
 入出力の誤りの種類
 
+**`impl ErrorKind`**
+
+- `pub fn as_str(&self) -> &'static str` — 種類の短い説明（英語。`Display` と同じ）
+
+**`impl std.fmt.Display for ErrorKind`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
 ```tsurugi
 @derive(Debug, Clone, Eq)
 pub struct Error
 ```
-入出力の誤り
+入出力の誤り （§13.9.1）`std.fs`・`std.env`・`std.process` のファイル・ディレクトリの操作もこの型で失敗を返す
 
 **`impl Error`**
 
 - `pub fn new(kind: ErrorKind, msg: &str) -> Error`
+- `pub fn other(msg: &str) -> Error` — 種類 Other の誤り
 - `pub fn kind(&self) -> ErrorKind`
+- `pub fn raw_os_error(&self) -> Option[i32]` — OS から得た誤りなら、その番号（POSIX の errno・Windows の GetLastError）
+- `pub fn last_os_error() -> Error` — 直前に失敗した OS の呼出しの誤り。メッセージは種類の説明と番号（`"entity not found (os error 2)"`）
+- `pub fn last_os_error_at(what: &str) -> Error` — 直前に失敗した OS の呼出しの誤りに、対象（パスなど）を添える：`"<what>: entity not found (os error 2)"`。 失敗した呼出しの直後に、ほかの OS の呼出しより先に呼ぶ
+
+**`impl std.convert.From[ErrorKind] for Error`**
+
+- `fn from(k: ErrorKind) -> Error`
 
 **`impl std.fmt.Display for Error`**
 

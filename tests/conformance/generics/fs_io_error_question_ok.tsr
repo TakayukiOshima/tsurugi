@@ -1,0 +1,11 @@
+// expect: ok
+// §13.9.1：std.fs の失敗は std.io.Error なので、io.Error を返す関数の中で ? をそのまま使える（fs.IoError は別名）
+use std.io.{Error, ErrorKind, Read}
+fn first_byte(p: &str) -> Result[u8, Error] {
+    let mut f = std.fs.File.open(p)?
+    let mut b = [0u8; 1]
+    f.read_exact(&mut b)?
+    Ok(b[0])
+}
+fn kind_of(r: Result[u8, std.fs.IoError]) -> Option[ErrorKind] { r.err().map(|e| e.kind()) }
+fn main() { println("{:?}", kind_of(first_byte("no-such-file"))) }

@@ -1,0 +1,6 @@
+// expect: error E1020
+// §13.9.1：io.Error の OS の番号のフィールドは非公開で、raw_os_error() で読む
+fn main() {
+    let e = std.io.Error.last_os_error()
+    println("{}", e.os)
+}

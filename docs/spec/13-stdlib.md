@@ -586,6 +586,11 @@ fn main() {
 5. トレイト `Read`（`read`。既定のメソッド `read_to_end`・`read_to_string`・`read_exact`）を `Stdin` と `&[]u8` が、`Write`（`write`。既定のメソッド `flush`・`write_all`・`write_str`）を `Stdout`・`Stderr`・`Vec[u8]` が実装する。
 6. 標準出力・標準エラー出力は、`print`・`println` と同じく出力をためずにすぐ書く。`flush` は何もしない。
 7. 誤りは `std.io.Error`（`kind()` が `ErrorKind`：`Other`・`InvalidData`・`UnexpectedEof`・`WriteZero`、ネットワーク（§13.9.6）では `NotFound`・`PermissionDenied`・`ConnectionRefused`・`ConnectionReset`・`ConnectionAborted`・`NotConnected`・`AddrInUse`・`AddrNotAvailable`・`BrokenPipe`・`TimedOut`・`InvalidInput`）で表す。
+7a. ファイル・ディレクトリの操作（`std.fs` の関数と `File` のメソッド、`std.env.current_dir`・`set_current_dir`、`std.process.Command.output`）も失敗を `std.io.Error` で返す。`std.fs.IoError` は `std.io.Error` の別名である。したがって `io.Error` を返す関数の中で、ファイルの操作にも読み書きにも `?` をそのまま使える。
+    - 種類は OS の誤りから決める：`NotFound`（ない）・`PermissionDenied`（許可がない・読込み専用）・`AlreadyExists`（すでにある）・`IsADirectory`（ファイルを求めたがディレクトリ）・`NotADirectory`（途中がディレクトリでない）・`DirectoryNotEmpty`（空でないディレクトリを消そうとした）・`InvalidInput`（名前が正しくない・長すぎる）、それ以外は `Other`。
+    - メッセージは `"<パス>: <種類の説明> (os error <番号>)"`（`"a.txt: entity not found (os error 2)"`）。`raw_os_error()` は OS の番号（POSIX の errno・Windows の GetLastError）を `Some` で返し、OS から得た誤りでなければ `None`。
+    - `Error.last_os_error()` は直前に失敗した OS の呼出しの誤り、`Error.last_os_error_at(what)` はそれに対象を添えたもの。`Error.other(msg)` は種類 `Other` の誤り、`ErrorKind` からは `From` で変換でき（メッセージは種類の説明）、`ErrorKind` は `Display`（`as_str()`）で説明を書く。
+    - `std.error.Error` は `From[std.io.Error]` を実装し、メッセージを保つ。
 8. 標準入力を読むことは入出力なので、コンパイル時評価の中では行えない。`comptime` の中で読もうとすると評価が失敗する（E4004・§10）。
 9. `BufRead`（`Read` を前提とする）は内部のバッファを見せる読み手で、`fill_buf`・`consume` を実装すれば、既定のメソッド `read_until(byte, &mut Vec[u8])`・`read_line(&mut String)`（正しい UTF-8 でなければ `InvalidData`）・`lines()`（`BufLines`、末尾の `\n`・`\r\n` を除く）・`split(byte)`（区切りを除いた `Vec[u8]`）・`has_data_left` を使える。`&[]u8`・`BufReader[R]`・`&mut B` が実装する。
 10. `BufReader.new(r)`（`with_capacity(n, r)`、既定は 8 KiB）は読み手 `r: Read` の前にバッファを置く。バッファが空で、求める量がバッファ以上なら、バッファを通さず直接読む。`get_ref`・`get_mut`・`into_inner`（残りのデータは捨てる）・`buffer`・`capacity` を持つ。
@@ -652,7 +657,7 @@ fn main() {
 **条項 13.9.4**：
 1. `std.fs.metadata(path)` はパスの情報 `Metadata` を返す。シンボリックリンクはたどった先を調べ、`symlink_metadata(path)` はリンクそのものを調べる。パスがなければ `Err(IoError)`。`Metadata` は `Copy` で、呼んだ時点の値を持つ：`is_file()`・`is_dir()`・`is_symlink()`・`file_type()`（`FileType`。`is_file`・`is_dir`・`is_symlink`）・`len()`（バイト数、`u64`）・`modified()`（`SystemTime`、§13.9.2）・`readonly()`（Unix では書込みの許可の bit がどれも立っていない、Windows では読み取り専用の属性）。フィールドは公開しない（E1020）。
 2. `create_dir(path)` はディレクトリを1つだけ作る。親がない・すでにあるときは `Err`（途中も作るのは `create_dir_all`）。`remove_dir(path)` は空のディレクトリだけを消し、中身があれば `Err`（中身ごと消すのは `remove_dir_all`）。
-3. `copy(from, to)` はファイルの内容と許可を写し、写したバイト数を `Result[u64, IoError]` で返す。`to` があれば上書きする。`from` がディレクトリ・存在しないときは `Err`。
+3. `copy(from, to)` はファイルの内容と許可を写し、写したバイト数を `Result[u64, io.Error]` で返す。`to` があれば上書きする。`from` がディレクトリ・存在しないときは `Err`。
 4. `std.env.set_current_dir(path)` は作業ディレクトリを変える。以後の相対パスはそこから解釈する。プロセス全体に効く（すべてのスレッドに見える）。ディレクトリでなければ `Err`。`std.env.current_dir()` は `std.fs.current_dir()` と同じ。
 5. `std.env.set_var(name, value)` は環境変数を設定し（あれば置き換える）、`remove_var(name)` は消す（なければ何もしない）。以後の `var`・`vars` と、以後に起動する子プロセスに見える。環境はプロセスで1つの共有された値で、C のライブラリも同時に読むことがあるため、どちらも `unsafe fn` である（`unsafe` の外で呼ぶと E5001）。呼び手は、他のスレッドが同時に環境変数を読み書きしていないことを保証する（スレッドを起動する前に呼ぶのが安全）。名前が空・`=` を含む、または名前・値が NUL を含むとパニックする。
 
@@ -672,7 +677,7 @@ fn main() {
 }
 ```
 
-> **[v0.1 実装]** ランタイムの関数 `tsr_path_meta`・`tsr_create_dir`・`tsr_remove_dir`・`tsr_copy_file`・`tsr_chdir`・`tsr_setenv`・`tsr_unsetenv` が POSIX（`stat`・`lstat`・`mkdir`・`rmdir`・`chdir`・`setenv`）と Windows（`GetFileAttributesExW`・`CopyFileW`・`SetCurrentDirectoryW`・`SetEnvironmentVariableW`）で実装する。MIR インタプリタはファイルの関数を扱わない（環境変数の設定・削除は扱う）。Kura のメモリ上のファイルシステムは時刻と許可を持たないので、`modified()` は `UNIX_EPOCH`、`readonly()` は `false` になる。
+> **[v0.1 実装]** ランタイムの関数 `tsr_path_meta`・`tsr_create_dir`・`tsr_remove_dir`・`tsr_copy_file`・`tsr_chdir`・`tsr_setenv`・`tsr_unsetenv` が POSIX（`stat`・`lstat`・`mkdir`・`rmdir`・`chdir`・`setenv`）と Windows（`GetFileAttributesExW`・`CopyFileW`・`SetCurrentDirectoryW`・`SetEnvironmentVariableW`）で実装する。MIR インタプリタはファイルの関数を扱わない（環境変数の設定・削除は扱う）。誤りの種類はランタイムの関数 `tsr_last_os_error()`（`(OS の番号 << 8) | 種類`）で得る。POSIX は `errno`、Windows は `GetLastError()` を対応づける。Kura のファイルの層は誤りの種類を持たないので `Other` を返し、std はパスがなければ `NotFound` に読み替える（OS の番号は `None`）。Kura のメモリ上のファイルシステムは時刻と許可を持たないので、`modified()` は `UNIX_EPOCH`、`readonly()` は `false` になる。
 
 ### 13.9.5 子プロセスの標準入出力（std.process）
 
@@ -728,7 +733,7 @@ fn main() {
 
 ## 13.10 エラー型
 
-`std.error.Error` はメッセージを持つ汎用のエラー型で、`&str`・`String`・`ParseIntError`・`IoError` などから `From` で変換できる。`Result.context` の結果の型である（§9.4）。`Error.from_display(e)` は `Display` を実装する任意の値を、その表示をメッセージとする `Error` にする（`r.map_err(Error.from_display)`）。`?` は `From` の実装がなければこれで変換する（§9.2）。
+`std.error.Error` はメッセージを持つ汎用のエラー型で、`&str`・`String`・`ParseIntError`・`io.Error`（`fs.IoError`）などから `From` で変換できる。`Result.context` の結果の型である（§9.4）。`Error.from_display(e)` は `Display` を実装する任意の値を、その表示をメッセージとする `Error` にする（`r.map_err(Error.from_display)`）。`?` は `From` の実装がなければこれで変換する（§9.2）。
 
 ## 13.10a 実行時の型の識別（std.any）
 

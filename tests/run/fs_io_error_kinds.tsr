@@ -1,0 +1,76 @@
+// backends: native
+// §13.9.1：std.fs・std.env・std.process の失敗は std.io.Error（fs.IoError はその別名）。
+// kind() の種類、raw_os_error()、パスを添えたメッセージ、? での io.Error・std.error.Error への変換、ErrorKind からの変換
+use std.fs
+use std.io.{Error, ErrorKind, Read, Write}
+
+fn load(p: &str) -> Result[String, Error] {
+    let s = fs.read_to_string(p)?
+    Ok(s)
+}
+
+fn twice(dir: &str) -> Result[(), Error] {
+    fs.create_dir(dir)?
+    fs.create_dir(dir)?
+    Ok(())
+}
+
+fn erased(p: &str) -> Result[(), std.error.Error] {
+    fs.remove_file(p)?
+    Ok(())
+}
+
+fn copy_all(from: &str, to: &str) -> Result[u64, Error] {
+    let mut src = fs.File.open(from)?
+    let mut dst = fs.File.create(to)?
+    let mut buf = Vec.new()
+    let n = src.read_to_end(&mut buf)?
+    dst.write_all(buf.as_slice())?
+    Ok(n as u64)
+}
+
+fn main() {
+    let dir = "fs_io_error_kinds.d"
+    let _ = fs.remove_dir_all(dir)
+
+    let e = load("fs_io_error_kinds.d/none.txt").unwrap_err()
+    println("{:?} os={} msg={}", e.kind(), e.raw_os_error().is_some(), e.to_string().starts_with("fs_io_error_kinds.d/none.txt: entity not found (os error "))
+
+    let e = twice(dir).unwrap_err()
+    println("{:?} {}", e.kind(), e.to_string().starts_with("fs_io_error_kinds.d: entity already exists"))
+
+    fs.write("fs_io_error_kinds.d/f.txt", "abc").unwrap()
+    println("remove_dir non-empty: {:?}", fs.remove_dir(dir).unwrap_err().kind())
+    println("read a dir: {:?}", fs.read_to_string(dir).unwrap_err().kind())
+    println("through a file: {:?}", fs.read("fs_io_error_kinds.d/f.txt/x").unwrap_err().kind())
+    println("open missing: {:?}", fs.File.open("fs_io_error_kinds.d/none").map(|_| 0).unwrap_err().kind())
+    println("metadata missing: {:?}", fs.metadata("fs_io_error_kinds.d/none").unwrap_err().kind())
+    println("chdir missing: {:?}", std.env.set_current_dir("fs_io_error_kinds.d/none").unwrap_err().kind())
+    println("chdir to a file: {:?}", std.env.set_current_dir("fs_io_error_kinds.d/f.txt").unwrap_err().kind())
+    println("copy missing: {:?}", fs.copy("fs_io_error_kinds.d/none", "fs_io_error_kinds.d/z").unwrap_err().kind())
+    println("rename missing: {:?}", fs.rename("fs_io_error_kinds.d/none", "fs_io_error_kinds.d/z").unwrap_err().kind())
+    println("copy via File and ?: {:?}", copy_all("fs_io_error_kinds.d/f.txt", "fs_io_error_kinds.d/g.txt"))
+    println("copy_all missing: {:?}", copy_all("fs_io_error_kinds.d/none", "fs_io_error_kinds.d/h.txt").map_err(|e| e.kind()))
+
+    // std.error.Error への ? の変換はメッセージを保つ
+    let s = erased("fs_io_error_kinds.d/none").unwrap_err().to_string()
+    println("erased: {}", s.starts_with("fs_io_error_kinds.d/none: entity not found"))
+
+    // 別名 fs.IoError は io.Error と同じ型
+    let old: fs.IoError = fs.metadata("fs_io_error_kinds.d/none").unwrap_err()
+    let same: Error = old
+    println("alias: {:?}", same.kind() == ErrorKind.NotFound)
+
+    // ErrorKind からの変換・Error.new・Error.other は OS の番号を持たない
+    let k: Error = ErrorKind.PermissionDenied.into()
+    println("{} {:?} | {} {:?} | {}", k, k.raw_os_error(), Error.other("boom"), Error.other("boom").kind(), ErrorKind.DirectoryNotEmpty)
+
+    // 起動できないプログラム
+    match std.process.Command.new("fs-io-error-kinds-no-such-program").output() {
+        Ok(o) => println("output: status {}", o.status),
+        Err(e) => println("output: {:?}", e.kind()),
+    }
+
+    fs.remove_dir_all(dir).unwrap()
+    println("cleaned: {}", !fs.exists(dir))
+}

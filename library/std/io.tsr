@@ -34,18 +34,105 @@ pub enum ErrorKind {
     TimedOut
     /// 引数が正しくない
     InvalidInput
+    /// 作ろうとしたもの（ファイル・ディレクトリ）がすでにある（§13.9.1）
+    AlreadyExists
+    /// ファイルを求めたがディレクトリだった
+    IsADirectory
+    /// パスの途中がディレクトリでない・ディレクトリを求めたがファイルだった
+    NotADirectory
+    /// 空でないディレクトリを消そうとした
+    DirectoryNotEmpty
+}
+
+impl ErrorKind {
+    /// 種類の短い説明（英語。`Display` と同じ）
+    pub fn as_str(&self) -> &'static str {
+        match *self {
+            ErrorKind.Other => "other error",
+            ErrorKind.InvalidData => "invalid data",
+            ErrorKind.UnexpectedEof => "unexpected end of file",
+            ErrorKind.WriteZero => "write zero",
+            ErrorKind.NotFound => "entity not found",
+            ErrorKind.PermissionDenied => "permission denied",
+            ErrorKind.ConnectionRefused => "connection refused",
+            ErrorKind.ConnectionReset => "connection reset",
+            ErrorKind.ConnectionAborted => "connection aborted",
+            ErrorKind.NotConnected => "not connected",
+            ErrorKind.AddrInUse => "address in use",
+            ErrorKind.AddrNotAvailable => "address not available",
+            ErrorKind.BrokenPipe => "broken pipe",
+            ErrorKind.TimedOut => "timed out",
+            ErrorKind.InvalidInput => "invalid input parameter",
+            ErrorKind.AlreadyExists => "entity already exists",
+            ErrorKind.IsADirectory => "is a directory",
+            ErrorKind.NotADirectory => "not a directory",
+            ErrorKind.DirectoryNotEmpty => "directory not empty",
+        }
+    }
+}
+
+impl std.fmt.Display for ErrorKind {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str(self.as_str()) }
+}
+
+/// ランタイムの種類の番号（tsr_last_os_error の下位 8 ビット・ネットワークの負の値の符号を反転したもの）を種類にする
+fn kind_of_code(c: i64) -> ErrorKind {
+    match c {
+        2 => ErrorKind.ConnectionRefused,
+        3 => ErrorKind.ConnectionReset,
+        4 => ErrorKind.AddrInUse,
+        5 => ErrorKind.AddrNotAvailable,
+        6 => ErrorKind.TimedOut,
+        8 => ErrorKind.NotConnected,
+        9 => ErrorKind.BrokenPipe,
+        10 => ErrorKind.InvalidInput,
+        11 => ErrorKind.NotFound,
+        12 => ErrorKind.ConnectionAborted,
+        13 => ErrorKind.PermissionDenied,
+        14 => ErrorKind.AlreadyExists,
+        15 => ErrorKind.IsADirectory,
+        16 => ErrorKind.NotADirectory,
+        17 => ErrorKind.DirectoryNotEmpty,
+        _ => ErrorKind.Other
+    }
 }
 
 /// 入出力の誤り
 @derive(Debug, Clone, Eq)
+/// （§13.9.1）`std.fs`・`std.env`・`std.process` のファイル・ディレクトリの操作もこの型で失敗を返す
 pub struct Error {
     pub kind: ErrorKind
     pub msg: String
+    /// OS の誤りの番号（errno・GetLastError）。OS から得たのでなければ 0
+    os: i32
 }
 
 impl Error {
-    pub fn new(kind: ErrorKind, msg: &str) -> Error { Error { kind: kind, msg: String.from(msg) } }
+    pub fn new(kind: ErrorKind, msg: &str) -> Error { Error { kind: kind, msg: String.from(msg), os: 0 } }
+    /// 種類 Other の誤り
+    pub fn other(msg: &str) -> Error { Error.new(ErrorKind.Other, msg) }
     pub fn kind(&self) -> ErrorKind { self.kind }
+    /// OS から得た誤りなら、その番号（POSIX の errno・Windows の GetLastError）
+    pub fn raw_os_error(&self) -> Option[i32] { if self.os != 0 { Some(self.os) } else { None } }
+    /// 直前に失敗した OS の呼出しの誤り。メッセージは種類の説明と番号（`"entity not found (os error 2)"`）
+    pub fn last_os_error() -> Error { Error.last_os_error_at("") }
+    /// 直前に失敗した OS の呼出しの誤りに、対象（パスなど）を添える：`"<what>: entity not found (os error 2)"`。
+    /// 失敗した呼出しの直後に、ほかの OS の呼出しより先に呼ぶ
+    pub fn last_os_error_at(what: &str) -> Error {
+        // SAFETY: 引数のない問合せで、スレッドごとの値を読むだけ
+        let r = unsafe { std.sys.tsr_last_os_error() }
+        let kind = kind_of_code(r & 255)
+        let os = (r >> 8) as i32
+        let mut msg = String.new()
+        if !what.is_empty() { msg.push_str(what); msg.push_str(": ") }
+        msg.push_str(kind.as_str())
+        if os != 0 { msg.push_str(format(" (os error {})", os).as_str()) }
+        Error { kind: kind, msg: msg, os: os }
+    }
+}
+
+impl std.convert.From[ErrorKind] for Error {
+    fn from(k: ErrorKind) -> Error { Error.new(k, k.as_str()) }
 }
 
 impl std.fmt.Display for Error {

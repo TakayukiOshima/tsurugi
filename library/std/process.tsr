@@ -339,7 +339,7 @@ impl Command {
     }
 
     /// 実行して終了を待ち、標準出力・標準エラー出力を集める。起動できなければ Err（見つからないプログラムは終了コード 127）
-    pub fn output(&self) -> Result[Output, std.fs.IoError] {
+    pub fn output(&self) -> Result[Output, std.io.Error] {
         let mut argv = Vec[u8].new()
         for a in self.args.iter() { argv.extend_from_slice(a.as_bytes()); argv.push(0u8) }
         let mut envb = Vec[u8].new()
@@ -356,7 +356,7 @@ impl Command {
             let r = std.sys.tsr_process_run(argv.as_ptr(), argv.len(), self.args.len(), self.cwd.as_ptr(), self.cwd.len(),
                 envb.as_ptr(), envb.len(), self.env.len(), self.input().as_ptr(), self.input().len(), self.timeout_ms,
                 &mut res as *mut i32, &mut op as *mut *mut u8, &mut ol as *mut usize, &mut ep as *mut *mut u8, &mut el as *mut usize)
-            if r != 0 { return Err(std.fs.IoError { path: self.args[0].clone() }) }
+            if r != 0 { return Err(std.io.Error.last_os_error_at(self.args[0].as_str())) }
             let mut out = Vec.new()
             let mut err = Vec.new()
             if !op.is_null() { out = Vec.from_slice(std.intrinsics.slice_from_raw_parts(op as *const u8, ol)); std.sys.free(op) }

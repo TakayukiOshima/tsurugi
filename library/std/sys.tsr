@@ -109,6 +109,8 @@ extern "C" {
     pub fn tsr_create_dir(path: *const u8, path_len: usize) -> i32
     pub fn tsr_remove_dir(path: *const u8, path_len: usize) -> i32
     pub fn tsr_copy_file(from: *const u8, from_len: usize, to: *const u8, to_len: usize) -> i64
+    /// 直前に失敗した OS の呼出しの誤り：(OS の誤りの番号 << 8) | 種類（std.io.kind_of_code の番号）
+    pub fn tsr_last_os_error() -> i64
     pub fn tsr_chdir(path: *const u8, path_len: usize) -> i32
     pub fn tsr_setenv(name: *const u8, name_len: usize, val: *const u8, val_len: usize) -> i32
     pub fn tsr_unsetenv(name: *const u8, name_len: usize) -> i32
