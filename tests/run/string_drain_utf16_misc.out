@@ -1,0 +1,17 @@
+éllo  | hwörld
+Some('c') Some('f') de
+ab
+ab345XYZW89
+ababb
+[97, 233, 55348, 56606, 122]
+Ok("aé𝄞z")
+true
+a�b�
+a [unpaired surrogate found: d834 d834] b [unpaired surrogate found: dd1e dd1e] 
+Some('A') None Some('7') Some('b')
+'\u{10ffff}' '�' (15, 0, 0)
+あ
+true
+2 1
+true None
+[exit 0]

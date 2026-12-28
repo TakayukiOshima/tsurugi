@@ -2629,6 +2629,7 @@ pub enum GetDisjointMutError
 
 **`impl str`**
 
+- `pub fn encode_utf16['a](&'a self) -> EncodeUtf16['a]` — UTF-16 の符号単位の反復子（基本多言語面の外の文字はサロゲートの組になる）
 - `pub fn len(&self) -> usize`
 - `pub fn is_empty(&self) -> bool`
 - `pub fn as_bytes(&self) -> &[]u8`
@@ -3066,6 +3067,16 @@ pub struct EscapeUnicode['a]
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
+```tsurugi
+pub struct EncodeUtf16['a]
+```
+`str.encode_utf16` の反復子
+
+**`impl['a] Iterator for EncodeUtf16['a]`**
+
+- `type Item = u16`
+- `fn next(&mut self) -> Option[u16]`
+
 ## `std.string`
 
 所有する文字列（UTF-8）
@@ -3088,6 +3099,12 @@ pub struct String
 - `pub fn clear(&mut self)`
 - `pub fn truncate(&mut self, n: usize)` — 長さを n バイトに縮める。n が文字の境界でなければパニック
 - `pub fn split_off(&mut self, at: usize) -> String` — at バイト目以降を切り離して返す。at が文字の境界でなければパニック
+- `@track_caller pub fn drain[R: std.ops.RangeBounds[usize]](&mut self, r: R) -> Drain` — 範囲 r（バイト位置）を取り除き、その文字の反復子を返す。範囲は反復子を使い切らなくても、ここで取り除かれる。 範囲が長さを超える・文字の境界でなければパニック
+- `@track_caller pub fn replace_range[R: std.ops.RangeBounds[usize]](&mut self, r: R, s: &str)` — 範囲 r（バイト位置）を s で置き換える。範囲が長さを超える・文字の境界でなければパニック
+- `@track_caller pub fn extend_from_within[R: std.ops.RangeBounds[usize]](&mut self, r: R)` — 範囲 r（バイト位置）の写しを後ろに足す。範囲が長さを超える・文字の境界でなければパニック
+- `@track_caller fn byte_range[R: std.ops.RangeBounds[usize]](&self, r: &R, what: &str) -> (usize, usize)`
+- `pub fn from_utf16(v: &[]u16) -> Result[String, FromUtf16Error]` — UTF-16 の符号単位の並びから作る。対になっていないサロゲートがあれば Err
+- `pub fn from_utf16_lossy(v: &[]u16) -> String` — UTF-16 の符号単位の並びから作る。対になっていないサロゲートは置き換え文字（U+FFFD）にする
 - `pub fn into_bytes(self) -> Vec[u8]`
 - `pub unsafe fn from_utf8_unchecked(v: Vec[u8]) -> String` — UTF-8 の検査をせずにバイト列から作る。  # Safety v は正しい UTF-8 であること
 - `pub fn shrink_to_fit(&mut self)` — 容量を長さまで縮める
@@ -3216,6 +3233,34 @@ pub struct String
 **`impl std.default.Default for String`**
 
 - `fn default() -> String`
+
+```tsurugi
+@derive(Debug, Clone, Eq)
+pub struct FromUtf16Error
+```
+`String.from_utf16` の誤り：対になっていないサロゲートがあった
+
+**`impl std.fmt.Display for FromUtf16Error`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct Drain
+```
+`String.drain` の反復子：取り除いた範囲の文字を前からも後ろからも返す
+
+**`impl Drain`**
+
+- `pub fn as_str(&self) -> &str` — まだ返していない部分
+
+**`impl Iterator for Drain`**
+
+- `type Item = char`
+- `fn next(&mut self) -> Option[char]`
+
+**`impl DoubleEndedIterator for Drain`**
+
+- `fn next_back(&mut self) -> Option[char]`
 
 ## `std.vec`
 
@@ -3929,6 +3974,8 @@ pub struct HashMap[K: Hash + Eq, V]
 - `pub fn get[Q: Hash + Eq](&self, k: &Q) -> Option[&V] where K: Borrow[Q]` — k と等しいキーの値。k はキーを借用した形でよい（`HashMap[String, V]` を `&str` で引く。§13.6.1）
 - `pub fn get_mut[Q: Hash + Eq](&mut self, k: &Q) -> Option[&mut V] where K: Borrow[Q]`
 - `pub fn contains_key[Q: Hash + Eq](&self, k: &Q) -> bool where K: Borrow[Q]`
+- `fn slot_index[Q: Hash + Eq](&self, k: &Q) -> Option[usize] where K: Borrow[Q]` — キー k の枠の位置（なければ None）
+- `@track_caller pub fn get_disjoint_mut['a, Q: Hash + Eq, comptime N: usize](&'a mut self, ks: [N]&Q) -> [N]Option[&'a mut V] where K: Borrow[Q]` — N 個のキーの値への可変参照を同時に得る（ないキーは None）。同じ要素を指すキーが 2 つあればパニック
 - `pub fn remove[Q: Hash + Eq](&mut self, k: &Q) -> Option[V] where K: Borrow[Q]`
 - `pub fn keys(&self) -> Vec[&K]` — キーの一覧（挿入順ではない）
 - `pub fn entries(&self) -> Vec[(&K, &V)]`
@@ -5416,6 +5463,11 @@ pub fn var(name: &str) -> Option[String]
 ```
 
 ```tsurugi
+pub fn var_os(name: &str) -> Option[String]
+```
+環境変数の値。var と違い、正しい UTF-8 でない部分は置き換え文字（U+FFFD）にして返す（OsString は持たない）
+
+```tsurugi
 pub fn vars() -> Vars
 ```
 すべての環境変数の (名前, 値) の組（呼んだ時点の写し）。名前・値が UTF-8 でない項目は置き換え文字で表す
@@ -6715,6 +6767,9 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 
 **`impl char`**
 
+- `pub const MAX: char = '\u` — 最大の Unicode スカラー値（U+10FFFF）
+- `pub const REPLACEMENT_CHARACTER: char = '\u` — 置き換え文字（U+FFFD）。正しくない UTF-8・UTF-16 の代わりに使う
+- `pub const UNICODE_VERSION: (u8, u8, u8) = (15, 0, 0)` — 文字の分類（is_alphabetic など）が従う Unicode の版（(15, 0, 0)）
 - `pub fn is_digit(self) -> bool`
 - `pub fn is_alphabetic(self) -> bool` — 英字（Unicode の Alphabetic。`é`・`漢`・`ア` を含む）か
 - `pub fn is_whitespace(self) -> bool` — 空白（Unicode の White_Space。全角空白 U+3000 などを含む）か
@@ -7780,6 +7835,50 @@ pub struct EscapeDebug
 **`impl std.fmt.Debug for EscapeDebug`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub fn from_u32(v: u32) -> Option[char]
+```
+`char.from_u32` と同じ：有効な Unicode スカラー値なら文字
+
+```tsurugi
+pub fn from_digit(d: u32, radix: u32) -> Option[char]
+```
+`char.from_digit` と同じ：radix 進の 1 桁の数字
+
+```tsurugi
+pub unsafe fn from_u32_unchecked(v: u32) -> char
+```
+`char.from_u32_unchecked` と同じ  # Safety v は有効な Unicode スカラー値であること
+
+```tsurugi
+pub fn decode_utf16[I: std.iter.IntoIterator[Item = u16]](iter: I) -> DecodeUtf16[I.IntoIter]
+```
+UTF-16 の符号単位の並びを文字に復号する反復子。対になっていないサロゲートは `Err(DecodeUtf16Error)`
+
+```tsurugi
+pub struct DecodeUtf16[I]
+```
+`decode_utf16` の反復子
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct DecodeUtf16Error
+```
+対になっていないサロゲート
+
+**`impl DecodeUtf16Error`**
+
+- `pub fn unpaired_surrogate(&self) -> u16` — 対になっていなかったサロゲートの符号単位
+
+**`impl std.fmt.Display for DecodeUtf16Error`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[I: Iterator[Item = u16]] Iterator for DecodeUtf16[I]`**
+
+- `type Item = Result[char, DecodeUtf16Error]`
+- `fn next(&mut self) -> Option[Result[char, DecodeUtf16Error]]`
 
 ## `std.io`
 

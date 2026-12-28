@@ -147,6 +147,51 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
 
     pub fn contains_key[Q: Hash + Eq](&self, k: &Q) -> bool where K: Borrow[Q] { self.get(k).is_some() }
 
+    /// キー k の枠の位置（なければ None）
+    fn slot_index[Q: Hash + Eq](&self, k: &Q) -> Option[usize] where K: Borrow[Q] {
+        if self.len == 0 { return None }
+        let n = self.slots.len()
+        let mut i = self.index_of(k)
+        let mut steps = 0usize
+        while steps < n {
+            match &self.slots[i] {
+                Slot.Empty => return None
+                Slot.Full(k2, _) => {
+                    let kb: &Q = k2.as_borrowed()
+                    if *kb == *k { return Some(i) }
+                }
+                Slot.Deleted => {}
+            }
+            i = (i + 1) % n
+            steps += 1
+        }
+        None
+    }
+
+    /// N 個のキーの値への可変参照を同時に得る（ないキーは None）。同じ要素を指すキーが 2 つあればパニック
+    @track_caller
+    pub fn get_disjoint_mut['a, Q: Hash + Eq, comptime N: usize](&'a mut self, ks: [N]&Q) -> [N]Option[&'a mut V] where K: Borrow[Q] {
+        let idx: [N]Option[usize] = std.array.from_fn(|i| self.slot_index(ks[i]))
+        let mut i = 0usize
+        while i < N {
+            let mut j = 0usize
+            while j < i {
+                if idx[i].is_some() && idx[i] == idx[j] { panic("HashMap.get_disjoint_mut: duplicate keys found") }
+                j += 1
+            }
+            i += 1
+        }
+        let p = self.slots.as_mut_ptr()
+        // SAFETY: 位置はどれも満ちた枠で互いに異なるので、異なる値を指す可変参照を 1 つずつ作る。どれも self の可変借用（'a）の間だけ有効
+        std.array.from_fn(move |i| match idx[i] {
+            Some(x) => match unsafe { &mut *std.intrinsics.ptr_offset_mut(p, x) } {
+                Slot.Full(_, v) => Some(v),
+                _ => None,
+            },
+            None => None,
+        })
+    }
+
     pub fn remove[Q: Hash + Eq](&mut self, k: &Q) -> Option[V] where K: Borrow[Q] {
         if self.len == 0 { return None }
         let n = self.slots.len()

@@ -1,0 +1,4 @@
+3
+panic at string_drain_not_boundary.tsr:5:13: String.drain: range 0..2 is not on a char boundary
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

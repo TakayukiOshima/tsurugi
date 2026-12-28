@@ -143,3 +143,78 @@ impl std.fmt.Display for EscapeDebug {
 impl std.fmt.Debug for EscapeDebug {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("EscapeDebug(")?; std.fmt.Display.fmt(&self.e, f)?; f.write_str(")") }
 }
+
+// ---- 値からの文字・UTF-16 の復号（§13.5c） ----
+
+/// `char.from_u32` と同じ：有効な Unicode スカラー値なら文字
+pub fn from_u32(v: u32) -> Option[char] { char.from_u32(v) }
+
+/// `char.from_digit` と同じ：radix 進の 1 桁の数字
+pub fn from_digit(d: u32, radix: u32) -> Option[char] { char.from_digit(d, radix) }
+
+/// `char.from_u32_unchecked` と同じ
+///
+/// # Safety
+/// v は有効な Unicode スカラー値であること
+pub unsafe fn from_u32_unchecked(v: u32) -> char {
+    // SAFETY: 呼び出し側の約束による
+    unsafe { char.from_u32_unchecked(v) }
+}
+
+/// UTF-16 の符号単位の並びを文字に復号する反復子。対になっていないサロゲートは `Err(DecodeUtf16Error)`
+pub fn decode_utf16[I: std.iter.IntoIterator[Item = u16]](iter: I) -> DecodeUtf16[I.IntoIter] {
+    DecodeUtf16 { iter: iter.into_iter(), buf: None }
+}
+
+/// `decode_utf16` の反復子
+pub struct DecodeUtf16[I] {
+    iter: I
+    /// 前の要素で読み過ぎた符号単位（低サロゲートを期待したが違った）
+    buf: Option[u16]
+}
+
+/// 対になっていないサロゲート
+@derive(Debug, Clone, Copy, Eq)
+pub struct DecodeUtf16Error {
+    code: u16
+}
+
+impl DecodeUtf16Error {
+    /// 対になっていなかったサロゲートの符号単位
+    pub fn unpaired_surrogate(&self) -> u16 { self.code }
+}
+
+impl std.fmt.Display for DecodeUtf16Error {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { write(f, "unpaired surrogate found: {:x}", self.code) }
+}
+
+impl[I: Iterator[Item = u16]] Iterator for DecodeUtf16[I] {
+    type Item = Result[char, DecodeUtf16Error]
+    fn next(&mut self) -> Option[Result[char, DecodeUtf16Error]] {
+        let u = match self.buf.take() {
+            Some(u) => u,
+            None => match self.iter.next() { Some(u) => u, None => return None },
+        }
+        if u < 55296u16 || u > 57343u16 {
+            // SAFETY: サロゲートでない 16 ビットの値は有効なスカラー値
+            return Some(Ok(unsafe { char.from_u32_unchecked(u as u32) }))
+        }
+        if u >= 56320u16 {
+            // 低サロゲートが先に来た
+            return Some(Err(DecodeUtf16Error { code: u }))
+        }
+        let u2 = match self.iter.next() {
+            Some(u2) => u2,
+            None => return Some(Err(DecodeUtf16Error { code: u })),
+        }
+        if u2 < 56320u16 || u2 > 57343u16 {
+            // 低サロゲートでない：次の要素として読み直す
+            self.buf = Some(u2)
+            return Some(Err(DecodeUtf16Error { code: u }))
+        }
+        let c = (((u as u32) - 55296u32) << 10u32) + ((u2 as u32) - 56320u32) + 65536u32
+        // SAFETY: 高サロゲートと低サロゲートの組から作った値は 0x10000〜0x10FFFF
+        Some(Ok(unsafe { char.from_u32_unchecked(c) }))
+    }
+}
+
