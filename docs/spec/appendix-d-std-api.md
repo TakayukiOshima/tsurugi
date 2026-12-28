@@ -6775,6 +6775,23 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn ilog2(self) -> u32` — 2 を底とする対数の整数部分（0 以下ならパニック）
 - `pub fn ilog10(self) -> u32` — 10 を底とする対数の整数部分（0 以下ならパニック）
 - `pub fn isqrt(self) -> i32` — 平方根の整数部分（負ならパニック）
+- `pub fn overflowing_add(self, other: i32) -> (i32, bool)` — 和と、あふれたか（あふれた値は折り返す）
+- `pub fn overflowing_sub(self, other: i32) -> (i32, bool)` — 差と、あふれたか
+- `pub fn overflowing_mul(self, other: i32) -> (i32, bool)` — 積と、あふれたか
+- `pub fn overflowing_neg(self) -> (i32, bool)` — 符号の反転と、あふれたか（MIN だけがあふれる）
+- `pub fn overflowing_pow(self, exp: u32) -> (i32, bool)` — べき乗と、途中で1度でもあふれたか
+- `pub fn overflowing_div(self, rhs: i32) -> (i32, bool)` — 商と、あふれたか（MIN / -1 だけがあふれて MIN を返す。rhs が 0 ならパニック）
+- `pub fn overflowing_rem(self, rhs: i32) -> (i32, bool)` — 余りと、あふれたか（MIN % -1 はあふれて 0 を返す。rhs が 0 ならパニック）
+- `pub fn overflowing_shl(self, rhs: u32) -> (i32, bool)` — 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+- `pub fn overflowing_shr(self, rhs: u32) -> (i32, bool)` — 右シフトと、シフト量がビット数以上か
+- `pub fn wrapping_div(self, rhs: i32) -> i32` — 商（MIN / -1 は MIN に折り返す。rhs が 0 ならパニック）
+- `pub fn wrapping_rem(self, rhs: i32) -> i32` — 余り（MIN % -1 は 0。rhs が 0 ならパニック）
+- `pub fn wrapping_shl(self, rhs: u32) -> i32` — シフト量をビット数で割った余りにして左シフトする
+- `pub fn wrapping_shr(self, rhs: u32) -> i32` — シフト量をビット数で割った余りにして右シフトする
+- `pub fn checked_shl(self, rhs: u32) -> Option[i32]` — シフト量がビット数以上なら None
+- `pub fn checked_shr(self, rhs: u32) -> Option[i32]` — シフト量がビット数以上なら None
+- `pub fn saturating_div(self, rhs: i32) -> i32` — 商。MIN / -1 は MAX に張り付く（rhs が 0 ならパニック）
+- `pub fn midpoint(self, rhs: i32) -> i32` — 平均（あふれない。0 に向けて丸める）
 - `pub fn unsigned_abs(self) -> u32` — 絶対値（符号なしの型で返すので MIN でもあふれない）
 - `pub fn is_positive(self) -> bool`
 - `pub fn is_negative(self) -> bool`

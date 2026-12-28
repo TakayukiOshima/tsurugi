@@ -1,0 +1,13 @@
+// §4.2 条項 4：整数の overflowing_*・wrapping/checked のシフトと除算・saturating_div・midpoint・*_add_signed。
+// 8〜128 ビットの境界の値（3 バックエンドで同じ）
+fn main() {
+    println("{:?} {:?} {:?}", 250u8.overflowing_add(10), 5u8.overflowing_sub(6), 100i8.overflowing_mul(2))
+    println("{:?} {:?} {:?} {:?}", i32.MIN.overflowing_neg(), 0u32.overflowing_neg(), 1u32.overflowing_neg(), 3i8.overflowing_pow(5))
+    println("{:?} {:?} {:?}", i8.MIN.overflowing_div(-1), i8.MIN.overflowing_rem(-1), 7u8.overflowing_div(2))
+    println("{:?} {:?} {} {}", 1u8.overflowing_shl(9), 0x80u8.overflowing_shr(7), 1i32.wrapping_shl(33), i64.MIN.wrapping_div(-1))
+    println("{:?} {:?} {} {}", 1u16.checked_shl(16), 1u16.checked_shl(15), i32.MIN.saturating_div(-1), (-7i32).wrapping_rem(3))
+    println("{} {} {} {} {}", 0u8.midpoint(255), 255u8.midpoint(254), (-3i32).midpoint(0), i64.MAX.midpoint(i64.MIN), (-1i8).midpoint(-2))
+    println("{} {} {}", u128.MAX.midpoint(u128.MAX - 2), i128.MIN.midpoint(i128.MIN), 7i32.midpoint(10))
+    println("{:?} {:?} {} {} {:?}", 5usize.checked_add_signed(-6), 5usize.checked_add_signed(-5), 250u8.saturating_add_signed(10), 3u8.saturating_add_signed(-9), 255u8.overflowing_add_signed(-1))
+    println("{} {:?}", 0u32.wrapping_add_signed(-1), u64.MAX.overflowing_add_signed(1))
+}

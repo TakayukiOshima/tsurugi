@@ -1,0 +1,8 @@
+// expect: ok
+// §4.2 条項 4：overflowing_* は (T, bool)、midpoint・*_add_signed の型
+fn step(i: usize, d: isize) -> Option[usize] { i.checked_add_signed(d) }
+fn main() {
+    let (v, o): (u8, bool) = 200u8.overflowing_mul(2)
+    let m: i16 = (-5i16).midpoint(2)
+    println("{} {} {} {:?} {}", v, o, m, step(0, -1), 1u64.wrapping_shl(65))
+}
