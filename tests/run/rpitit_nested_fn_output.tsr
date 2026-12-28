@@ -1,0 +1,52 @@
+// §8.13.1：トレイトのメソッドの戻り値の入れ子の impl Trait（Item = impl Display、Fn の戻り値の impl Display、二重の入れ子）。
+// 実装は impl Trait・具体的な型のどちらでもよく、ジェネリックな呼出しからも使える
+use std.fmt.Display
+trait Maker {
+    fn make(&self) -> impl Fn(i32) -> impl Display
+    fn twice(&self) -> impl Fn(i32) -> impl Fn(i32) -> impl Display
+}
+struct M { k: i32 }
+impl Maker for M {
+    fn make(&self) -> impl Fn(i32) -> impl Display { move |x| x + self.k }
+    fn twice(&self) -> impl Fn(i32) -> impl Fn(i32) -> impl Display { |a| move |b| format("{}{}", a, b) }
+}
+
+fn use_it[T: Maker](t: &T) -> String { let f = t.make(); format("{}", f(1)) }
+trait Source {
+    fn items(&self) -> impl Iterator[Item = impl Display]
+    fn first(&self) -> String { match self.items().next() { Some(x) => format("{}", x), None => String.from("-") } }
+}
+struct Nums { n: i32 }
+impl Source for Nums {
+    fn items(&self) -> impl Iterator[Item = impl Display] { (0..self.n).map(|x| x * 3) }
+}
+struct Words { v: Vec[String] }
+impl Source for Words {
+    fn items(&self) -> std.vec.IntoIter[String] { self.v.clone().into_iter() }
+}
+fn show[S: Source](s: &S) { for x in s.items() { print("{} ", x) }; println("| {}", s.first()) }
+fn main_rp() {
+    show(&Nums { n: 3 })
+    main2()
+    show(&Words { v: Vec.from_slice(&[String.from("a"), String.from("b")]) })
+}
+
+struct Nm {}
+
+trait Nest { fn nest(&self) -> impl Iterator[Item = impl Iterator[Item = impl Display]] }
+impl Nest for Nm { fn nest(&self) -> impl Iterator[Item = impl Iterator[Item = impl Display]] { (1..3).map(|n| (0..n).map(|k| k * 10)) } }
+fn main2() {
+
+
+    let m = Nm {}
+    for it in m.nest() { for x in it { print("{} ", x) }; println(";") }
+}
+
+fn main() {
+    let m = M { k: 10 }
+    let f = m.make()
+    println("{} {}", f(4), use_it(&m))
+    let g = m.twice()
+    println("{}", g(1)(2))
+    main_rp()
+}

@@ -1,0 +1,8 @@
+// expect: error E2098
+// §8.13.1：トレイトの impl Fn(i32) -> impl Display の実装の戻り値は、Fn の戻り値もその境界を満たさなければならない
+use std.fmt.Display
+trait Maker { fn make(&self) -> impl Fn(i32) -> impl Display }
+struct NoDisp {}
+struct M {}
+impl Maker for M { fn make(&self) -> impl Fn(i32) -> NoDisp { |_x| NoDisp {} } }
+fn main() {}

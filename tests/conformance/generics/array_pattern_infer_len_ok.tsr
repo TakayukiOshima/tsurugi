@@ -1,0 +1,7 @@
+// expect: ok
+// §5.7：長さの決まっていない配列を .. のない配列パターンで照合すると、要素の数が長さになる
+fn pairs(s: &[]i32) -> i32 { let mut t = 0; for [a, b] in s.array_windows() { t += a * b }; t }
+fn main() {
+    let [x, y, z] = std.array.from_fn(|i| i as i32)
+    println("{} {}", pairs(&[1, 2, 3]), x + y + z)
+}

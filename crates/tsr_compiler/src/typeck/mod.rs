@@ -4627,6 +4627,8 @@ impl<'a> FnCtxt<'a> {
                 let n = prefix.len() + suffix.len();
                 let (elem, rest_ty) = match s.kind() {
                     TyKind::Array(e, c) => {
+                        // 前のパターンで決まった長さ（推論変数の値）を先に読む
+                        let c = &self.inf.deep_const(c);
                         let rest_ty = match c {
                             Const::Val(len) => {
                                 let ok = if rest.is_some() { n as u64 <= *len } else { n as u64 == *len };
@@ -4645,6 +4647,11 @@ impl<'a> FnCtxt<'a> {
                             Const::Error => Ty::error(),
                             // 長さが型引数の配列：長さは実行時に調べ、残りは `[N - k]T`
                             Const::Param(..) | Const::Op(..) | Const::Assoc(..) => Ty::new(TyKind::Array(e.clone(), Const::sub(c.clone(), n as u64))),
+                            // 長さがまだ決まっていない：`..` のないパターンなら、要素の数が長さになる（`for [a, b] in s.array_windows()`）
+                            Const::Infer(_) if rest.is_none() => {
+                                self.demand_eq(pat.span, &s, &Ty::new(TyKind::Array(e.clone(), Const::Val(n as u64))));
+                                Ty::error()
+                            }
                             Const::Infer(_) => {
                                 self.err(Diagnostic::error("E2072", "typeck-slice-pattern-generic-len").arg("ty", self.ty_str(&s)).span(pat.span));
                                 Ty::error()

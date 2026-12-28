@@ -1,0 +1,25 @@
+// §5.7・§8.13：長さの決まっていない配列を .. のない配列パターンで照合すると、要素の数が長さになる
+// （array_windows・get_disjoint_mut・from_fn）。要素の型が決まっていて長さだけが未定の関連型（ArrayWindows[i32, ?N].Item）も正規化する
+use std.collections.HashMap
+fn main() {
+    let s = [1, 2, 3, 4]
+    for [a, b] in s.as_slice().array_windows() { print("{}-{} ", a, b) }
+    println("")
+    let mut m = HashMap.new()
+    m.insert(String.from("a"), 1)
+    m.insert(String.from("b"), 2)
+    let [x, y] = m.get_disjoint_mut(["a", "b"])
+    std.mem.swap(x.unwrap(), y.unwrap())
+    println("{} {}", m["a"], m["b"])
+    let [p, q, r] = std.array.from_fn(|i| i * 10)
+    println("{} {} {}", p, q, r)
+    for [c0, c1, c2] in s.as_slice().array_windows() { print("{} ", c0 + c1 + c2) }
+    println("")
+    let mut it = s.as_slice().array_chunks()
+    let [u, v]: &[2]i32 = it.next().unwrap()
+    println("{} {}", u, v)
+    main2()
+}
+fn tri(s: &[]i32) -> i32 { let mut t = 0; for [a, b, c] in s.array_windows() { t += a * b * c }; t }
+fn pairs_u8(s: &[]u8) -> String { let mut o = String.new(); for [a, b] in s.array_chunks() { o.push(*b as char); o.push(*a as char) }; o }
+fn main2() { println("{} {}", tri(&[1, 2, 3, 4]), pairs_u8("abcd".as_bytes())) }
