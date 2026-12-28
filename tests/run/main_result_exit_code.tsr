@@ -1,0 +1,12 @@
+// §9.6：main の戻り値 Result[ExitCode, E] の Ok は中の ExitCode の値で終わる。ExitCode.from・SUCCESS・FAILURE・to_i32
+use std.process.ExitCode
+fn pick(n: u8) -> Result[ExitCode, String] {
+    if n == 0 { return Err(String.from("zero")) }
+    Ok(if n == 1 { ExitCode.SUCCESS } else { ExitCode.from(n) })
+}
+fn main() -> Result[ExitCode, String] {
+    println("{} {} {}", ExitCode.SUCCESS.to_i32(), ExitCode.FAILURE.to_i32(), ExitCode.from(200u8).to_i32())
+    println("{:?}", pick(0))
+    println("{}", ExitCode.SUCCESS == pick(1).unwrap())
+    pick(9)
+}

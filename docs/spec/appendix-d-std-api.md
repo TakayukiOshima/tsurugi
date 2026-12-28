@@ -5171,9 +5171,45 @@ pub fn abort() -> !
 ```
 
 ```tsurugi
-pub fn report_main_error[E: std.fmt.Debug](e: &E) -> i32
+pub trait Termination
 ```
-main が Err を返したときの報告（終了コード 1）
+main の戻り値を終了コードにする（§9.6）。`()`・`ExitCode`・`Result[T, E]`（`T: Termination`、`E: Debug`）が実装する
+
+- `fn report(&self) -> i32` — 終了コード。`Err` なら `Error: {e:?}` を標準エラー出力に書いて 1
+
+**`impl Termination for ()`**
+
+- `fn report(&self) -> i32`
+
+**`impl Termination for ExitCode`**
+
+- `fn report(&self) -> i32`
+
+**`impl[T: Termination, E: std.fmt.Debug] Termination for Result[T, E]`**
+
+- `fn report(&self) -> i32`
+
+```tsurugi
+pub fn report_main_error[T: Termination](r: &T) -> i32
+```
+main の戻り値の報告（コンパイラが入口から呼ぶ）
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq, Hash)
+pub struct ExitCode
+```
+プロセスの終了コード（0〜255）。`main` から返すと、その値で終わる（§9.6）
+
+**`impl ExitCode`**
+
+- `pub const SUCCESS: ExitCode = ExitCode` — 成功（0）
+- `pub const FAILURE: ExitCode = ExitCode` — 失敗（1）
+- `pub fn to_i32(&self) -> i32` — 終了コードの値
+- `pub fn exit_process(self) -> !` — この終了コードでただちに終える（drop は実行しない。`std.process.exit` と同じ）
+
+**`impl From[u8] for ExitCode`**
+
+- `fn from(c: u8) -> ExitCode`
 
 ```tsurugi
 @derive(Debug, Clone, Copy, Eq)
@@ -5184,6 +5220,12 @@ pub enum ExitStatus
 **`impl ExitStatus`**
 
 - `pub fn success(&self) -> bool`
+- `pub fn code(&self) -> Option[i32]` — 終了コード（シグナルで終わったなら None）
+- `pub fn signal(&self) -> Option[i32]` — 終わらせたシグナル（終了コードで終わったなら None）
+
+**`impl std.fmt.Display for ExitStatus`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 ```tsurugi
 pub struct Child
@@ -5313,7 +5355,8 @@ spawn は起動して待たない（作業ディレクトリ・環境変数・�
 - `pub fn timeout_ms(mut self, ms: u64) -> Command` — 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
 - `pub fn timeout(mut self, d: std.time.Duration) -> Command` — 時間の上限を Duration で（ミリ秒に切り上げる。0 は無制限）
 - `pub fn limits(mut self, l: Limits) -> Command` — 資源の上限（output と start だけが使う）
-- `pub fn spawn(&self) -> Result[Child, std.error.Error]` — 起動して待たずに返す。標準入出力は stdin・stdout・stderr の指定どおり（既定は受け継ぐ）。 標準入力にバイト列を指定したときは、std が書いて閉じる（4 KiB を超えれば別のスレッドで。Child.stdin は None）。 プログラムが見つからない・実行できないときは Err
+- `pub fn status(&self) -> Result[ExitStatus, std.io.Error]` — 起動して待たずに返す。標準入出力は stdin・stdout・stderr の指定どおり（既定は受け継ぐ）。 標準入力にバイト列を指定したときは、std が書いて閉じる（4 KiB を超えれば別のスレッドで。Child.stdin は None）。 プログラムが見つからない・実行できないときは Err 標準入出力を受け継いで実行し、終わるまで待って終わり方を返す。起動できなければ Err（見つからないプログラムは NotFound）
+- `pub fn spawn(&self) -> Result[Child, std.io.Error]` — 起動して待たずに返す。起動できなければ Err（見つからないプログラムは NotFound、引数・環境変数の NUL は InvalidInput）
 - `pub fn start(&self) -> Result[Process, StartError]` — 起動して待たずに返す。作業ディレクトリ・環境変数・標準入力・時間の上限は output と同じに使い、 結果は Process.poll で受け取る（終わるまで標準出力・標準エラー出力を集める）
 - `pub fn output(&self) -> Result[Output, std.io.Error]` — 実行して終了を待ち、標準出力・標準エラー出力を集める。起動できなければ Err（見つからないプログラムは終了コード 127）
 

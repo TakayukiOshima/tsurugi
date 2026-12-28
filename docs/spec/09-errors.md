@@ -136,9 +136,16 @@ fn main() {
 | `main` の戻り値 | 終了コード |
 |---|---|
 | `()` | 0 |
-| `Result[(), E]`（`E: Debug`） | `Ok(())` なら 0。`Err(e)` なら `Error: {e:?}` を標準エラー出力に書き、1 |
+| `std.process.ExitCode` | その値（`ExitCode.SUCCESS` は 0、`FAILURE` は 1、`ExitCode.from(n: u8)` は n） |
+| `Result[T, E]`（`T: Termination`、`E: Debug`） | `Ok(v)` なら `v` の終了コード（`Result[(), E]` なら 0）。`Err(e)` なら `Error: {e:?}` を標準エラー出力に書き、1 |
+| `Termination` を実装した利用者の型 | `report(&self)` の値 |
 | `std.process.exit(code)` を呼んだ | `code`（drop を実行せずに終了する） |
 | パニック | SIGABRT による異常終了（134） |
+
+1. `main` の戻り値の型は `std.process.Termination`（`fn report(&self) -> i32`）を実装しなければならない（E2020）。`()`・`ExitCode`・`Result[T, E]`（`T: Termination`、`E: Debug`）が実装し、利用者の型にも実装できる。`i32` などは実装しないので、終了コードを返すには `ExitCode` を使う。
+2. `ExitCode` の値のフィールドは非公開で、`ExitCode.from(u8)`・`SUCCESS`・`FAILURE` で作り、`to_i32()` で読む。`exit_process(self)` はその値でただちに終える（`std.process.exit` と同じく drop を実行しない）。
+
+> **[v0.1 実装]** 入口（ネイティブの `tsr_main`、MIR インタプリタの `run_program`）は、単位型でない `main` の戻り値を置いた場所への参照を `std.process.report_main_error[T]`（`r.report()` を呼ぶ）に渡し、その値を終了コードにする。v1.105 より前は `Result` だけを特別に扱い、MIR インタプリタは `Err` でも 0 で終わっていた。
 
 ## 9.7 将来の拡張
 

@@ -313,14 +313,13 @@ pub fn emit_llvm(tcx: &Tcx, kind: BuildKind) -> Result<String, Vec<String>> {
             };
             let mi = Instance::item(m, ty::empty_substs());
             roots.push(mi.clone());
+            // 単位型でない戻り値は Termination.report で終了コードにする（§9.6）
             let ret = tcx.fn_sig(m).output.clone();
-            if let ty::TyKind::Adt(d, s) = ret.kind() {
-                if tcx.is_lang(*d, "Result") {
-                    let r = tcx.lang_item("report_main_error");
-                    let ri = Instance::item(r, vec![s[1].clone()].into());
-                    roots.push(ri.clone());
-                    report = Some(ri);
-                }
+            if !ret.is_unit() {
+                let r = tcx.lang_item("report_main_error");
+                let ri = Instance::item(r, vec![ty::GenericArg::Ty(ret.clone())].into());
+                roots.push(ri.clone());
+                report = Some(ri);
             }
             let items = mono::collect(tcx, roots);
             if root_layer(tcx) < ctx::StdLayer::Full {

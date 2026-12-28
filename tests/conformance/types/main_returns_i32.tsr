@@ -1,0 +1,3 @@
+// expect: error E2020
+// §9.6：main の戻り値の型は std.process.Termination を実装しなければならない（i32 は実装しない。ExitCode を使う）
+fn main() -> i32 { 3 }

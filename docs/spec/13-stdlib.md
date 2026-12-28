@@ -697,10 +697,11 @@ fn main() {
 
 **条項 13.9.5**：
 1. `Command.stdin(s)`・`stdout(s)`・`stderr(s)` は子の標準入力・標準出力・標準エラー出力を指定する。`Stdio.inherit()`（親と同じもの。`spawn` の既定）、`Stdio.null()`（入力は空、出力は捨てる）、`Stdio.piped()`（親とのパイプ）を渡す。`stdin` は `S: Into[Stdio]` を受け取り、バイト列（`b"text"`・`&[]u8`・`Vec[u8]`）を渡すとそれを入力にする。ほかの子の `ChildStdout`・`ChildStderr` を渡すと、その出力をこの子の入力につなぐ（パイプライン）。`stdout`・`stderr` は `Stdio` だけを受け取る（バイト列は E2001）。`&str` は `Into[Stdio]` を実装しない（E2020。`as_bytes()` で渡す）。
-2. `spawn()` は作業ディレクトリ・環境変数・標準入出力の指定を使って起動し、待たずに `Child` を返す。プログラムが見つからない・実行できない・作業ディレクトリに移れないときは `Err`。`piped()` にしたものは `Child` の公開フィールド `stdin: Option[ChildStdin]`・`stdout: Option[ChildStdout]`・`stderr: Option[ChildStderr]` に入り、ほかは `None`。バイト列の入力は std が書いて閉じる（4 KiB を超えれば別のスレッドで書き、`wait` がそのスレッドを待つ。`Child.stdin` は `None`）。
+2. `spawn()` は作業ディレクトリ・環境変数・標準入出力の指定を使って起動し、待たずに `Child` を返す。プログラムが見つからない・実行できない・作業ディレクトリに移れないときは `Err(io.Error)`（種類は OS の誤りから決まる。見つからなければ `NotFound`。引数・環境変数に NUL があれば `InvalidInput`）。`piped()` にしたものは `Child` の公開フィールド `stdin: Option[ChildStdin]`・`stdout: Option[ChildStdout]`・`stderr: Option[ChildStderr]` に入り、ほかは `None`。バイト列の入力は std が書いて閉じる（4 KiB を超えれば別のスレッドで書き、`wait` がそのスレッドを待つ。`Child.stdin` は `None`）。
 3. `ChildStdin` は `io.Write`、`ChildStdout`・`ChildStderr` は `io.Read` を実装し（§13.9.1。`BufReader` で包んで行ごとに読める）、`Send` なのでほかのスレッドへ渡せる。drop で閉じる。子が終わった後の書込みは `Err` になる（プロセスはシグナルで終わらない）。
 4. `wait()` は標準入力のパイプを先に閉じてから終了を待つ。`wait_with_output(self)` は標準入力のパイプを閉じ、標準出力・標準エラー出力のパイプを終わりまで読んでから終了を待ち、`Result[Output, io.Error]` を返す（両方がパイプなら、標準エラー出力は別のスレッドで並行して読むので、どちらかが詰まって止まることはない）。パイプにしなかった出力は空。`Child` は移動する（その後は使えない、E3001）。
 5. `output()`・`start()` は今までどおり、標準出力・標準エラー出力を常に集め、標準入力はバイト列を指定したときだけ渡す（`Stdio` の指定は空の入力として扱う）。時間の上限・資源の上限（§13.9 の表）はこの2つだけが使う。
+6. `status()` は標準入出力を受け継いで（`Stdio` の指定があればそれを使って）起動し、終わるまで待って `Result[ExitStatus, io.Error]` を返す。`ExitStatus` は `Code(i32)`・`Signal(i32)` で、`success()`、`code()`（シグナルで終わったなら `None`）、`signal()`、`Display`（`exit status: 3`・`signal: 9`）を持つ。
 
 ```tsurugi
 use std.process.{Command, Stdio}

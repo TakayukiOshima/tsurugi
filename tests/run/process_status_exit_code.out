@@ -1,0 +1,6 @@
+exit status: 3 Some(3) None false
+signal: 9 None
+exit status: 0 true
+NotFound true
+InvalidInput
+[exit 3]

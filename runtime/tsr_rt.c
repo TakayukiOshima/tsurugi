@@ -1091,12 +1091,14 @@ int64_t tsr_spawn_stdio(const uint8_t *argv_buf, size_t argv_len, size_t argc,
     }
     if (errp[1] >= 0) close(errp[1]);
     int failed = pid < 0;
+    int child_err = 0;
     if (pid > 0) {
         int e = 0;
         ssize_t n;
         do { n = read(errp[0], &e, sizeof e); } while (n < 0 && errno == EINTR);
         if (n > 0) {
             failed = 1;
+            child_err = e;
             int st;
             while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         }
@@ -1109,6 +1111,8 @@ int64_t tsr_spawn_stdio(const uint8_t *argv_buf, size_t argv_len, size_t argc,
     }
     signal(SIGPIPE, SIG_IGN);
     free(argv); free(abuf); free(ebuf);
+    /* 子が exec などに失敗した理由を tsr_last_os_error で読めるようにする */
+    if (failed && child_err) errno = child_err;
     return failed ? -1 : (int64_t)pid;
 }
 

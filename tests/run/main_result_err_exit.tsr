@@ -1,0 +1,8 @@
+// §9.6：main が Result を返し Err なら、Error: {e:?} を標準エラー出力に書いて終了コード 1（MIR インタプリタも同じ）
+fn parse(s: &str) -> Result[i32, std.str.ParseIntError] { s.parse[i32]() }
+fn main() -> Result[(), std.str.ParseIntError] {
+    println("first {}", parse("12")?)
+    println("second {}", parse("x")?)
+    println("not reached")
+    Ok(())
+}

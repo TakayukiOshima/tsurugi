@@ -1,0 +1,4 @@
+// expect: error E2020
+// §9.6：main が返す Result[T, E] の E は Debug を実装しなければならない（Termination の実装の条件）
+struct Oops {}
+fn main() -> Result[(), Oops] { Err(Oops {}) }

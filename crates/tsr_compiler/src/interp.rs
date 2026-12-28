@@ -173,6 +173,8 @@ pub struct Interp<'a> {
     next_pipe: i64,
     /// std.net のソケット（番号 → ソケット。番号は next_pipe と共有する）
     socks: HashMap<i64, NetSock>,
+    /// 直前に失敗した OS の操作の誤り（tsr_last_os_error の値、§13.9.1）
+    last_os: i64,
     panicking: bool,
     fn_ptrs: Vec<Instance>,
     /// std.thread で作ったスレッド：(関数ポインタ, 引数)。実行を始めたら None。
@@ -219,6 +221,20 @@ fn net_code(e: &std::io::Error) -> i64 {
         K::PermissionDenied => -13,
         _ => -1,
     }
+}
+
+/// io::Error を tsr_last_os_error の値（(OS の番号 << 8) | 種類、§13.9.1）にする
+fn os_code(e: &std::io::Error) -> i64 {
+    use std::io::ErrorKind as K;
+    let k = match e.kind() {
+        K::NotFound => 11,
+        K::PermissionDenied => 13,
+        K::AlreadyExists => 14,
+        K::InvalidInput => 10,
+        K::BrokenPipe => 9,
+        _ => 1,
+    };
+    ((e.raw_os_error().unwrap_or(0) as i64) << 8) | k
 }
 
 /// 32 バイトのアドレス（runtime/tsr_rt.c の net_to_sa と同じ形）
@@ -302,6 +318,7 @@ impl<'a> Interp<'a> {
             pipes: HashMap::new(),
             next_pipe: 1 << 40,
             socks: HashMap::new(),
+            last_os: 1,
             panicking: false,
             fn_ptrs: vec![],
             threads: vec![],
@@ -1808,6 +1825,7 @@ impl<'a> Interp<'a> {
                     Bytes::from_u128(len as u128, 8)
                 }
             }
+            "tsr_last_os_error" => Bytes::from_u128(self.last_os as u64 as u128, 8),
             "tsr_stdin_peek" => {
                 use std::io::BufRead;
                 let p = args[0].ptr(0);
@@ -1993,7 +2011,11 @@ impl<'a> Interp<'a> {
                             _ => c.stderr(st),
                         };
                     }
-                    if let Ok(mut ch) = c.spawn() {
+                    let spawned = c.spawn();
+                    if let Err(e) = &spawned {
+                        self.last_os = os_code(e);
+                    }
+                    if let Ok(mut ch) = spawned {
                         pid = ch.id() as i64;
                         let mut put = |p: ChildPipe, slot: usize, this: &mut Self| {
                             let h = this.next_pipe;
@@ -2445,8 +2467,27 @@ pub fn run_program(tcx: &Tcx, main: &Instance) -> (i32, Option<String>) {
         }
         Ok(v)
     });
+    // 単位型でない戻り値は Termination.report で終了コードにする（§9.6）
+    let r = r.and_then(|v| {
+        let body = tcx.instance_mir(main).unwrap();
+        let rt = mono_ty(tcx, body.return_ty(), &main.substs);
+        if rt.is_unit() {
+            return Ok(0);
+        }
+        let l = it.layout(&rt);
+        let a = it.alloc(l.size.max(1), l.align.max(1), AllocKind::Stack, Span::DUMMY)?;
+        let p = Ptr { alloc: Some(a), off: 0 };
+        if l.size > 0 {
+            it.write(p, &v, Span::DUMMY)?;
+        }
+        let ri = Instance::item(tcx.lang_item("report_main_error"), vec![GenericArg::Ty(rt.clone())].into());
+        let mut pb = Bytes::zeroed(8);
+        pb.set_ptr(0, p);
+        let c = it.call_instance(&ri, vec![pb], Span::DUMMY)?;
+        Ok(c.to_u128() as u32 as i32)
+    });
     match r {
-        Ok(_) => (0, None),
+        Ok(c) => (c, None),
         Err(Halt::Exit(c)) => (c, None),
         Err(Halt::Panic(m)) => (101, Some(m)),
         Err(Halt::Error(m, sp)) => {
