@@ -1,0 +1,10 @@
+"a.txt" "hello"
+true true invalid input parameter
+AlreadyExists
+changed
+NotFound
+640 false
+440 true true
+NotFound
+done false
+[exit 0]

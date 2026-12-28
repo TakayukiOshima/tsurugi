@@ -710,6 +710,9 @@ fn main() {
     - 既定のメソッドは `rewind()`・`stream_position()`・`stream_len()`（位置を元に戻す）・`seek_relative(n)`。`File`・`BufReader[R]`（`R: Read + Seek`。バッファを捨て、`Current` はバッファに残っていた分を差し引いた位置を基準にする）・`BufWriter[W]`（`W: Write + Seek`。残りを書いてから動かす）・`&mut S` が実装する。
     - `File` には固有のメソッド `stream_position(&self) -> u64`（失敗しない）もあり、メソッドの探索では固有のものが先に選ばれる（§5.7.2）。`Result` を返す `Seek` のものは `Seek.stream_position(&mut f)` で呼ぶ。総称の関数の中では `Seek` のものになる。
 8. `std.fs.canonicalize(path)` は正規の絶対パスを `PathBuf` で返す：作業ディレクトリを基準にし、`.`・`..`・シンボリックリンクを解く。パスがなければ `NotFound`。Windows では `\\?\` の接頭辞を外し、区切りを `/` にする（`current_dir` と揃える）。
+9. **許可**：`Metadata.permissions()` は `Permissions`（`Copy`・`Eq`・`Debug`）を返す。`Permissions` は Unix の許可の bit を持ち、`mode()`・`set_mode(m)`・`Permissions.from_mode(m)`（`0o7777` の範囲に切り詰める）、`readonly()`（書込みの bit がどれも立っていない）・`set_readonly(b)`（true なら書込みの bit をすべて落とし、false ならすべて立てる。Rust と同じく、その他の利用者も書けるようになる）を持つ。`std.fs.set_permissions(path, perm)` は許可を設定する（`chmod`。シンボリックリンクはたどる）。パスがなければ `NotFound`。Windows では属性から作り（読み取り専用なら `0o444`、そうでなければ `0o666`、ディレクトリは実行の bit も立てる）、設定するときは書込みの bit だけを読み取り専用の属性に写す。
+10. **リンク**：`symlink(original, link)` はシンボリックリンク link を作り、original を書いたまま記録する（相対パスなら link のあるディレクトリから見た位置。original がなくてもよい）。`hard_link(original, link)` はハードリンクを作る（ディレクトリには作れない）。どちらも link がすでにあれば `AlreadyExists`、original・親がなければ `NotFound`。`read_link(path)` はシンボリックリンクが記録している行き先を、たどらずに `PathBuf` で返す。リンクでなければ `InvalidInput`、なければ `NotFound`。Windows では `symlink` は original がディレクトリならディレクトリへのリンクにし（開発者モードでなければ管理者の権限が要る）、`read_link` は v0.1 では対応しない（誤りを返す）。
+
 
 ```tsurugi
 use std.fs

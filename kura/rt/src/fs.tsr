@@ -399,12 +399,13 @@ extern "C" fn tsr_path_meta(path: *const u8, path_len: usize, follow: i32, out: 
     if k == 0 { return -1 }
     let p = path_of(path, path_len)
     let size = match fs().files.get(&p) { Some(d) => d.len() as u64, None => 0u64 }
-    // SAFETY: out は 4 語の書込み先（std.fs.metadata が渡す）
+    // SAFETY: out は 5 語の書込み先（std.fs.metadata が渡す）。許可は持たないので、誰でも読み書きできる 0o666（ディレクトリは 0o777）
     unsafe {
         *out = k as u64
         *out.add(1) = size
         *out.add(2) = 0u64
         *out.add(3) = 0u64
+        *out.add(4) = if k == 2 { 0o777u64 } else { 0o666u64 }
     }
     0
 }

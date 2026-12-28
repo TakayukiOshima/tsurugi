@@ -486,7 +486,52 @@ int32_t tsr_path_meta(const uint8_t *path, size_t path_len, int32_t follow, uint
     const uint64_t epoch = 116444736000000000ULL;
     out[2] = t > epoch ? (t - epoch) * 100 : 0;
     out[3] = (a & FILE_ATTRIBUTE_READONLY) != 0;
+    /* 許可の bit は属性から作る：読み取り専用なら 0444、そうでなければ 0666（ディレクトリは実行の bit も立てる） */
+    out[4] = (out[3] ? 0444 : 0666) | ((a & FILE_ATTRIBUTE_DIRECTORY) ? 0111 : 0);
     return 0;
+}
+
+/* シンボリックリンク（is_dir ならディレクトリへのリンク）。開発者モードでなければ管理者の権限が要る */
+int32_t tsr_symlink(const uint8_t *orig, size_t orig_len, const uint8_t *lnk, size_t lnk_len, int32_t is_dir) {
+    wchar_t *a = wide(orig, orig_len), *b = wide(lnk, lnk_len);
+    for (wchar_t *q = a; q && *q; q++) if (*q == L'/') *q = L'\\';
+    DWORD fl = (is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) | 0x2 /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE */;
+    BOOL ok = a && b && CreateSymbolicLinkW(b, a, fl);
+    free(a);
+    free(b);
+    return ok ? 0 : -1;
+}
+
+int32_t tsr_hard_link(const uint8_t *orig, size_t orig_len, const uint8_t *lnk, size_t lnk_len) {
+    wchar_t *a = wide(orig, orig_len), *b = wide(lnk, lnk_len);
+    BOOL ok = a && b && CreateHardLinkW(b, a, NULL);
+    free(a);
+    free(b);
+    return ok ? 0 : -1;
+}
+
+/* 再解析点の中身の解読は v0.1 では行わない（ERROR_NOT_SUPPORTED） */
+uint8_t *tsr_read_link(const uint8_t *path, size_t path_len, size_t *out_len) {
+    (void)path;
+    (void)path_len;
+    (void)out_len;
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return NULL;
+}
+
+/* 書込みの bit がどれも立っていなければ読み取り専用の属性を立て、そうでなければ外す */
+int32_t tsr_set_mode(const uint8_t *path, size_t path_len, uint32_t mode) {
+    wchar_t *w = wide(path, path_len);
+    if (!w) return -1;
+    DWORD a = GetFileAttributesW(w);
+    BOOL ok = a != INVALID_FILE_ATTRIBUTES;
+    if (ok) {
+        DWORD na = (mode & 0222) ? (a & ~(DWORD)FILE_ATTRIBUTE_READONLY) : (a | FILE_ATTRIBUTE_READONLY);
+        if (na == 0) na = FILE_ATTRIBUTE_NORMAL;
+        ok = na == a || SetFileAttributesW(w, na);
+    }
+    free(w);
+    return ok ? 0 : -1;
 }
 
 int32_t tsr_create_dir(const uint8_t *path, size_t path_len) {

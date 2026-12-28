@@ -1,0 +1,32 @@
+// backends: native
+// windows: skip（read_link は Windows では未対応で、許可の bit も属性から作るので値が違う）
+// §13.9.4 条項 9・10：Permissions と set_permissions、symlink・read_link・hard_link（誤りの種類を含む）
+use std.fs
+fn main() {
+    let root = "tsr-links-tmp"
+    let _ = fs.remove_dir_all(root)
+    fs.create_dir_all("tsr-links-tmp/d").unwrap()
+    fs.write("tsr-links-tmp/a.txt", "hello").unwrap()
+    fs.symlink("a.txt", "tsr-links-tmp/s").unwrap()
+    fs.symlink("d", "tsr-links-tmp/sd").unwrap()
+    println("{:?} {:?}", fs.read_link("tsr-links-tmp/s").unwrap(), fs.read_to_string("tsr-links-tmp/s").unwrap())
+    println("{} {} {}", fs.symlink_metadata("tsr-links-tmp/s").unwrap().is_symlink(), fs.metadata("tsr-links-tmp/sd").unwrap().is_dir(), fs.read_link("tsr-links-tmp/a.txt").unwrap_err().kind())
+    println("{:?}", fs.symlink("x", "tsr-links-tmp/s").unwrap_err().kind())
+    fs.hard_link("tsr-links-tmp/a.txt", "tsr-links-tmp/h").unwrap()
+    fs.write("tsr-links-tmp/h", "changed").unwrap()
+    println("{}", fs.read_to_string("tsr-links-tmp/a.txt").unwrap())
+    println("{:?}", fs.hard_link("tsr-links-tmp/none", "tsr-links-tmp/h2").unwrap_err().kind())
+    let mut p = fs.metadata("tsr-links-tmp/a.txt").unwrap().permissions()
+    p.set_mode(0o640)
+    fs.set_permissions("tsr-links-tmp/a.txt", p).unwrap()
+    let m = fs.metadata("tsr-links-tmp/a.txt").unwrap()
+    println("{:o} {}", m.permissions().mode(), m.permissions().readonly())
+    let mut q = m.permissions()
+    q.set_readonly(true)
+    fs.set_permissions("tsr-links-tmp/a.txt", q).unwrap()
+    let m2 = fs.metadata("tsr-links-tmp/a.txt").unwrap()
+    println("{:o} {} {}", m2.permissions().mode(), m2.readonly(), m2.permissions() == fs.Permissions.from_mode(0o440))
+    println("{:?}", fs.set_permissions("tsr-links-tmp/none", q).unwrap_err().kind())
+    fs.remove_dir_all(root).unwrap()
+    println("done {}", fs.exists(root))
+}

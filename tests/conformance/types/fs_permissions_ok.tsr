@@ -1,0 +1,11 @@
+// expect: ok
+// §13.9.4 条項 9・10：Permissions の型とメソッド、リンクの関数の型
+use std.fs
+use std.path.PathBuf
+fn ro(p: &mut fs.Permissions) -> bool { p.set_readonly(true); p.readonly() && p.mode() == 0o444 }
+fn main() {
+    let mut p = fs.Permissions.from_mode(0o100644)
+    let r: Result[PathBuf, std.io.Error] = fs.read_link("no-such-link-here")
+    let h: Result[(), std.io.Error] = fs.hard_link("no-such-a", "no-such-b")
+    println("{:o} {} {} {}", p.mode(), ro(&mut p), r.is_err(), h.is_err())
+}

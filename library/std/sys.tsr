@@ -119,6 +119,10 @@ extern "C" {
     pub fn tsr_create_dir(path: *const u8, path_len: usize) -> i32
     pub fn tsr_remove_dir(path: *const u8, path_len: usize) -> i32
     pub fn tsr_copy_file(from: *const u8, from_len: usize, to: *const u8, to_len: usize) -> i64
+    pub fn tsr_symlink(orig: *const u8, orig_len: usize, link: *const u8, link_len: usize, is_dir: i32) -> i32
+    pub fn tsr_hard_link(orig: *const u8, orig_len: usize, link: *const u8, link_len: usize) -> i32
+    pub fn tsr_read_link(path: *const u8, path_len: usize, out_len: *mut usize) -> *mut u8
+    pub fn tsr_set_mode(path: *const u8, path_len: usize, mode: u32) -> i32
     /// 直前に失敗した OS の呼出しの誤り：(OS の誤りの番号 << 8) | 種類（std.io.kind_of_code の番号）
     pub fn tsr_last_os_error() -> i64
     pub fn tsr_chdir(path: *const u8, path_len: usize) -> i32
