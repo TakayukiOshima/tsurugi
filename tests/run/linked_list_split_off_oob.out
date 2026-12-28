@@ -1,0 +1,4 @@
+0
+panic at linked_list_split_off_oob.tsr:6:13: LinkedList.split_off: index 3 out of bounds for length 2
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

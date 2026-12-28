@@ -1,0 +1,15 @@
+// expect: ok
+// §13.6：LinkedList は共通の操作（new・len・is_empty・clear・retain・extend・from_iter・From[Vec]・IntoIterator）を持ち、
+// 反復子は DoubleEndedIterator・ExactSizeIterator
+use std.collections.LinkedList
+fn total[I: DoubleEndedIterator[Item = i32] + ExactSizeIterator](it: I) -> (usize, i32) { (it.len(), it.rev().sum()) }
+fn main() {
+    let mut l: LinkedList[i32] = LinkedList.from(Vec.from_slice(&[1, 2, 3]))
+    l.extend([4, 5])
+    l.retain(|x| *x != 2)
+    let (n, s) = total(l.clone().into_iter())
+    for x in &mut l { *x += 1 }
+    for x in &l { print("{} ", x) }
+    println("{} {} {}", n, s, l.is_empty())
+    l.clear()
+}

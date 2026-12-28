@@ -3289,3 +3289,357 @@ impl['a, K, V] std.iter.ExactSizeIterator for BTreeValues['a, K, V] {
 impl[K: Ord, V] std.iter.ExactSizeIterator for BTreeIntoIter[K, V] {
     fn len(&self) -> usize { self.m.len() }
 }
+
+// ---- LinkedList（§13.6）----
+
+/// 双方向連結リスト。要素ごとに1つの節を確保し、両端への追加・削除、`append`（つなぐ）は O(1)
+pub struct LinkedList[T] {
+    head: *mut ListNode[T]
+    tail: *mut ListNode[T]
+    len: usize
+}
+
+struct ListNode[T] {
+    value: T
+    prev: *mut ListNode[T]
+    next: *mut ListNode[T]
+}
+
+impl[T] LinkedList[T] {
+    pub fn new() -> LinkedList[T] { LinkedList { head: std.ptr.null_mut(), tail: std.ptr.null_mut(), len: 0 } }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    /// すべての要素を先頭から順に捨てる
+    pub fn clear(&mut self) {
+        while self.pop_front().is_some() {}
+    }
+    pub fn push_front(&mut self, v: T) {
+        let n = Box.into_raw(Box.new(ListNode { value: v, prev: std.ptr.null_mut(), next: self.head }))
+        // SAFETY: head は空でなければこのリストが所有する有効な節
+        unsafe {
+            if self.head.is_null() { self.tail = n } else { (*self.head).prev = n }
+        }
+        self.head = n
+        self.len += 1
+    }
+    pub fn push_back(&mut self, v: T) {
+        let n = Box.into_raw(Box.new(ListNode { value: v, prev: self.tail, next: std.ptr.null_mut() }))
+        // SAFETY: tail は空でなければこのリストが所有する有効な節
+        unsafe {
+            if self.tail.is_null() { self.head = n } else { (*self.tail).next = n }
+        }
+        self.tail = n
+        self.len += 1
+    }
+    pub fn pop_front(&mut self) -> Option[T] {
+        if self.head.is_null() { return None }
+        // SAFETY: head はこのリストが Box.into_raw で作った節。リストから外してから Box に戻す（1回だけ）
+        let b = unsafe { Box.from_raw(self.head) }
+        self.head = b.next
+        // SAFETY: 新しい head は空でなければ有効な節
+        unsafe {
+            if self.head.is_null() { self.tail = std.ptr.null_mut() } else { (*self.head).prev = std.ptr.null_mut() }
+        }
+        self.len -= 1
+        Some(Box.into_inner(b).value)
+    }
+    pub fn pop_back(&mut self) -> Option[T] {
+        if self.tail.is_null() { return None }
+        // SAFETY: tail はこのリストが Box.into_raw で作った節。リストから外してから Box に戻す（1回だけ）
+        let b = unsafe { Box.from_raw(self.tail) }
+        self.tail = b.prev
+        // SAFETY: 新しい tail は空でなければ有効な節
+        unsafe {
+            if self.tail.is_null() { self.head = std.ptr.null_mut() } else { (*self.tail).next = std.ptr.null_mut() }
+        }
+        self.len -= 1
+        Some(Box.into_inner(b).value)
+    }
+    // SAFETY（front・back・front_mut・back_mut）：空でなければ節は有効で、参照はリストの借用の間だけ使える
+    pub fn front(&self) -> Option[&T] { if self.head.is_null() { None } else { Some(unsafe { &(*self.head).value }) } }
+    pub fn back(&self) -> Option[&T] { if self.tail.is_null() { None } else { Some(unsafe { &(*self.tail).value }) } }
+    pub fn front_mut(&mut self) -> Option[&mut T] { if self.head.is_null() { None } else { Some(unsafe { &mut (*self.head).value }) } }
+    pub fn back_mut(&mut self) -> Option[&mut T] { if self.tail.is_null() { None } else { Some(unsafe { &mut (*self.tail).value }) } }
+    /// 先頭から順に要素の参照を返す反復子（後ろからも）
+    pub fn iter['a](&'a self) -> ListIter['a, T] { ListIter { list: self, front: self.head, back: self.tail, left: self.len } }
+    pub fn iter_mut['a](&'a mut self) -> ListIterMut['a, T] {
+        let (h, t, n) = (self.head, self.tail, self.len)
+        ListIterMut { list: self, front: h, back: t, left: n }
+    }
+    /// other の要素をすべて末尾へ移す（other は空になる）。O(1)
+    pub fn append(&mut self, other: &mut LinkedList[T]) {
+        if other.head.is_null() { return }
+        if self.tail.is_null() {
+            std.mem.swap(self, other)
+            return
+        }
+        // SAFETY: どちらの端も有効な節
+        unsafe {
+            (*self.tail).next = other.head
+            (*other.head).prev = self.tail
+        }
+        self.tail = other.tail
+        self.len += other.len
+        other.head = std.ptr.null_mut()
+        other.tail = std.ptr.null_mut()
+        other.len = 0
+    }
+    /// at 番目以降を切り離して返す。at が長さを超えればパニック
+    @track_caller
+    pub fn split_off(&mut self, at: usize) -> LinkedList[T] {
+        if at > self.len { panic("LinkedList.split_off: index {} out of bounds for length {}", at, self.len) }
+        if at == 0 { return std.mem.replace(self, LinkedList.new()) }
+        if at == self.len { return LinkedList.new() }
+        let p = self.node_at(at)
+        let out = LinkedList { head: p, tail: self.tail, len: self.len - at }
+        // SAFETY: 0 < at < len なので p とその前の節は有効
+        unsafe {
+            let q = (*p).prev
+            (*q).next = std.ptr.null_mut()
+            (*p).prev = std.ptr.null_mut()
+            self.tail = q
+        }
+        self.len = at
+        out
+    }
+    /// i 番目の節（i < len）。近い端からたどる
+    fn node_at(&self, i: usize) -> *mut ListNode[T] {
+        // SAFETY: i < len なので、たどる節はすべて有効
+        unsafe {
+            if i < self.len / 2 + 1 {
+                let mut p = self.head
+                let mut k = 0usize
+                while k < i { p = (*p).next; k += 1 }
+                p
+            } else {
+                let mut p = self.tail
+                let mut k = self.len - 1
+                while k > i { p = (*p).prev; k -= 1 }
+                p
+            }
+        }
+    }
+    /// 節 p（このリストのもの）を外して値を返す
+    fn unlink(&mut self, p: *mut ListNode[T]) -> T {
+        // SAFETY: p はこのリストの有効な節で、外してから Box に戻す（1回だけ）
+        unsafe {
+            let (a, b) = ((*p).prev, (*p).next)
+            if a.is_null() { self.head = b } else { (*a).next = b }
+            if b.is_null() { self.tail = a } else { (*b).prev = a }
+            self.len -= 1
+            Box.into_inner(Box.from_raw(p)).value
+        }
+    }
+    /// i 番目の要素を取り除いて返す。i が長さ以上ならパニック
+    @track_caller
+    pub fn remove(&mut self, i: usize) -> T {
+        if i >= self.len { panic("LinkedList.remove: index {} out of bounds for length {}", i, self.len) }
+        let p = self.node_at(i)
+        self.unlink(p)
+    }
+    /// f が false を返す要素を、順に取り除く
+    pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F) {
+        let mut p = self.head
+        while !p.is_null() {
+            // SAFETY: p は有効な節。次の節は外す前に読む
+            let (next, keep) = unsafe { ((*p).next, f(&(*p).value)) }
+            if !keep { let _ = self.unlink(p) }
+            p = next
+        }
+    }
+    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
+        for x in items { self.push_back(x) }
+    }
+}
+
+impl[T: Eq] LinkedList[T] {
+    pub fn contains(&self, x: &T) -> bool {
+        for y in self.iter() {
+            if *y == *x { return true }
+        }
+        false
+    }
+}
+
+impl[T] std.ops.Drop for LinkedList[T] {
+    fn drop(&mut self) { self.clear() }
+}
+
+unsafe impl[T: Send] std.marker.Send for LinkedList[T] {}
+unsafe impl[T: Share] std.marker.Share for LinkedList[T] {}
+
+impl[T] std.default.Default for LinkedList[T] {
+    fn default() -> LinkedList[T] { LinkedList.new() }
+}
+
+impl[T: std.clone.Clone] std.clone.Clone for LinkedList[T] {
+    fn clone(&self) -> LinkedList[T] {
+        let mut l = LinkedList.new()
+        for x in self.iter() { l.push_back(x.clone()) }
+        l
+    }
+}
+
+impl[T: Eq] Eq for LinkedList[T] {
+    fn eq(&self, other: &LinkedList[T]) -> bool {
+        if self.len != other.len { return false }
+        let mut b = other.iter()
+        for x in self.iter() {
+            match b.next() { Some(y) => if !(*x == *y) { return false }, None => return false }
+        }
+        true
+    }
+}
+
+impl[T: std.fmt.Debug] std.fmt.Debug for LinkedList[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.write_str("[")?
+        let mut first = true
+        for x in self.iter() {
+            if !first { f.write_str(", ")? }
+            first = false
+            std.fmt.Debug.fmt(x, f)?
+        }
+        f.write_str("]")
+    }
+}
+
+impl[T: Hash] Hash for LinkedList[T] {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64(self.len as u64)
+        for x in self.iter() { x.hash(h) }
+    }
+}
+
+impl[T, comptime N: usize] std.convert.From[[N]T] for LinkedList[T] {
+    fn from(a: [N]T) -> LinkedList[T] { LinkedList.from_iter(a) }
+}
+
+impl[T] std.convert.From[Vec[T]] for LinkedList[T] {
+    fn from(v: Vec[T]) -> LinkedList[T] { LinkedList.from_iter(v) }
+}
+
+impl[T] std.iter.FromIterator[T] for LinkedList[T] {
+    fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> LinkedList[T] {
+        let mut l = LinkedList.new()
+        l.extend(items)
+        l
+    }
+}
+
+/// LinkedList の要素の参照を返す反復子
+pub struct ListIter['a, T] {
+    list: &'a LinkedList[T]
+    front: *mut ListNode[T]
+    back: *mut ListNode[T]
+    left: usize
+}
+
+impl['a, T] std.iter.Iterator for ListIter['a, T] {
+    type Item = &'a T
+    fn size_hint(&self) -> (usize, Option[usize]) { (self.left, Some(self.left)) }
+    fn next(&mut self) -> Option[&'a T] {
+        if self.left == 0 { return None }
+        self.left -= 1
+        // SAFETY: left > 0 の間、front はリストの有効な節で、リストは 'a の間借りている
+        unsafe {
+            let p = self.front
+            self.front = (*p).next
+            Some(&(*p).value)
+        }
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for ListIter['a, T] {
+    fn next_back(&mut self) -> Option[&'a T] {
+        if self.left == 0 { return None }
+        self.left -= 1
+        // SAFETY: 同上（back 側）
+        unsafe {
+            let p = self.back
+            self.back = (*p).prev
+            Some(&(*p).value)
+        }
+    }
+}
+
+impl['a, T] std.iter.ExactSizeIterator for ListIter['a, T] {
+    fn len(&self) -> usize { self.left }
+}
+
+/// LinkedList の要素の可変参照を返す反復子
+pub struct ListIterMut['a, T] {
+    list: &'a mut LinkedList[T]
+    front: *mut ListNode[T]
+    back: *mut ListNode[T]
+    left: usize
+}
+
+impl['a, T] std.iter.Iterator for ListIterMut['a, T] {
+    type Item = &'a mut T
+    fn size_hint(&self) -> (usize, Option[usize]) { (self.left, Some(self.left)) }
+    fn next(&mut self) -> Option[&'a mut T] {
+        if self.left == 0 { return None }
+        self.left -= 1
+        // SAFETY: 各節を1回だけ返す（left で前後が重ならない）。リストは 'a の間、可変で借りている
+        unsafe {
+            let p = self.front
+            self.front = (*p).next
+            Some(&mut (*p).value)
+        }
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for ListIterMut['a, T] {
+    fn next_back(&mut self) -> Option[&'a mut T] {
+        if self.left == 0 { return None }
+        self.left -= 1
+        // SAFETY: 同上（back 側）
+        unsafe {
+            let p = self.back
+            self.back = (*p).prev
+            Some(&mut (*p).value)
+        }
+    }
+}
+
+impl['a, T] std.iter.ExactSizeIterator for ListIterMut['a, T] {
+    fn len(&self) -> usize { self.left }
+}
+
+/// LinkedList を値で消費する反復子
+pub struct ListIntoIter[T] {
+    list: LinkedList[T]
+}
+
+impl[T] std.iter.Iterator for ListIntoIter[T] {
+    type Item = T
+    fn size_hint(&self) -> (usize, Option[usize]) { (self.list.len, Some(self.list.len)) }
+    fn next(&mut self) -> Option[T] { self.list.pop_front() }
+}
+
+impl[T] std.iter.DoubleEndedIterator for ListIntoIter[T] {
+    fn next_back(&mut self) -> Option[T] { self.list.pop_back() }
+}
+
+impl[T] std.iter.ExactSizeIterator for ListIntoIter[T] {
+    fn len(&self) -> usize { self.list.len }
+}
+
+impl[T] std.iter.IntoIterator for LinkedList[T] {
+    type Item = T
+    type IntoIter = ListIntoIter[T]
+    fn into_iter(self) -> ListIntoIter[T] { ListIntoIter { list: self } }
+}
+
+impl['a, T] std.iter.IntoIterator for &'a LinkedList[T] {
+    type Item = &'a T
+    type IntoIter = ListIter['a, T]
+    fn into_iter(self) -> ListIter['a, T] { self.iter() }
+}
+
+impl['a, T] std.iter.IntoIterator for &'a mut LinkedList[T] {
+    type Item = &'a mut T
+    type IntoIter = ListIterMut['a, T]
+    fn into_iter(self) -> ListIterMut['a, T] { self.iter_mut() }
+}

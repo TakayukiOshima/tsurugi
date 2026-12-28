@@ -1,0 +1,14 @@
+[1, 2, 3] len=3 front=Some(1) back=Some(3)
+[11, 20, 30] rev=[30, 20, 11]
+[11, 20, 30, 7, 8] [] true
+[11, 20] | [30, 7, 8]
+[11, 20, 30, 7, 8] true
+[20, 8] removed=30
+Some(20) Some(8) None []
+true true 6
+| removed 1
+d1 | dropping list
+d0 d2 
+10000 49995000
+10000
+[exit 0]

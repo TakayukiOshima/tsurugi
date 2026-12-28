@@ -5104,6 +5104,150 @@ BinaryHeap.peek_mut の結果。最大の要素を書き換えられ、手放す
 
 - `fn len(&self) -> usize`
 
+```tsurugi
+pub struct LinkedList[T]
+```
+双方向連結リスト。要素ごとに1つの節を確保し、両端への追加・削除、`append`（つなぐ）は O(1)
+
+**`impl[T] LinkedList[T]`**
+
+- `pub fn new() -> LinkedList[T]`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn clear(&mut self)` — すべての要素を先頭から順に捨てる
+- `pub fn push_front(&mut self, v: T)`
+- `pub fn push_back(&mut self, v: T)`
+- `pub fn pop_front(&mut self) -> Option[T]`
+- `pub fn pop_back(&mut self) -> Option[T]`
+- `pub fn front(&self) -> Option[&T]`
+- `pub fn back(&self) -> Option[&T]`
+- `pub fn front_mut(&mut self) -> Option[&mut T]`
+- `pub fn back_mut(&mut self) -> Option[&mut T]`
+- `pub fn iter['a](&'a self) -> ListIter['a, T]` — 先頭から順に要素の参照を返す反復子（後ろからも）
+- `pub fn iter_mut['a](&'a mut self) -> ListIterMut['a, T]`
+- `pub fn append(&mut self, other: &mut LinkedList[T])` — other の要素をすべて末尾へ移す（other は空になる）。O(1)
+- `@track_caller pub fn split_off(&mut self, at: usize) -> LinkedList[T]` — at 番目以降を切り離して返す。at が長さを超えればパニック
+- `fn node_at(&self, i: usize) -> *mut ListNode[T]` — i 番目の節（i < len）。近い端からたどる
+- `fn unlink(&mut self, p: *mut ListNode[T]) -> T` — 節 p（このリストのもの）を外して値を返す
+- `@track_caller pub fn remove(&mut self, i: usize) -> T` — i 番目の要素を取り除いて返す。i が長さ以上ならパニック
+- `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す要素を、順に取り除く
+- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+
+**`impl[T: Eq] LinkedList[T]`**
+
+- `pub fn contains(&self, x: &T) -> bool`
+
+**`impl[T] std.ops.Drop for LinkedList[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T] std.default.Default for LinkedList[T]`**
+
+- `fn default() -> LinkedList[T]`
+
+**`impl[T: std.clone.Clone] std.clone.Clone for LinkedList[T]`**
+
+- `fn clone(&self) -> LinkedList[T]`
+
+**`impl[T: Eq] Eq for LinkedList[T]`**
+
+- `fn eq(&self, other: &LinkedList[T]) -> bool`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for LinkedList[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: Hash] Hash for LinkedList[T]`**
+
+- `fn hash(&self, h: &mut Hasher)`
+
+**`impl[T, comptime N: usize] std.convert.From[[N]T] for LinkedList[T]`**
+
+- `fn from(a: [N]T) -> LinkedList[T]`
+
+**`impl[T] std.convert.From[Vec[T]] for LinkedList[T]`**
+
+- `fn from(v: Vec[T]) -> LinkedList[T]`
+
+**`impl[T] std.iter.FromIterator[T] for LinkedList[T]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> LinkedList[T]`
+
+```tsurugi
+pub struct ListIter['a, T]
+```
+LinkedList の要素の参照を返す反復子
+
+**`impl['a, T] std.iter.Iterator for ListIter['a, T]`**
+
+- `type Item = &'a T`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `fn next(&mut self) -> Option[&'a T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for ListIter['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a T]`
+
+**`impl['a, T] std.iter.ExactSizeIterator for ListIter['a, T]`**
+
+- `fn len(&self) -> usize`
+
+```tsurugi
+pub struct ListIterMut['a, T]
+```
+LinkedList の要素の可変参照を返す反復子
+
+**`impl['a, T] std.iter.Iterator for ListIterMut['a, T]`**
+
+- `type Item = &'a mut T`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `fn next(&mut self) -> Option[&'a mut T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for ListIterMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut T]`
+
+**`impl['a, T] std.iter.ExactSizeIterator for ListIterMut['a, T]`**
+
+- `fn len(&self) -> usize`
+
+```tsurugi
+pub struct ListIntoIter[T]
+```
+LinkedList を値で消費する反復子
+
+**`impl[T] std.iter.Iterator for ListIntoIter[T]`**
+
+- `type Item = T`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.DoubleEndedIterator for ListIntoIter[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.ExactSizeIterator for ListIntoIter[T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[T] std.iter.IntoIterator for LinkedList[T]`**
+
+- `type Item = T`
+- `type IntoIter = ListIntoIter[T]`
+- `fn into_iter(self) -> ListIntoIter[T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a LinkedList[T]`**
+
+- `type Item = &'a T`
+- `type IntoIter = ListIter['a, T]`
+- `fn into_iter(self) -> ListIter['a, T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a mut LinkedList[T]`**
+
+- `type Item = &'a mut T`
+- `type IntoIter = ListIterMut['a, T]`
+- `fn into_iter(self) -> ListIterMut['a, T]`
+
 ## `std.error`
 
 アプリケーション向けの汎用エラー型（基本設計書 7.1）

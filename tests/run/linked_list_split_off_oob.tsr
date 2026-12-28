@@ -1,0 +1,8 @@
+// §13.6：LinkedList.split_off の位置が長さを超えるとパニック（呼出し元の位置を示す）
+use std.collections.LinkedList
+fn main() {
+    let mut l = LinkedList.from([1, 2])
+    println("{}", l.split_off(2).len())
+    let _ = l.split_off(3)
+    println("not reached")
+}

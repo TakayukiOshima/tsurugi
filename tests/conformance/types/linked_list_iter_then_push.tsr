@@ -1,0 +1,7 @@
+// expect: error E3002
+// §13.6：LinkedList の反復中に、同じリストへ要素を足すことはできない（iter が共有の借用を持つ）
+use std.collections.LinkedList
+fn main() {
+    let mut l = LinkedList.from([1, 2])
+    for x in l.iter() { l.push_back(*x) }
+}
