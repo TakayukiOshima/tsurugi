@@ -1,0 +1,10 @@
+// expect: ok
+// §5.7.2 条項 5：囲む impl のトレイト（Display）の fmt を選ぶ。値渡しの self は &self より先（曖昧でない）
+use std.fmt.{Debug, Display, Formatter, Result}
+struct W(u8)
+impl Display for W { fn fmt(&self, f: &mut Formatter) -> Result { self.0.fmt(f) } }
+trait Take { fn pick(self) -> i32 }
+trait Look { fn pick(&self) -> i32 }
+impl Take for i32 { fn pick(self) -> i32 { 1 } }
+impl Look for i32 { fn pick(&self) -> i32 { 2 } }
+fn main() { let x: i32 = 0; println("{} {}", W(7), x.pick()) }

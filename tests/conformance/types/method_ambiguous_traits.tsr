@@ -1,0 +1,7 @@
+// expect: error E2101
+// §5.7.2 条項 5：i32 に2つのトレイトの f が同じ &self で当たる
+trait A { fn f(&self) -> i32 }
+trait B { fn f(&self) -> i32 }
+impl A for i32 { fn f(&self) -> i32 { 1 } }
+impl B for i32 { fn f(&self) -> i32 { 2 } }
+fn main() { let x: i32 = 3; println("{}", x.f()) }

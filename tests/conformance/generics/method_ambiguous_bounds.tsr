@@ -1,0 +1,6 @@
+// expect: error E2101
+// §5.7.2 条項 5：型引数の2つの境界のトレイトに同じ名前のメソッドがある
+trait A { fn f(&self) -> i32 }
+trait B { fn f(&self) -> i32 }
+fn g[T: A + B](x: &T) -> i32 { x.f() }
+fn main() {}

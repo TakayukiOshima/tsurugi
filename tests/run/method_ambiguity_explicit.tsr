@@ -1,0 +1,30 @@
+// §5.7.2 条項 5：同じ名前のメソッドを持つ2つのトレイトは、トレイトを通して呼べば選べる。
+// 囲む impl のトレイトのメソッドは曖昧にならない（self.0.fmt(f) は Display.fmt）。境界でも同じ（3 バックエンドで同じ）
+use std.fmt.{Debug, Display, Formatter, Result}
+
+trait Area { fn size(&self) -> i32 }
+trait Volume { fn size(&self) -> i32 }
+struct Cube { e: i32 }
+impl Area for Cube { fn size(&self) -> i32 { 6 * self.e * self.e } }
+impl Volume for Cube { fn size(&self) -> i32 { self.e * self.e * self.e } }
+
+struct Shown[T](T)
+impl[T: Display + Debug] Display for Shown[T] {
+    fn fmt(&self, f: &mut Formatter) -> Result { self.0.fmt(f) }
+}
+impl[T: Display + Debug] Debug for Shown[T] {
+    fn fmt(&self, f: &mut Formatter) -> Result { self.0.fmt(f) }
+}
+
+fn both[T: Area + Volume](x: &T) -> (i32, i32) { (Area.size(x), Volume.size(x)) }
+
+// 片方のトレイトだけを境界にすれば、そのメソッドに決まる
+fn area_only[T: Area](x: &T) -> i32 { x.size() }
+
+fn main() {
+    let c = Cube { e: 3 }
+    println("{} {}", Area.size(&c), Volume.size(&c))
+    println("{:?} {}", both(&c), area_only(&c))
+    let s = Shown("text")
+    println("[{}] [{:?}]", s, s)
+}
