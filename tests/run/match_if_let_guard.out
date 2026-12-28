@@ -1,0 +1,17 @@
+drop hello
+long hello
+drop ab
+last b
+empty
+none
+first 1 of 2
+no first
+40 1
+big 42 from 42
+small 7
+word h 3
+other ?!
+none
+8
+Some(5) None
+[exit 0]

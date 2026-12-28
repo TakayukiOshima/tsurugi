@@ -94,6 +94,23 @@ fn main() {
    - ガードを評価する間は、パターンの変数は照合した値（の部分）への共有参照を通して見え、値はまだ移らない。変数の型は束縛の型のままで（`Some(s) if s.len() > 3` の `s` は `String`）、読むこと・`&` で借りること・Copy の値を複製することはできるが、ムーブ（E3013）・書換えや可変の借用（`mut` の変数でも、参照で照合した `&mut` の束縛の先でも。E3012）はできない。診断には「ガードの中では束縛は共有参照」という注記が付く。
    - ガードが真になってから、値を変数へ移し（または複製し、参照で束縛し）、腕の本体を実行する。ガードが偽なら何も移っていないので、次の腕が同じ値を照合でき、後の腕で値全体を束縛したり使ったりできる（`Some(s) if s.len() > 3 => s, other => …`）。
    - 長さが型引数の配列の要素や残りも同じで、ガードの間は参照として見え、ガードが真になってから配列全体を移す（§6.2）。
+   - **let チェーンのガード**：ガードには if の条件と同じく `let p = e` を `&&` でつないで書ける（`Some(s) if let Ok(n) = s.parse[i32]() && n > 10 => …`。§5 の let チェーン）。項は左から順に評価し、`let` が一致しないか bool の項が偽なら、その時点までに作った一時的な値を drop して次の腕へ進む（`||` の中の `let` は E0017）。ガードの `let` の変数は、後ろの項と腕の本体で使え、腕のパターンの変数と同じ名前なら隠す。ガードの間はガードの `let` の変数も共有参照として見え、ガード全体が真になってから、ガードの `let` の変数、腕のパターンの変数の順に値を移す。したがって、腕のパターンの変数からガードの中で値を移すことはできない（`Some(v) if let Some(x) = v.into_iter().next()` は E3013）。
+
+```tsurugi
+fn describe(v: Option[String]) -> String {
+    match v {
+        Some(s) if let Ok(n) = s.parse[i32]() && n > 10 => format("big {}", n),
+        Some(s) if let Ok(n) = s.parse[i32]() => format("small {}", n),
+        Some(s) => format("text {}", s),
+        None => String.from("none"),
+    }
+}
+fn main() {
+    assert(describe(Some(String.from("42"))) == "big 42")
+    assert(describe(Some(String.from("7"))) == "small 7")
+    assert(describe(Some(String.from("hi"))) == "text hi")
+}
+```
 
 ## 6.4 網羅性検査
 

@@ -1,0 +1,51 @@
+// §6.3 条項 3：match の let チェーンのガード。途中で失敗したら一時的な値を drop して次の腕へ、
+// ガードの束縛は後ろの項と本体で使え、同じ名前なら腕の束縛を隠す（3 バックエンドで同じ）
+struct Noisy { name: String }
+impl Drop for Noisy { fn drop(&mut self) { println("drop {}", self.name) } }
+fn mk(s: &str) -> Option[Noisy] { if s.is_empty() { None } else { Some(Noisy { name: String.from(s) }) } }
+fn pick(v: Option[String]) -> String {
+    match v {
+        // 2番目の項で失敗：一時変数 mk(...) の Noisy は drop され、次の腕へ
+        Some(s) if let Some(n) = mk(s.as_str()) && n.name.len() > 3 => format("long {}", n.name),
+        // 同じ名前：本体の x はガードの束縛
+        Some(x) if let Some(x) = x.chars().rev().next() => format("last {}", x),
+        Some(_) => String.from("empty"),
+        None => String.from("none"),
+    }
+}
+fn main() {
+    println("{}", pick(Some(String.from("hello"))))
+    println("{}", pick(Some(String.from("ab"))))
+    println("{}", pick(Some(String.from(""))))
+    println("{}", pick(None))
+    let data = Vec.from_slice(&[Vec.from_slice(&[1, 2]), Vec.new()])
+    for v in &data {
+        match v {
+            w if let Some(f) = w.first() && *f > 0 => println("first {} of {}", f, w.len()),
+            _ => println("no first"),
+        }
+    }
+    let mut n = 0
+    let r = match Some(3) { Some(k) if let Some(m) = Some(k + 1) && { n += 1; m > 3 } => m * 10, _ => 0 }
+    println("{} {}", r, n)
+    main2()
+}
+
+fn parse_pos(s: &str) -> Option[i32] { match s.parse[i32]() { Ok(n) if n > 0 => Some(n), _ => None } }
+fn classify(v: Option[String]) -> String {
+    match v {
+        Some(s) if let Ok(n) = s.parse[i32]() && n > 10 => format("big {} from {}", n, s),
+        Some(s) if let Ok(n) = s.parse[i32]() => format("small {}", n),
+        Some(s) if let Some(c) = s.chars().next() && c.is_alphabetic() => format("word {} {}", c, s.len()),
+        Some(s) => format("other {}", s),
+        None => String.from("none"),
+    }
+}
+fn main2() {
+    for x in [Some(String.from("42")), Some(String.from("7")), Some(String.from("hey")), Some(String.from("?!")), None] {
+        println("{}", classify(x))
+    }
+    let v = Some(4)
+    match v { Some(x) if let Some(y) = Some(x * 2) => println("{}", y), _ => {} }
+    println("{:?} {:?}", parse_pos("5"), parse_pos("-1"))
+}

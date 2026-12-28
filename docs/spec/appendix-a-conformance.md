@@ -75,6 +75,7 @@
 | §7.8 | ライフタイムどうしの境界 `'b: 'a`（型引数の並び・where 節・`'static`・メソッド・トレイトの宣言、呼出し側の検査、型の定義とトレイトの実装のメソッドでの禁止） | run/lifetime_bounds、conformance/ownership/lifetime_bound_caller、lifetime_bound_missing、lifetime_bound_on_struct、lifetime_bound_on_impl_method |
 | §13.7 | `ExactSizeIterator`（スライス・Vec・配列・VecDeque・BTreeMap・範囲・適合子）と `enumerate`・`take`・`skip`・`step_by`・`zip` の末尾からの反復 | run/exact_size_iter |
 | §6.3 | `match` のガードは束縛への共有参照で評価し、真になってから値を移す | run/match_guard_by_ref、ownership/guard_fallback_uses_value_ok、guard_then_mutate_ok、guard_move_binding、guard_mutate_binding、guard_mut_ref_binding_write、guard_moved_then_used |
+| §6.3 条項 3 | match の let チェーンのガード：途中で失敗したときの一時的な値の drop・次の腕への移行・同じ名前の束縛・参照の対象・副作用の順序（3 バックエンド、valgrind）、腕の束縛からの移動（E3013）、ガードのある腕は網羅性に数えない（E2007） | run/match_if_let_guard、patterns/if_let_guard_move_binding、patterns/if_let_guard_not_exhaustive |
 | §5.5.3 | let チェーン（`if`・`while` の条件で let と条件を `&&` でつなぐ。値は続く条件が真になってから移す） | run/let_chains、patterns/let_chain_ok、let_chain_not_in_else、syntax/let_outside_cond、let_in_parens、ownership/let_chain_fallback_ok、let_chain_move_in_cond、let_chain_mutate_in_cond、let_chain_moved_after、let_chain_committed_before_next_let |
 | §7.4 | &mut を経由した書込みと変数の mut | ownership/write_through_mut_ref_field、write_through_shared_in_mut_ref、reassign_mut_ref_field_needs_mut |
 | §5.5.3 | if let | run/if_let_labels、conformance/patterns/if_let_forms、types/if_let_without_else_unit、borrowck-reject/if_let_mut_borrow_then_read、if_let_moves_scrutinee |

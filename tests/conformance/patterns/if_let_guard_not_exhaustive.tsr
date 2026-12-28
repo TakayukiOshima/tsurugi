@@ -1,0 +1,7 @@
+// expect: error E2007
+// §6.3 条項 3・§6.4：let チェーンのガードのある腕は網羅性に数えない（反駁不能な let でも）
+fn main() {
+    let v: Option[i32] = Some(1)
+    let r = match v { Some(x) if let y = x => y, None => 0 }
+    println("{}", r)
+}

@@ -1,0 +1,6 @@
+// expect: error E3013
+// §6.3 条項 3：ガードの間は腕の束縛は共有参照なので、ガードの let でそこから値を移せない
+fn main() {
+    let v = Some(Vec.from_slice(&[String.from("a")]))
+    match v { Some(xs) if let Some(s) = xs.into_iter().next() => println("{}", s), _ => {} }
+}
