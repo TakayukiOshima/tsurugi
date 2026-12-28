@@ -278,6 +278,8 @@ pub struct FnCtxt<'a> {
     loops: Vec<LoopCtx>,
     pending: Vec<Obligation>,
     pending_proj: Vec<(Ty, Ty, Span)>,
+    /// メソッドの探索で、同じ段・同じ self の形で当たった別のトレイトのメソッド（選んだもの, 他方）。§5.7.2
+    method_ambig: Option<(DefId, DefId)>,
     /// 検査中の式の位置（後で解く関連型の食い違いを報告する位置）
     cur_span: Span,
     /// 関連型の束縛の義務：(トレイト, トレイト参照の引数, 関連型, 束縛した型, 位置)
@@ -381,6 +383,7 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
         loops: vec![],
         pending: vec![],
         pending_proj: vec![],
+        method_ambig: None,
         cur_span: Span::DUMMY,
         pending_eq: vec![],
         casts: vec![],
@@ -2358,6 +2361,36 @@ impl<'a> FnCtxt<'a> {
 
     /// メソッドを探す：(メソッド, 代入, 受け手の調整)
     fn lookup_method(&mut self, recv_ty: &Ty, name: &str, span: Span) -> Option<(DefId, Substs, Vec<Adjust>)> {
+        self.method_ambig = None;
+        let r = self.lookup_method_inner(recv_ty, name, span);
+        // 囲む impl のトレイトのメソッドに当たったなら曖昧としない（`impl Display for W { … self.0.fmt(f) }`。
+        // Rust でそのトレイトだけを `use` した場合に相当する）
+        let own_tr = self.tcx.def(self.owner).parent.and_then(|i| self.tcx.impls.get(&i)).and_then(|d| d.trait_ref.as_ref()).map(|t| t.def);
+        if let (Some((a, _)), Some(ot)) = (self.method_ambig, own_tr) {
+            if self.tcx.def(a).parent == Some(ot) {
+                self.method_ambig = None;
+            }
+        }
+        if let Some((a, b)) = self.method_ambig.take() {
+            let ta = self.tcx.def(a).parent.map(|t| self.tcx.def_name(t)).unwrap_or_default();
+            let tb = self.tcx.def(b).parent.map(|t| self.tcx.def_name(t)).unwrap_or_default();
+            let (t1, t2) = if ta <= tb { (ta, tb) } else { (tb, ta) };
+            let ty = self.tcx.ty_str(&self.resolve(recv_ty));
+            self.err(
+                Diagnostic::error("E2101", "typeck-method-ambiguous")
+                    .arg("name", name)
+                    .arg("ty", ty)
+                    .arg("a", t1)
+                    .arg("b", t2)
+                    .span(span)
+                    .primary_label("typeck-method-ambiguous.label")
+                    .note("typeck-method-ambiguous.note"),
+            );
+        }
+        r
+    }
+
+    fn lookup_method_inner(&mut self, recv_ty: &Ty, name: &str, span: Span) -> Option<(DefId, Substs, Vec<Adjust>)> {
         let steps = self.autoderef_steps(recv_ty, span);
         for (s, adj) in &steps {
             // 値渡しの探索：&U に対しては U の &self メソッドがそのまま当たる
@@ -2446,21 +2479,24 @@ impl<'a> FnCtxt<'a> {
         if let Some(oe) = self.tcx.opaque_env(s) {
             env_preds.extend(oe.preds);
         }
-        let mut env_hit: Option<(u8, DefId, Substs)> = None;
+        let own_tr = self.tcx.def(self.owner).parent.and_then(|i| self.tcx.impls.get(&i)).and_then(|d| d.trait_ref.as_ref()).map(|t| t.def);
+        // (self の形の順位, 囲む impl のトレイトでない, メソッド, 引数)。同じ順位で別のトレイトのメソッドにも当たれば曖昧（§5.7.2）
+        let mut env_hits: Vec<(u8, bool, DefId, Substs)> = vec![];
         for p in &env_preds {
             if p.self_ty() != *s {
                 continue;
             }
             if let Some((_, m)) = self.tcx.traits[&p.def].methods.iter().find(|(n, _)| n == name) {
                 if ok_kind(self.tcx, *m) {
-                    let r = kind_rank(self.tcx, *m);
-                    if env_hit.as_ref().map_or(true, |h| r < h.0) {
-                        env_hit = Some((r, *m, p.substs.clone()));
-                    }
+                    env_hits.push((kind_rank(self.tcx, *m), Some(p.def) != own_tr, *m, p.substs.clone()));
                 }
             }
         }
-        if let Some((_, m, ps)) = env_hit {
+        env_hits.sort_by_key(|h| (h.0, h.1));
+        if let Some((r, _, m, ps)) = env_hits.first().cloned() {
+            if let Some(o) = env_hits.iter().find(|h| h.0 == r && h.2 != m) {
+                self.method_ambig = Some((m, o.2));
+            }
             return Some((m, ps));
         }
         // 3. impl のあるトレイト
@@ -2472,15 +2508,25 @@ impl<'a> FnCtxt<'a> {
                 }
             }
         }
-        cands.sort_by_key(|(tr, m)| (kind_rank(self.tcx, *m), *tr, *m));
+        let own_tr = self.tcx.def(self.owner).parent.and_then(|i| self.tcx.impls.get(&i)).and_then(|d| d.trait_ref.as_ref()).map(|t| t.def);
+        cands.sort_by_key(|(tr, m)| (kind_rank(self.tcx, *m), Some(*tr) != own_tr, *tr, *m));
         let mut ambiguous_hit: Option<(DefId, Substs, InferTables)> = None;
         // 受け手の形が同じなら、具体的な型への実装を、型引数への包括実装（`impl[T: Display] ToString for T`）
         // より先に選ぶ（§5.7）。包括実装しか当たらなければ、その最初のもの
         let mut blanket_hit: Option<(u8, DefId, Substs, InferTables)> = None;
+        let mut concrete_hit: Option<(u8, DefId, Substs, InferTables)> = None;
+        let mut concrete_other: Option<DefId> = None;
+        let mut ambiguous_rank = 0u8;
+        let mut ambiguous_other: Option<DefId> = None;
         for (tr, m) in cands {
             let rank = kind_rank(self.tcx, m);
             if let Some(b) = &blanket_hit {
                 if rank > b.0 {
+                    break;
+                }
+            }
+            if let Some(c) = &concrete_hit {
+                if rank > c.0 {
                     break;
                 }
             }
@@ -2498,22 +2544,40 @@ impl<'a> FnCtxt<'a> {
                         }
                         continue;
                     }
-                    self.inf = probe;
-                    return Some((m, trf.substs));
+                    // 同じ self の形の候補のうち、具体的な型への実装を持つ別のトレイトにも当たれば曖昧（§5.7.2）
+                    if concrete_hit.is_none() {
+                        concrete_hit = Some((rank, m, trf.substs, probe));
+                    } else if concrete_hit.as_ref().map_or(false, |h| h.0 == rank && h.1 != m) && concrete_other.is_none() {
+                        concrete_other = Some(m);
+                    }
+                    continue;
                 }
                 SelectResult::Ambiguous => {
                     if ambiguous_hit.is_none() {
                         ambiguous_hit = Some((m, trf.substs.clone(), probe));
+                        ambiguous_rank = rank;
+                    } else if ambiguous_rank == rank && ambiguous_other.is_none() && ambiguous_hit.as_ref().map_or(false, |h| h.0 != m) {
+                        ambiguous_other = Some(m);
                     }
                 }
                 SelectResult::NoImpl => {}
             }
+        }
+        if let Some((_, m, substs, probe)) = concrete_hit {
+            if let Some(mo) = concrete_other {
+                self.method_ambig = Some((m, mo));
+            }
+            self.inf = probe;
+            return Some((m, substs));
         }
         if let Some((_, m, substs, probe)) = blanket_hit {
             self.inf = probe;
             return Some((m, substs));
         }
         if let Some((m, substs, probe)) = ambiguous_hit {
+            if let Some(mo) = ambiguous_other {
+                self.method_ambig = Some((m, mo));
+            }
             // 整数リテラルなどで未確定：保留して進める
             self.inf = probe;
             let tr = self.tcx.def(m).parent.unwrap();

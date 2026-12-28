@@ -294,6 +294,21 @@ fn main() {
    2・3 で同じ名前のメソッドを持つトレイトが複数あるときは、受け手の形が `self`（値渡し）のメソッドを `&self` のものより、`&self` のものを `&mut self` のものより先に選ぶ。例：`Range` は `Eq` と `Iterator` を実装し、`(1..4).eq(v)` は `Iterator.eq`（要素ごとの比較、§13.7）になる（`==` 演算子は `Eq.eq` のまま）。受け手の形も同じなら、具体的な型への実装を、型引数への包括実装（`impl[T: Display] ToString for T` など）より先に選ぶ。自分のトレイトのメソッド `to_string` を実装した型では、`x.to_string()` はそちらになる。
 3. 見つかったメソッドの受け手の形（`self`・`&self`・`&mut self`）に合わせて、受け手を自動的に借用（`&r`・`&mut r`）または参照外しする。`&mut self` のメソッドに至る `Deref` による参照外しは `DerefMut` で行う（§5.4.5）。
 4. どの候補にも見つからなければエラー（E2036）。
+5. 2. の 2・3 で、同じ候補 `U` の同じ受け手の形（2. の順位が同じもの）に、別々のトレイトの同じ名前のメソッドが当たれば、どれを呼ぶか決まらないのでエラー（E2101）。3 では、型引数への包括実装（`impl[T: Display] ToString for T`）しか当たらないトレイトは数えない。ただし、呼出しを含む関数が、当たったトレイトのうち1つの impl のメソッドなら、そのトレイトのメソッドを選び、エラーにしない（`impl Display for W { fn fmt(…) { self.0.fmt(f) } }` は `Display.fmt`。`Debug` も当たるが、Rust で `Display` だけを `use` した場合に相当する）。どちらかを選ぶには、トレイトを通して呼ぶ（`A.f(&x)`）。
+
+```tsurugi
+trait Area { fn size(&self) -> i32 }
+trait Volume { fn size(&self) -> i32 }
+struct Cube { e: i32 }
+impl Area for Cube { fn size(&self) -> i32 { 6 * self.e * self.e } }
+impl Volume for Cube { fn size(&self) -> i32 { self.e * self.e * self.e } }
+fn main() {
+    let c = Cube { e: 2 }
+    // c.size() は E2101（Area と Volume のどちらか決まらない）
+    assert(Area.size(&c) == 24)
+    assert(Volume.size(&c) == 8)
+}
+```
 
 ```tsurugi
 fn main() {
