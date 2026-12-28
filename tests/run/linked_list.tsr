@@ -1,0 +1,44 @@
+// §13.6：LinkedList（両端の追加・削除、front/back(_mut)、iter・iter_mut・rev、append・split_off・remove・retain・contains、
+// From・FromIterator・Clone・Eq・Hash・Debug、drop の順序、大きなリスト、ほかのスレッドへ送る。3 バックエンドで同じ）
+use std.collections.{LinkedList, HashSet}
+struct D { n: i32 }
+impl Drop for D { fn drop(&mut self) { print("d{} ", self.n) } }
+fn main() {
+    let mut l: LinkedList[i32] = LinkedList.new()
+    l.push_back(2); l.push_back(3); l.push_front(1)
+    println("{:?} len={} front={:?} back={:?}", l, l.len(), l.front(), l.back())
+    for x in l.iter_mut() { *x *= 10 }
+    *l.front_mut().unwrap() += 1
+    println("{:?} rev={:?}", l, l.iter().rev().collect[Vec[_]]())
+    let mut m = LinkedList.from([7, 8])
+    l.append(&mut m)
+    println("{:?} {:?} {}", l, m, m.is_empty())
+    let tail = l.split_off(2)
+    println("{:?} | {:?}", l, tail)
+    let mut all: LinkedList[i32] = l.into_iter().chain(tail).collect()
+    println("{:?} {}", all, all.contains(&30))
+    all.retain(|x| *x % 2 == 0)
+    let r = all.remove(1)
+    println("{:?} removed={}", all, r)
+    println("{:?} {:?} {:?} {:?}", all.pop_front(), all.pop_back(), all.pop_back(), all)
+    let a = LinkedList.from(Vec.from_slice(&[1, 2, 3]))
+    let b = a.clone()
+    let mut hs = HashSet.new()
+    hs.insert(a.clone())
+    println("{} {} {}", a == b, hs.contains(&b), (&a).into_iter().map(|x| *x).sum[i32]())
+    let mut ds = LinkedList.new()
+    ds.push_back(D { n: 1 }); ds.push_back(D { n: 2 }); ds.push_front(D { n: 0 })
+    let mid = ds.remove(1)
+    println("| removed {}", mid.n)
+    std.mem.drop(mid)
+    println("| dropping list")
+    std.mem.drop(ds)
+    println("")
+    let mut big = LinkedList.new()
+    for i in 0..10000 { big.push_back(i) }
+    let mut back = big.split_off(5000)
+    big.append(&mut back)
+    println("{} {}", big.len(), big.iter().fold(0i64, |a, x| a + *x as i64))
+    let t = std.thread.spawn(move || big.len())
+    println("{}", t.join())
+}

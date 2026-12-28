@@ -1,0 +1,4 @@
+// expect: error E2017
+// §13.6：LinkedList は添字で引けない（Index を実装しない。iter・front・back を使う）
+use std.collections.LinkedList
+fn main() { let l = LinkedList.from([1, 2]); println("{}", l[0]) }
