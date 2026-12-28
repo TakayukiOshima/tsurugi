@@ -1,0 +1,7 @@
+// expect: error E3018
+// §13.3 条項 11：n を借りている間に、後の引数で n に代入する
+fn main() {
+    let mut n = 1
+    let s = format("{} {}", n, { n += 1; n })
+    println("{}", s)
+}

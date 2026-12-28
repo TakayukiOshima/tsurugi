@@ -2228,11 +2228,16 @@ impl<'a> Builder<'a> {
         let write_str = self.lang_fn("fmt_write_str");
         let res_ty = self.tcx.fn_sig(write_str).output.clone();
         let rest = &args[(fi.first_arg + 1).min(args.len())..];
-        // 引数は先に評価する（左から右）
+        // 引数は先に評価し（左から右）、評価した直後に共有参照を取って書式化が終わるまで保つ（§13.3 条項 11）。
+        // これにより、後の引数がそれより前の引数を書き換えると借用の誤りになる（`v` と `v.pop()`）
         let mut arg_places = vec![];
         for a in rest {
             let p = self.expr_place(*a, false);
-            arg_places.push(p);
+            let at = self.tr.expr_ty_adjusted(*a);
+            let asp = self.hir.expr(*a).span;
+            let ar = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, at), asp);
+            self.assign(Place::local(ar), Rvalue::Ref(BorrowKind::Shared, p), asp);
+            arg_places.push(Place::local(ar).deref());
         }
         for piece in &fi.pieces {
             let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, fmt_ty.clone()), span);

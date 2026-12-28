@@ -1,0 +1,16 @@
+// §13.3 条項 11：書式の引数は左から順に評価し、評価した直後に借りる。
+// 値を作る式（len()）の後で書き換えるのはよく、ブロックの副作用は書いた順に起こる（3 バックエンドで同じ）
+use std.fmt.Write
+
+fn main() {
+    let mut v = Vec.from_slice(&[1, 2, 3])
+    println("{} {}", v.len(), v.pop().unwrap())
+    let last = v.pop().unwrap()
+    println("{:?} {}", v, last)
+    let mut i = 0
+    println("{} {} {}", { i += 1; i }, { i *= 10; i }, i + 1)
+    let mut out = String.new()
+    let mut n = 5
+    let _ = write(&mut out, "{} {} {0}", { n += 1; n }, n * 2)
+    println("{} {}", out, format("{:>w$}|{:.p$}", n, 1.0 / 3.0, w = n, p = v.len()))
+}

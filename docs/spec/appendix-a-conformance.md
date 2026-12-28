@@ -165,6 +165,7 @@
 | §13.3.1 | 組込み関数 write と std.fmt.Write（Formatter・String・利用者の型、入れ子の穴の指定、名前付きの引数） | run/fmt_write、format/write_ok |
 | §13.3.1 | write の誤り（&mut でない書込み先、Write を実装しない型、結果の無視、書込み先と引数の借用の衝突） | format/write_not_mut_ref、format/write_not_write、format/write_result_unused、format/write_borrow_conflict |
 | §13.3.2 | Debug の組み立て（構造体・組・リスト・集合・マップ、finish_non_exhaustive、{:#?}、汎用の型）と pad_integral、Formatter の借用・Debug のない値・組でない要素・引数の型、DebugMap の誤用のパニック | run/fmt_builders、run/fmt_debug_map_value_first_panic、generics/debug_builders_ok、ownership/debug_builder_borrows_formatter、generics/debug_field_not_debug、generics/debug_map_entries_not_pairs、types/pad_integral_wrong_arg |
+| §13.3 条項 11 | 書式の引数は評価した直後に借りて書式化が終わるまで保つ：前の引数を後の引数で可変に借りる（E3002）・代入する（E3018）、値を作る式の後の書換え・ブロックの副作用の順序はよい（format・write・assert・panic。3 バックエンド） | run/format_arg_borrow_order、ownership/format_arg_mutated_later、ownership/format_arg_assigned_later |
 | §13.5 | 文字列のパターン・分割・検索、String・char のメソッド | run/str_char_methods、run/string_remove_panic、generics/str_pattern_required、ownership/split_borrows_string |
 | §13.5 | f64・f32・bool・char の FromStr（構文、丸め、無限大・NaN、誤りの型と表示、std.error.Error への変換） | run/parse_float_bool_char, conformance/types/parse_float_ok |
 | §13.5・§9.2 | 解析の誤りの型の食い違い（ParseFloatError と ParseIntError、注釈した String） | conformance/types/parse_float_err_type, conformance/types/parse_err_type_mismatch |
