@@ -18,7 +18,7 @@ pub use std.string.String
 pub use std.boxed.Box
 pub use std.rc.Rc
 pub use std.clone.Clone
-pub use std.marker.{Copy, Send, Share}
+pub use std.marker.{Copy, Send, Share, Sized}
 pub use std.default.Default
 pub use std.cmp.{Eq, Ord, Ordering}
 pub use std.ops.{Drop, Fn, FnMut, FnOnce}
@@ -476,6 +476,11 @@ pub trait Clone
 ## `std.marker`
 
 マーカートレイト
+
+```tsurugi
+pub trait Sized
+```
+大きさがコンパイル時に決まる型（§4.14）。`str`・`[]T`・`dyn Trait`（とそれをただ1つのフィールドとする構造体）以外のすべての型が 組込みで実装し、利用者は実装できない（E2102）。トレイトのメソッドの `where Self: Sized` は、そのメソッドを dyn から除く（§8.10.3）。型引数の `?Sized` は書けるが、境界を加えない（§8.2）
 
 ```tsurugi
 pub trait Copy: std.clone.Clone

@@ -2451,6 +2451,10 @@ impl Tcx {
                 };
                 self.emit(d.arg("trait", name).span(id.span));
             }
+            // Sized は組込みでだけ実装される（§4.14）
+            if id.trait_ref.as_ref().map_or(false, |t| self.is_lang(t.def, "Sized")) {
+                self.emit(Diagnostic::error("E2102", "typeck-impl-sized").span(id.span));
+            }
         }
         // comptime 引数は impl の対象の型（とトレイトの引数）から決まらなければならない。
         // `[N + 1]T` の N は決まるが、`[N * M]T` の N・M は長さが分かっても決まらない

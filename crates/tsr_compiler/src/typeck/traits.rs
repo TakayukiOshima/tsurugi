@@ -344,6 +344,10 @@ impl Tcx {
         if let TyKind::Infer(InferTy::Var(_)) = self_ty.kind() {
             return SelectResult::Ambiguous;
         }
+        // Sized：大きさの決まらない型（str・[]T・dyn とそれをただ1つのフィールドとする構造体）以外。型引数・関連型は sized とみなす（§4.14）
+        if self.is_lang(tr.def, "Sized") {
+            return if self.is_unsized(&self_ty) { SelectResult::NoImpl } else { SelectResult::Ok(Selection::Builtin) };
+        }
         // Copy は構造的に判定する
         if self.is_lang(tr.def, "Copy") && !matches!(self_ty.kind(), TyKind::Adt(..)) {
             return match self.builtin_copy(inf, env, &self_ty, depth) {

@@ -1,0 +1,5 @@
+// expect: error E2102
+// §4.14 条項 4：Sized は手で実装できない
+struct S {}
+impl Sized for S {}
+fn main() {}

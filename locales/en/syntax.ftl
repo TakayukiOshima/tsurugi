@@ -8,6 +8,7 @@ syntax-bad-char = invalid character literal
 syntax-expected = expected { $expected }, found { $found }
 syntax-expected-trait = expected a trait name before `for`
 syntax-chained-range = range operators cannot be chained
+syntax-maybe-bound = `?{ $name }` is not allowed: only `?Sized` can relax a bound
 syntax-chained-comparison = comparison operators cannot be chained (`{ $a }` followed by `{ $b }`)
     .first = first comparison here
     .help = split it into two comparisons joined with `&&`, e.g. `a < b && b < c`

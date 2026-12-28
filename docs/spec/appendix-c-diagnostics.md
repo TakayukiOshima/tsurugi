@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：180 コード、214 種類のメッセージ。
+収録数：182 コード、216 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -25,6 +25,7 @@
 | E0015 | `..` はタプル・構造体・配列のパターンの中でのみ使えます（配列のパターンでは1つまで） | `..` is only allowed inside tuple, struct and slice patterns (at most once in a slice pattern) |  |
 | E0016 | このパターンにはリテラルしか書けません | only literals can be used in this pattern |  |
 | E0017 | `let` 式は `if`・`while` の条件の中で、`&&` でつないだ項としてだけ書けます | `let` expressions are only allowed in `if` and `while` conditions, joined with `&&` |  |
+| E0018 | `?{ $name }` は書けません。`?` で緩められる境界は `?Sized` だけです | `?{ $name }` is not allowed: only `?Sized` can relax a bound | ✓ |
 
 ## 名前解決・モジュール（E1xxx）
 
@@ -177,7 +178,8 @@
 | E2098 | `{ $name }` の戻り値の型 `{ $ty }` は、トレイトの `impl Trait` の境界を満たしません | the return type `{ $ty }` of `{ $name }` does not satisfy the bounds of the trait's `impl Trait` | ✓ |
 | E2099 | `dyn { $trait }` に関連型 { $names } の値を書いていません | the value of the associated type { $names } must be specified in `dyn { $trait }` | ✓ |
 | E2100 | メソッド `{ $name }` はトレイトオブジェクト `{ $ty }` からは呼べません | the method `{ $name }` cannot be called on the trait object `{ $ty }` | ✓ |
-| E2101 | `{ $ty }` のメソッド `{ $name }` は `{ $a }` と `{ $b }` の両方にあり、どちらか決まりません | multiple applicable methods named `{ $name }` for `{ $ty }`: `{ $a }` and `{ $b }` |  |
+| E2101 | `{ $ty }` のメソッド `{ $name }` は `{ $a }` と `{ $b }` の両方にあり、どちらか決まりません | multiple applicable methods named `{ $name }` for `{ $ty }`: `{ $a }` and `{ $b }` | ✓ |
+| E2102 | `Sized` は手で実装できません。大きさの決まる型すべてにコンパイラが実装します | `Sized` cannot be implemented by hand; the compiler implements it for every type whose size is known | ✓ |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

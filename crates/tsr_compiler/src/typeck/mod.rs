@@ -665,6 +665,10 @@ impl<'a> FnCtxt<'a> {
             match p {
                 Predicate::Trait(tr) => {
                     let tr = TraitRef { def: tr.def, substs: erase_regions_substs(&subst_substs(&tr.substs, substs)) };
+                    // dyn に対する `where Self: Sized` のメソッドの呼出しは E2100 で報告する（ここで E2020 を重ねない）
+                    if self.tcx.is_lang(tr.def, "Sized") && self.tcx.requires_self_sized(d) && matches!(self.inf.shallow(&tr.self_ty()).kind(), TyKind::Dyn(..)) {
+                        continue;
+                    }
                     self.register(tr, span);
                 }
                 Predicate::Projection(tr, a, t) => {

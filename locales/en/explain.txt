@@ -6,6 +6,11 @@ Wrong:
 Right:
     if 0 < x && x < 10 { ... }
 
+## E0018
+Only `Sized` can be relaxed with `?`. `T: ?Sized` adds no bound (type parameters can already be instantiated with
+unsized types such as `str`); other `?Trait` bounds have no meaning (§8.2).
+    fn show[T: ?Sized + Display](x: &T) { ... }
+
 ## E1001
 The path in a `use` declaration was not found. Modules follow the file layout
 (src/net/http.tsr is `package.net.http`); the standard library starts with `std.`.
@@ -44,6 +49,18 @@ Wrong:
     fn g() -> Result[i32, std.error.Error] { let x = f()?; Ok(x) }
 Right:
     impl std.fmt.Display for MyErr { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("my error") } }
+
+## E2101
+Two traits have a method of the same name that applies to the receiver with the same `self` kind, so the call is
+ambiguous (§5.7.2). Call it through the trait to pick one.
+Wrong:
+    x.size()          // both Area and Volume have size(&self)
+Right:
+    Area.size(&x)
+
+## E2102
+`Sized` is implemented by the compiler for every type whose size is known at compile time (everything except `str`,
+`[]T`, `dyn Trait` and structs whose only field is one of them) and cannot be implemented by hand (§4.14).
 
 ## E3001
 A moved value was used. Types that are not `Copy` (String, Vec, ...) move on assignment and

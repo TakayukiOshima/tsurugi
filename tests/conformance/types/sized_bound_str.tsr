@@ -1,0 +1,4 @@
+// expect: error E2020
+// §4.14 条項 4：str は Sized を実装しない
+fn need[T: Sized](_x: &T) {}
+fn main() { need("ab") }

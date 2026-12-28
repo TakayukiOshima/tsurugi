@@ -94,6 +94,10 @@ impl Tcx {
     /// 満たさなければ、その理由（メッセージ ID）
     pub fn dyn_method_violation(&self, m: DefId) -> Option<&'static str> {
         let sig = self.fn_sigs.get(&m)?;
+        // `where Self: Sized` のメソッドは dyn から除く（本体がなくても、トレイトは dyn にできる）
+        if self.requires_self_sized(m) {
+            return Some("typeck-not-object-safe.where-self-sized");
+        }
         match sig.self_kind {
             None => return Some("typeck-not-object-safe.no-self"),
             Some(SelfKind::Value) => return Some("typeck-not-object-safe.self-by-value"),
@@ -125,6 +129,16 @@ impl Tcx {
             return Some("typeck-not-object-safe.uses-self");
         }
         None
+    }
+
+    /// メソッド自身の述語に `Self: Sized` があるか（§8.10.3）
+    pub fn requires_self_sized(&self, m: DefId) -> bool {
+        self.predicates.get(&m).map_or(false, |ps| {
+            ps.iter().any(|p| {
+                matches!(p, Predicate::Trait(tr) if self.is_lang(tr.def, "Sized")
+                    && matches!(tr.substs.first(), Some(GenericArg::Ty(t)) if matches!(t.kind(), TyKind::Param(0, _))))
+            })
+        })
     }
 
     /// 既定の本体を持つメソッドか
@@ -377,6 +391,10 @@ impl Tcx {
         let mut all = vec![];
         self.elaborate(&TraitRef { def: tr, substs: self.identity_substs(tr) }, &mut all, 0);
         for t in all {
+            // `trait Tr: Sized` は dyn にできない（dyn Tr は大きさが決まらない）
+            if self.is_lang(t.def, "Sized") {
+                return Some(("typeck-not-object-safe.sized", String::new()));
+            }
             let Some(td) = self.traits.get(&t.def) else { continue };
             // 関連型は dyn に値を書くのでよい（`dyn Iterator[Item = i32]`）。ジェネリックな関連型（§8.4.2）は書けない
             for (n, ad) in &td.assoc_tys {
@@ -390,7 +408,7 @@ impl Tcx {
             for (name, m) in &td.methods {
                 // 条件を満たさないメソッドも、既定の本体を持てば vtable から除くだけでよい（dyn からは呼べない）
                 if let Some(why) = self.dyn_method_violation(*m) {
-                    if !self.has_default_body(*m) {
+                    if !self.has_default_body(*m) && why != "typeck-not-object-safe.where-self-sized" {
                         return Some((why, name.clone()));
                     }
                 }

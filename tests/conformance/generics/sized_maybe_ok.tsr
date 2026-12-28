@@ -1,0 +1,6 @@
+// expect: ok
+// §8.2 条項 4・§4.14 条項 4：?Sized は境界を加えない。具体的な型・型引数は Sized を満たす
+fn len_of[T: ?Sized + AsRef[[]u8]](x: &T) -> usize { x.as_ref().len() }
+fn pass[T: Sized + Clone](x: &T) -> T { x.clone() }
+fn wrap[U](x: U) -> (U, usize) where U: Sized { (x, std.mem.size_of[U]()) }
+fn main() { println("{} {} {:?}", len_of("abc"), pass(&5), wrap(1u32)) }
