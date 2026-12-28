@@ -40,6 +40,10 @@ Tsurugi は静的型付けの言語である。すべての式の型はコンパ
    - バイト列：`to_le_bytes`・`to_be_bytes`・`to_ne_bytes`、`from_le_bytes`・`from_be_bytes`・`from_ne_bytes`（`[N]u8`）。
    - 除算・べき乗：`div_euclid`・`rem_euclid`・`abs_diff`・`checked_pow`・`wrapping_pow`・`saturating_pow`・`checked_div`・`checked_rem`・`checked_neg`・`wrapping_neg`。
    - 対数・平方根：`ilog2`・`ilog10`・`isqrt`。
+   - あふれの検出：`overflowing_add`・`overflowing_sub`・`overflowing_mul`・`overflowing_neg`・`overflowing_pow`・`overflowing_div`・`overflowing_rem`・`overflowing_shl`・`overflowing_shr` は、折り返した値とあふれたかの組 `(T, bool)` を返す（符号付きの `overflowing_abs` はない）。`overflowing_div(rhs)`・`overflowing_rem(rhs)` は符号付きの `MIN` と `-1` だけがあふれ（`(MIN, true)`・`(0, true)`）、rhs が 0 ならパニックする。シフトはシフト量がビット数以上ならあふれたとし、シフト量をビット数で割った余りにしてシフトする。
+   - シフト・除算の折り返しと検査：`wrapping_div`・`wrapping_rem`・`wrapping_shl`・`wrapping_shr`・`checked_shl`・`checked_shr`（シフト量がビット数以上なら `None`）・`saturating_div`（符号付きの `MIN / -1` は `MAX`）。
+   - 平均：`midpoint(rhs)` はあふれずに `(self + rhs) / 2` を求める。符号なしは切り捨て、符号付きは 0 に向けて丸める（`(-3i32).midpoint(0) == -1`）。
+   - 符号なし整数は、符号付きの値を足す `checked_add_signed`・`wrapping_add_signed`・`saturating_add_signed`（負に越えれば 0、正に越えれば `MAX`）・`overflowing_add_signed` も持つ（`i.checked_add_signed(-1)`）。
    - 符号付き整数は `unsigned_abs`・`is_positive`・`is_negative`、符号なし整数は `is_power_of_two`・`next_power_of_two`・`checked_next_power_of_two` も持つ。
 
 > **[v0.1 実装]** 対応する対象は Linux の x86_64 と AArch64（§15.3）で、どちらも `isize`/`usize` は 64 ビットである。

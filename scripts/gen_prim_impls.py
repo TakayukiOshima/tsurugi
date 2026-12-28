@@ -216,6 +216,82 @@ def int_extra(t, signed, ut):
         lo as {t}
     }}
 """
+    mn = t + ".MIN"
+    r += f"""    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: {t}) -> ({t}, bool) {{ std.intrinsics.add_with_overflow(self, other) }}
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: {t}) -> ({t}, bool) {{ std.intrinsics.sub_with_overflow(self, other) }}
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: {t}) -> ({t}, bool) {{ std.intrinsics.mul_with_overflow(self, other) }}
+    /// 符号の反転と、あふれたか（{"MIN だけがあふれる" if signed else "0 以外はあふれる"}）
+    pub fn overflowing_neg(self) -> ({t}, bool) {{ (self.wrapping_neg(), {"self == " + mn if signed else "self != 0"}) }}
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> ({t}, bool) {{
+        let mut r: {t} = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {{
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }}
+        (r, over)
+    }}
+    /// 商と、あふれたか（{"MIN / -1 だけがあふれて MIN を返す" if signed else "符号なしではあふれない"}。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: {t}) -> ({t}, bool) {{
+        {"if self == " + mn + " && rhs == -1 { return (self, true) }" if signed else ""}
+        (self / rhs, false)
+    }}
+    /// 余りと、あふれたか（{"MIN % -1 はあふれて 0 を返す" if signed else "符号なしではあふれない"}。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: {t}) -> ({t}, bool) {{
+        {"if self == " + mn + " && rhs == -1 { return (0, true) }" if signed else ""}
+        (self % rhs, false)
+    }}
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> ({t}, bool) {{ (self << (rhs & {bits - 1}u32), rhs >= {bits}u32) }}
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> ({t}, bool) {{ (self >> (rhs & {bits - 1}u32), rhs >= {bits}u32) }}
+    /// 商（{"MIN / -1 は MIN に折り返す" if signed else "/ と同じ"}。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: {t}) -> {t} {{ self.overflowing_div(rhs).0 }}
+    /// 余り（{"MIN % -1 は 0" if signed else "% と同じ"}。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: {t}) -> {t} {{ self.overflowing_rem(rhs).0 }}
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> {t} {{ self.overflowing_shl(rhs).0 }}
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> {t} {{ self.overflowing_shr(rhs).0 }}
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[{t}] {{ if rhs >= {bits}u32 {{ None }} else {{ Some(self << rhs) }} }}
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[{t}] {{ if rhs >= {bits}u32 {{ None }} else {{ Some(self >> rhs) }} }}
+    /// 商。{"MIN / -1 は MAX に張り付く" if signed else "/ と同じ"}（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: {t}) -> {t} {{ {"if self == " + mn + " && rhs == -1 { " + t + ".MAX } else { self / rhs }" if signed else "self / rhs"} }}
+    /// 平均（あふれない。{"0 に向けて丸める" if signed else "切り捨てる"}）
+    pub fn midpoint(self, rhs: {t}) -> {t} {{
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        {"if f < 0 && (self ^ rhs) & 1 != 0 { f + 1 } else { f }" if signed else "f"}
+    }}
+"""
+    if not signed:
+        st = "i" + t[1:]
+        r += f"""    /// 符号付きの値を足す。あふれたら None
+    pub fn checked_add_signed(self, rhs: {st}) -> Option[{t}] {{
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if o {{ None }} else {{ Some(v) }}
+    }}
+    /// 符号付きの値を足す。あふれたら折り返す
+    pub fn wrapping_add_signed(self, rhs: {st}) -> {t} {{ self.wrapping_add(rhs as {t}) }}
+    /// 符号付きの値を足す。あふれたら 0 か MAX に張り付く
+    pub fn saturating_add_signed(self, rhs: {st}) -> {t} {{
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if !o {{ v }} else if rhs < 0 {{ 0 }} else {{ {t}.MAX }}
+    }}
+    /// 符号付きの値を足した値と、あふれたか
+    pub fn overflowing_add_signed(self, rhs: {st}) -> ({t}, bool) {{
+        let (v, o) = self.overflowing_add(rhs as {t})
+        (v, o != (rhs < 0))
+    }}
+"""
     if signed:
         r += f"""    /// 絶対値（符号なしの型で返すので MIN でもあふれない）
     pub fn unsigned_abs(self) -> {ut} {{ if self < 0 {{ (0 as {ut}).wrapping_sub(self as {ut}) }} else {{ self as {ut} }} }}

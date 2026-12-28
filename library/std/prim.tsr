@@ -386,6 +386,60 @@ impl i8 {
         }
         lo as i8
     }
+    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: i8) -> (i8, bool) { std.intrinsics.add_with_overflow(self, other) }
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: i8) -> (i8, bool) { std.intrinsics.sub_with_overflow(self, other) }
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: i8) -> (i8, bool) { std.intrinsics.mul_with_overflow(self, other) }
+    /// 符号の反転と、あふれたか（MIN だけがあふれる）
+    pub fn overflowing_neg(self) -> (i8, bool) { (self.wrapping_neg(), self == i8.MIN) }
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> (i8, bool) {
+        let mut r: i8 = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }
+        (r, over)
+    }
+    /// 商と、あふれたか（MIN / -1 だけがあふれて MIN を返す。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: i8) -> (i8, bool) {
+        if self == i8.MIN && rhs == -1 { return (self, true) }
+        (self / rhs, false)
+    }
+    /// 余りと、あふれたか（MIN % -1 はあふれて 0 を返す。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: i8) -> (i8, bool) {
+        if self == i8.MIN && rhs == -1 { return (0, true) }
+        (self % rhs, false)
+    }
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> (i8, bool) { (self << (rhs & 7u32), rhs >= 8u32) }
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> (i8, bool) { (self >> (rhs & 7u32), rhs >= 8u32) }
+    /// 商（MIN / -1 は MIN に折り返す。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: i8) -> i8 { self.overflowing_div(rhs).0 }
+    /// 余り（MIN % -1 は 0。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: i8) -> i8 { self.overflowing_rem(rhs).0 }
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> i8 { self.overflowing_shl(rhs).0 }
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> i8 { self.overflowing_shr(rhs).0 }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[i8] { if rhs >= 8u32 { None } else { Some(self << rhs) } }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[i8] { if rhs >= 8u32 { None } else { Some(self >> rhs) } }
+    /// 商。MIN / -1 は MAX に張り付く（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: i8) -> i8 { if self == i8.MIN && rhs == -1 { i8.MAX } else { self / rhs } }
+    /// 平均（あふれない。0 に向けて丸める）
+    pub fn midpoint(self, rhs: i8) -> i8 {
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        if f < 0 && (self ^ rhs) & 1 != 0 { f + 1 } else { f }
+    }
     /// 絶対値（符号なしの型で返すので MIN でもあふれない）
     pub fn unsigned_abs(self) -> u8 { if self < 0 { (0 as u8).wrapping_sub(self as u8) } else { self as u8 } }
     pub fn is_positive(self) -> bool { self > 0 }
@@ -778,6 +832,60 @@ impl i16 {
             if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
         }
         lo as i16
+    }
+    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: i16) -> (i16, bool) { std.intrinsics.add_with_overflow(self, other) }
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: i16) -> (i16, bool) { std.intrinsics.sub_with_overflow(self, other) }
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: i16) -> (i16, bool) { std.intrinsics.mul_with_overflow(self, other) }
+    /// 符号の反転と、あふれたか（MIN だけがあふれる）
+    pub fn overflowing_neg(self) -> (i16, bool) { (self.wrapping_neg(), self == i16.MIN) }
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> (i16, bool) {
+        let mut r: i16 = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }
+        (r, over)
+    }
+    /// 商と、あふれたか（MIN / -1 だけがあふれて MIN を返す。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: i16) -> (i16, bool) {
+        if self == i16.MIN && rhs == -1 { return (self, true) }
+        (self / rhs, false)
+    }
+    /// 余りと、あふれたか（MIN % -1 はあふれて 0 を返す。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: i16) -> (i16, bool) {
+        if self == i16.MIN && rhs == -1 { return (0, true) }
+        (self % rhs, false)
+    }
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> (i16, bool) { (self << (rhs & 15u32), rhs >= 16u32) }
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> (i16, bool) { (self >> (rhs & 15u32), rhs >= 16u32) }
+    /// 商（MIN / -1 は MIN に折り返す。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: i16) -> i16 { self.overflowing_div(rhs).0 }
+    /// 余り（MIN % -1 は 0。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: i16) -> i16 { self.overflowing_rem(rhs).0 }
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> i16 { self.overflowing_shl(rhs).0 }
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> i16 { self.overflowing_shr(rhs).0 }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[i16] { if rhs >= 16u32 { None } else { Some(self << rhs) } }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[i16] { if rhs >= 16u32 { None } else { Some(self >> rhs) } }
+    /// 商。MIN / -1 は MAX に張り付く（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: i16) -> i16 { if self == i16.MIN && rhs == -1 { i16.MAX } else { self / rhs } }
+    /// 平均（あふれない。0 に向けて丸める）
+    pub fn midpoint(self, rhs: i16) -> i16 {
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        if f < 0 && (self ^ rhs) & 1 != 0 { f + 1 } else { f }
     }
     /// 絶対値（符号なしの型で返すので MIN でもあふれない）
     pub fn unsigned_abs(self) -> u16 { if self < 0 { (0 as u16).wrapping_sub(self as u16) } else { self as u16 } }
@@ -1172,6 +1280,60 @@ impl i32 {
         }
         lo as i32
     }
+    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: i32) -> (i32, bool) { std.intrinsics.add_with_overflow(self, other) }
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: i32) -> (i32, bool) { std.intrinsics.sub_with_overflow(self, other) }
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: i32) -> (i32, bool) { std.intrinsics.mul_with_overflow(self, other) }
+    /// 符号の反転と、あふれたか（MIN だけがあふれる）
+    pub fn overflowing_neg(self) -> (i32, bool) { (self.wrapping_neg(), self == i32.MIN) }
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> (i32, bool) {
+        let mut r: i32 = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }
+        (r, over)
+    }
+    /// 商と、あふれたか（MIN / -1 だけがあふれて MIN を返す。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: i32) -> (i32, bool) {
+        if self == i32.MIN && rhs == -1 { return (self, true) }
+        (self / rhs, false)
+    }
+    /// 余りと、あふれたか（MIN % -1 はあふれて 0 を返す。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: i32) -> (i32, bool) {
+        if self == i32.MIN && rhs == -1 { return (0, true) }
+        (self % rhs, false)
+    }
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> (i32, bool) { (self << (rhs & 31u32), rhs >= 32u32) }
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> (i32, bool) { (self >> (rhs & 31u32), rhs >= 32u32) }
+    /// 商（MIN / -1 は MIN に折り返す。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: i32) -> i32 { self.overflowing_div(rhs).0 }
+    /// 余り（MIN % -1 は 0。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: i32) -> i32 { self.overflowing_rem(rhs).0 }
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> i32 { self.overflowing_shl(rhs).0 }
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> i32 { self.overflowing_shr(rhs).0 }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[i32] { if rhs >= 32u32 { None } else { Some(self << rhs) } }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[i32] { if rhs >= 32u32 { None } else { Some(self >> rhs) } }
+    /// 商。MIN / -1 は MAX に張り付く（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: i32) -> i32 { if self == i32.MIN && rhs == -1 { i32.MAX } else { self / rhs } }
+    /// 平均（あふれない。0 に向けて丸める）
+    pub fn midpoint(self, rhs: i32) -> i32 {
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        if f < 0 && (self ^ rhs) & 1 != 0 { f + 1 } else { f }
+    }
     /// 絶対値（符号なしの型で返すので MIN でもあふれない）
     pub fn unsigned_abs(self) -> u32 { if self < 0 { (0 as u32).wrapping_sub(self as u32) } else { self as u32 } }
     pub fn is_positive(self) -> bool { self > 0 }
@@ -1562,6 +1724,60 @@ impl i64 {
         }
         lo as i64
     }
+    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: i64) -> (i64, bool) { std.intrinsics.add_with_overflow(self, other) }
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: i64) -> (i64, bool) { std.intrinsics.sub_with_overflow(self, other) }
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: i64) -> (i64, bool) { std.intrinsics.mul_with_overflow(self, other) }
+    /// 符号の反転と、あふれたか（MIN だけがあふれる）
+    pub fn overflowing_neg(self) -> (i64, bool) { (self.wrapping_neg(), self == i64.MIN) }
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> (i64, bool) {
+        let mut r: i64 = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }
+        (r, over)
+    }
+    /// 商と、あふれたか（MIN / -1 だけがあふれて MIN を返す。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: i64) -> (i64, bool) {
+        if self == i64.MIN && rhs == -1 { return (self, true) }
+        (self / rhs, false)
+    }
+    /// 余りと、あふれたか（MIN % -1 はあふれて 0 を返す。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: i64) -> (i64, bool) {
+        if self == i64.MIN && rhs == -1 { return (0, true) }
+        (self % rhs, false)
+    }
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> (i64, bool) { (self << (rhs & 63u32), rhs >= 64u32) }
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> (i64, bool) { (self >> (rhs & 63u32), rhs >= 64u32) }
+    /// 商（MIN / -1 は MIN に折り返す。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: i64) -> i64 { self.overflowing_div(rhs).0 }
+    /// 余り（MIN % -1 は 0。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: i64) -> i64 { self.overflowing_rem(rhs).0 }
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> i64 { self.overflowing_shl(rhs).0 }
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> i64 { self.overflowing_shr(rhs).0 }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[i64] { if rhs >= 64u32 { None } else { Some(self << rhs) } }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[i64] { if rhs >= 64u32 { None } else { Some(self >> rhs) } }
+    /// 商。MIN / -1 は MAX に張り付く（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: i64) -> i64 { if self == i64.MIN && rhs == -1 { i64.MAX } else { self / rhs } }
+    /// 平均（あふれない。0 に向けて丸める）
+    pub fn midpoint(self, rhs: i64) -> i64 {
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        if f < 0 && (self ^ rhs) & 1 != 0 { f + 1 } else { f }
+    }
     /// 絶対値（符号なしの型で返すので MIN でもあふれない）
     pub fn unsigned_abs(self) -> u64 { if self < 0 { (0 as u64).wrapping_sub(self as u64) } else { self as u64 } }
     pub fn is_positive(self) -> bool { self > 0 }
@@ -1948,6 +2164,60 @@ impl i128 {
             if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
         }
         lo as i128
+    }
+    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: i128) -> (i128, bool) { std.intrinsics.add_with_overflow(self, other) }
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: i128) -> (i128, bool) { std.intrinsics.sub_with_overflow(self, other) }
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: i128) -> (i128, bool) { std.intrinsics.mul_with_overflow(self, other) }
+    /// 符号の反転と、あふれたか（MIN だけがあふれる）
+    pub fn overflowing_neg(self) -> (i128, bool) { (self.wrapping_neg(), self == i128.MIN) }
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> (i128, bool) {
+        let mut r: i128 = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }
+        (r, over)
+    }
+    /// 商と、あふれたか（MIN / -1 だけがあふれて MIN を返す。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: i128) -> (i128, bool) {
+        if self == i128.MIN && rhs == -1 { return (self, true) }
+        (self / rhs, false)
+    }
+    /// 余りと、あふれたか（MIN % -1 はあふれて 0 を返す。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: i128) -> (i128, bool) {
+        if self == i128.MIN && rhs == -1 { return (0, true) }
+        (self % rhs, false)
+    }
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> (i128, bool) { (self << (rhs & 127u32), rhs >= 128u32) }
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> (i128, bool) { (self >> (rhs & 127u32), rhs >= 128u32) }
+    /// 商（MIN / -1 は MIN に折り返す。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: i128) -> i128 { self.overflowing_div(rhs).0 }
+    /// 余り（MIN % -1 は 0。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: i128) -> i128 { self.overflowing_rem(rhs).0 }
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> i128 { self.overflowing_shl(rhs).0 }
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> i128 { self.overflowing_shr(rhs).0 }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[i128] { if rhs >= 128u32 { None } else { Some(self << rhs) } }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[i128] { if rhs >= 128u32 { None } else { Some(self >> rhs) } }
+    /// 商。MIN / -1 は MAX に張り付く（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: i128) -> i128 { if self == i128.MIN && rhs == -1 { i128.MAX } else { self / rhs } }
+    /// 平均（あふれない。0 に向けて丸める）
+    pub fn midpoint(self, rhs: i128) -> i128 {
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        if f < 0 && (self ^ rhs) & 1 != 0 { f + 1 } else { f }
     }
     /// 絶対値（符号なしの型で返すので MIN でもあふれない）
     pub fn unsigned_abs(self) -> u128 { if self < 0 { (0 as u128).wrapping_sub(self as u128) } else { self as u128 } }
@@ -2339,6 +2609,60 @@ impl isize {
         }
         lo as isize
     }
+    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: isize) -> (isize, bool) { std.intrinsics.add_with_overflow(self, other) }
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: isize) -> (isize, bool) { std.intrinsics.sub_with_overflow(self, other) }
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: isize) -> (isize, bool) { std.intrinsics.mul_with_overflow(self, other) }
+    /// 符号の反転と、あふれたか（MIN だけがあふれる）
+    pub fn overflowing_neg(self) -> (isize, bool) { (self.wrapping_neg(), self == isize.MIN) }
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> (isize, bool) {
+        let mut r: isize = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }
+        (r, over)
+    }
+    /// 商と、あふれたか（MIN / -1 だけがあふれて MIN を返す。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: isize) -> (isize, bool) {
+        if self == isize.MIN && rhs == -1 { return (self, true) }
+        (self / rhs, false)
+    }
+    /// 余りと、あふれたか（MIN % -1 はあふれて 0 を返す。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: isize) -> (isize, bool) {
+        if self == isize.MIN && rhs == -1 { return (0, true) }
+        (self % rhs, false)
+    }
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> (isize, bool) { (self << (rhs & 63u32), rhs >= 64u32) }
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> (isize, bool) { (self >> (rhs & 63u32), rhs >= 64u32) }
+    /// 商（MIN / -1 は MIN に折り返す。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: isize) -> isize { self.overflowing_div(rhs).0 }
+    /// 余り（MIN % -1 は 0。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: isize) -> isize { self.overflowing_rem(rhs).0 }
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> isize { self.overflowing_shl(rhs).0 }
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> isize { self.overflowing_shr(rhs).0 }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[isize] { if rhs >= 64u32 { None } else { Some(self << rhs) } }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[isize] { if rhs >= 64u32 { None } else { Some(self >> rhs) } }
+    /// 商。MIN / -1 は MAX に張り付く（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: isize) -> isize { if self == isize.MIN && rhs == -1 { isize.MAX } else { self / rhs } }
+    /// 平均（あふれない。0 に向けて丸める）
+    pub fn midpoint(self, rhs: isize) -> isize {
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        if f < 0 && (self ^ rhs) & 1 != 0 { f + 1 } else { f }
+    }
     /// 絶対値（符号なしの型で返すので MIN でもあふれない）
     pub fn unsigned_abs(self) -> usize { if self < 0 { (0 as usize).wrapping_sub(self as usize) } else { self as usize } }
     pub fn is_positive(self) -> bool { self > 0 }
@@ -2725,6 +3049,77 @@ impl u8 {
             if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
         }
         lo as u8
+    }
+    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: u8) -> (u8, bool) { std.intrinsics.add_with_overflow(self, other) }
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: u8) -> (u8, bool) { std.intrinsics.sub_with_overflow(self, other) }
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: u8) -> (u8, bool) { std.intrinsics.mul_with_overflow(self, other) }
+    /// 符号の反転と、あふれたか（0 以外はあふれる）
+    pub fn overflowing_neg(self) -> (u8, bool) { (self.wrapping_neg(), self != 0) }
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> (u8, bool) {
+        let mut r: u8 = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }
+        (r, over)
+    }
+    /// 商と、あふれたか（符号なしではあふれない。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: u8) -> (u8, bool) {
+        
+        (self / rhs, false)
+    }
+    /// 余りと、あふれたか（符号なしではあふれない。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: u8) -> (u8, bool) {
+        
+        (self % rhs, false)
+    }
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> (u8, bool) { (self << (rhs & 7u32), rhs >= 8u32) }
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> (u8, bool) { (self >> (rhs & 7u32), rhs >= 8u32) }
+    /// 商（/ と同じ。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: u8) -> u8 { self.overflowing_div(rhs).0 }
+    /// 余り（% と同じ。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: u8) -> u8 { self.overflowing_rem(rhs).0 }
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> u8 { self.overflowing_shl(rhs).0 }
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> u8 { self.overflowing_shr(rhs).0 }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[u8] { if rhs >= 8u32 { None } else { Some(self << rhs) } }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[u8] { if rhs >= 8u32 { None } else { Some(self >> rhs) } }
+    /// 商。/ と同じ（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: u8) -> u8 { self / rhs }
+    /// 平均（あふれない。切り捨てる）
+    pub fn midpoint(self, rhs: u8) -> u8 {
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        f
+    }
+    /// 符号付きの値を足す。あふれたら None
+    pub fn checked_add_signed(self, rhs: i8) -> Option[u8] {
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if o { None } else { Some(v) }
+    }
+    /// 符号付きの値を足す。あふれたら折り返す
+    pub fn wrapping_add_signed(self, rhs: i8) -> u8 { self.wrapping_add(rhs as u8) }
+    /// 符号付きの値を足す。あふれたら 0 か MAX に張り付く
+    pub fn saturating_add_signed(self, rhs: i8) -> u8 {
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if !o { v } else if rhs < 0 { 0 } else { u8.MAX }
+    }
+    /// 符号付きの値を足した値と、あふれたか
+    pub fn overflowing_add_signed(self, rhs: i8) -> (u8, bool) {
+        let (v, o) = self.overflowing_add(rhs as u8)
+        (v, o != (rhs < 0))
     }
     /// 2 のべき乗か（0 は違う）
     pub fn is_power_of_two(self) -> bool { self != 0 && self & (self - 1) == 0 }
@@ -3124,6 +3519,77 @@ impl u16 {
         }
         lo as u16
     }
+    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: u16) -> (u16, bool) { std.intrinsics.add_with_overflow(self, other) }
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: u16) -> (u16, bool) { std.intrinsics.sub_with_overflow(self, other) }
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: u16) -> (u16, bool) { std.intrinsics.mul_with_overflow(self, other) }
+    /// 符号の反転と、あふれたか（0 以外はあふれる）
+    pub fn overflowing_neg(self) -> (u16, bool) { (self.wrapping_neg(), self != 0) }
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> (u16, bool) {
+        let mut r: u16 = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }
+        (r, over)
+    }
+    /// 商と、あふれたか（符号なしではあふれない。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: u16) -> (u16, bool) {
+        
+        (self / rhs, false)
+    }
+    /// 余りと、あふれたか（符号なしではあふれない。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: u16) -> (u16, bool) {
+        
+        (self % rhs, false)
+    }
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> (u16, bool) { (self << (rhs & 15u32), rhs >= 16u32) }
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> (u16, bool) { (self >> (rhs & 15u32), rhs >= 16u32) }
+    /// 商（/ と同じ。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: u16) -> u16 { self.overflowing_div(rhs).0 }
+    /// 余り（% と同じ。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: u16) -> u16 { self.overflowing_rem(rhs).0 }
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> u16 { self.overflowing_shl(rhs).0 }
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> u16 { self.overflowing_shr(rhs).0 }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[u16] { if rhs >= 16u32 { None } else { Some(self << rhs) } }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[u16] { if rhs >= 16u32 { None } else { Some(self >> rhs) } }
+    /// 商。/ と同じ（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: u16) -> u16 { self / rhs }
+    /// 平均（あふれない。切り捨てる）
+    pub fn midpoint(self, rhs: u16) -> u16 {
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        f
+    }
+    /// 符号付きの値を足す。あふれたら None
+    pub fn checked_add_signed(self, rhs: i16) -> Option[u16] {
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if o { None } else { Some(v) }
+    }
+    /// 符号付きの値を足す。あふれたら折り返す
+    pub fn wrapping_add_signed(self, rhs: i16) -> u16 { self.wrapping_add(rhs as u16) }
+    /// 符号付きの値を足す。あふれたら 0 か MAX に張り付く
+    pub fn saturating_add_signed(self, rhs: i16) -> u16 {
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if !o { v } else if rhs < 0 { 0 } else { u16.MAX }
+    }
+    /// 符号付きの値を足した値と、あふれたか
+    pub fn overflowing_add_signed(self, rhs: i16) -> (u16, bool) {
+        let (v, o) = self.overflowing_add(rhs as u16)
+        (v, o != (rhs < 0))
+    }
     /// 2 のべき乗か（0 は違う）
     pub fn is_power_of_two(self) -> bool { self != 0 && self & (self - 1) == 0 }
     /// self 以上の最小の 2 のべき乗（あふれたらパニック）
@@ -3522,6 +3988,77 @@ impl u32 {
         }
         lo as u32
     }
+    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: u32) -> (u32, bool) { std.intrinsics.add_with_overflow(self, other) }
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: u32) -> (u32, bool) { std.intrinsics.sub_with_overflow(self, other) }
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: u32) -> (u32, bool) { std.intrinsics.mul_with_overflow(self, other) }
+    /// 符号の反転と、あふれたか（0 以外はあふれる）
+    pub fn overflowing_neg(self) -> (u32, bool) { (self.wrapping_neg(), self != 0) }
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> (u32, bool) {
+        let mut r: u32 = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }
+        (r, over)
+    }
+    /// 商と、あふれたか（符号なしではあふれない。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: u32) -> (u32, bool) {
+        
+        (self / rhs, false)
+    }
+    /// 余りと、あふれたか（符号なしではあふれない。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: u32) -> (u32, bool) {
+        
+        (self % rhs, false)
+    }
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> (u32, bool) { (self << (rhs & 31u32), rhs >= 32u32) }
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> (u32, bool) { (self >> (rhs & 31u32), rhs >= 32u32) }
+    /// 商（/ と同じ。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: u32) -> u32 { self.overflowing_div(rhs).0 }
+    /// 余り（% と同じ。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: u32) -> u32 { self.overflowing_rem(rhs).0 }
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> u32 { self.overflowing_shl(rhs).0 }
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> u32 { self.overflowing_shr(rhs).0 }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[u32] { if rhs >= 32u32 { None } else { Some(self << rhs) } }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[u32] { if rhs >= 32u32 { None } else { Some(self >> rhs) } }
+    /// 商。/ と同じ（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: u32) -> u32 { self / rhs }
+    /// 平均（あふれない。切り捨てる）
+    pub fn midpoint(self, rhs: u32) -> u32 {
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        f
+    }
+    /// 符号付きの値を足す。あふれたら None
+    pub fn checked_add_signed(self, rhs: i32) -> Option[u32] {
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if o { None } else { Some(v) }
+    }
+    /// 符号付きの値を足す。あふれたら折り返す
+    pub fn wrapping_add_signed(self, rhs: i32) -> u32 { self.wrapping_add(rhs as u32) }
+    /// 符号付きの値を足す。あふれたら 0 か MAX に張り付く
+    pub fn saturating_add_signed(self, rhs: i32) -> u32 {
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if !o { v } else if rhs < 0 { 0 } else { u32.MAX }
+    }
+    /// 符号付きの値を足した値と、あふれたか
+    pub fn overflowing_add_signed(self, rhs: i32) -> (u32, bool) {
+        let (v, o) = self.overflowing_add(rhs as u32)
+        (v, o != (rhs < 0))
+    }
     /// 2 のべき乗か（0 は違う）
     pub fn is_power_of_two(self) -> bool { self != 0 && self & (self - 1) == 0 }
     /// self 以上の最小の 2 のべき乗（あふれたらパニック）
@@ -3917,6 +4454,77 @@ impl u64 {
         }
         lo as u64
     }
+    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: u64) -> (u64, bool) { std.intrinsics.add_with_overflow(self, other) }
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: u64) -> (u64, bool) { std.intrinsics.sub_with_overflow(self, other) }
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: u64) -> (u64, bool) { std.intrinsics.mul_with_overflow(self, other) }
+    /// 符号の反転と、あふれたか（0 以外はあふれる）
+    pub fn overflowing_neg(self) -> (u64, bool) { (self.wrapping_neg(), self != 0) }
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> (u64, bool) {
+        let mut r: u64 = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }
+        (r, over)
+    }
+    /// 商と、あふれたか（符号なしではあふれない。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: u64) -> (u64, bool) {
+        
+        (self / rhs, false)
+    }
+    /// 余りと、あふれたか（符号なしではあふれない。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: u64) -> (u64, bool) {
+        
+        (self % rhs, false)
+    }
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> (u64, bool) { (self << (rhs & 63u32), rhs >= 64u32) }
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> (u64, bool) { (self >> (rhs & 63u32), rhs >= 64u32) }
+    /// 商（/ と同じ。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: u64) -> u64 { self.overflowing_div(rhs).0 }
+    /// 余り（% と同じ。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: u64) -> u64 { self.overflowing_rem(rhs).0 }
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> u64 { self.overflowing_shl(rhs).0 }
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> u64 { self.overflowing_shr(rhs).0 }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[u64] { if rhs >= 64u32 { None } else { Some(self << rhs) } }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[u64] { if rhs >= 64u32 { None } else { Some(self >> rhs) } }
+    /// 商。/ と同じ（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: u64) -> u64 { self / rhs }
+    /// 平均（あふれない。切り捨てる）
+    pub fn midpoint(self, rhs: u64) -> u64 {
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        f
+    }
+    /// 符号付きの値を足す。あふれたら None
+    pub fn checked_add_signed(self, rhs: i64) -> Option[u64] {
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if o { None } else { Some(v) }
+    }
+    /// 符号付きの値を足す。あふれたら折り返す
+    pub fn wrapping_add_signed(self, rhs: i64) -> u64 { self.wrapping_add(rhs as u64) }
+    /// 符号付きの値を足す。あふれたら 0 か MAX に張り付く
+    pub fn saturating_add_signed(self, rhs: i64) -> u64 {
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if !o { v } else if rhs < 0 { 0 } else { u64.MAX }
+    }
+    /// 符号付きの値を足した値と、あふれたか
+    pub fn overflowing_add_signed(self, rhs: i64) -> (u64, bool) {
+        let (v, o) = self.overflowing_add(rhs as u64)
+        (v, o != (rhs < 0))
+    }
     /// 2 のべき乗か（0 は違う）
     pub fn is_power_of_two(self) -> bool { self != 0 && self & (self - 1) == 0 }
     /// self 以上の最小の 2 のべき乗（あふれたらパニック）
@@ -4308,6 +4916,77 @@ impl u128 {
             if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
         }
         lo as u128
+    }
+    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: u128) -> (u128, bool) { std.intrinsics.add_with_overflow(self, other) }
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: u128) -> (u128, bool) { std.intrinsics.sub_with_overflow(self, other) }
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: u128) -> (u128, bool) { std.intrinsics.mul_with_overflow(self, other) }
+    /// 符号の反転と、あふれたか（0 以外はあふれる）
+    pub fn overflowing_neg(self) -> (u128, bool) { (self.wrapping_neg(), self != 0) }
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> (u128, bool) {
+        let mut r: u128 = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }
+        (r, over)
+    }
+    /// 商と、あふれたか（符号なしではあふれない。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: u128) -> (u128, bool) {
+        
+        (self / rhs, false)
+    }
+    /// 余りと、あふれたか（符号なしではあふれない。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: u128) -> (u128, bool) {
+        
+        (self % rhs, false)
+    }
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> (u128, bool) { (self << (rhs & 127u32), rhs >= 128u32) }
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> (u128, bool) { (self >> (rhs & 127u32), rhs >= 128u32) }
+    /// 商（/ と同じ。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: u128) -> u128 { self.overflowing_div(rhs).0 }
+    /// 余り（% と同じ。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: u128) -> u128 { self.overflowing_rem(rhs).0 }
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> u128 { self.overflowing_shl(rhs).0 }
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> u128 { self.overflowing_shr(rhs).0 }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[u128] { if rhs >= 128u32 { None } else { Some(self << rhs) } }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[u128] { if rhs >= 128u32 { None } else { Some(self >> rhs) } }
+    /// 商。/ と同じ（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: u128) -> u128 { self / rhs }
+    /// 平均（あふれない。切り捨てる）
+    pub fn midpoint(self, rhs: u128) -> u128 {
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        f
+    }
+    /// 符号付きの値を足す。あふれたら None
+    pub fn checked_add_signed(self, rhs: i128) -> Option[u128] {
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if o { None } else { Some(v) }
+    }
+    /// 符号付きの値を足す。あふれたら折り返す
+    pub fn wrapping_add_signed(self, rhs: i128) -> u128 { self.wrapping_add(rhs as u128) }
+    /// 符号付きの値を足す。あふれたら 0 か MAX に張り付く
+    pub fn saturating_add_signed(self, rhs: i128) -> u128 {
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if !o { v } else if rhs < 0 { 0 } else { u128.MAX }
+    }
+    /// 符号付きの値を足した値と、あふれたか
+    pub fn overflowing_add_signed(self, rhs: i128) -> (u128, bool) {
+        let (v, o) = self.overflowing_add(rhs as u128)
+        (v, o != (rhs < 0))
     }
     /// 2 のべき乗か（0 は違う）
     pub fn is_power_of_two(self) -> bool { self != 0 && self & (self - 1) == 0 }
@@ -4703,6 +5382,77 @@ impl usize {
             if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
         }
         lo as usize
+    }
+    /// 和と、あふれたか（あふれた値は折り返す）
+    pub fn overflowing_add(self, other: usize) -> (usize, bool) { std.intrinsics.add_with_overflow(self, other) }
+    /// 差と、あふれたか
+    pub fn overflowing_sub(self, other: usize) -> (usize, bool) { std.intrinsics.sub_with_overflow(self, other) }
+    /// 積と、あふれたか
+    pub fn overflowing_mul(self, other: usize) -> (usize, bool) { std.intrinsics.mul_with_overflow(self, other) }
+    /// 符号の反転と、あふれたか（0 以外はあふれる）
+    pub fn overflowing_neg(self) -> (usize, bool) { (self.wrapping_neg(), self != 0) }
+    /// べき乗と、途中で1度でもあふれたか
+    pub fn overflowing_pow(self, exp: u32) -> (usize, bool) {
+        let mut r: usize = 1
+        let mut over = false
+        let mut i = 0u32
+        while i < exp {
+            let (v, o) = r.overflowing_mul(self)
+            r = v
+            over = over || o
+            i += 1
+        }
+        (r, over)
+    }
+    /// 商と、あふれたか（符号なしではあふれない。rhs が 0 ならパニック）
+    pub fn overflowing_div(self, rhs: usize) -> (usize, bool) {
+        
+        (self / rhs, false)
+    }
+    /// 余りと、あふれたか（符号なしではあふれない。rhs が 0 ならパニック）
+    pub fn overflowing_rem(self, rhs: usize) -> (usize, bool) {
+        
+        (self % rhs, false)
+    }
+    /// 左シフトと、シフト量がビット数以上か（そのときシフト量はビット数で割った余りにする）
+    pub fn overflowing_shl(self, rhs: u32) -> (usize, bool) { (self << (rhs & 63u32), rhs >= 64u32) }
+    /// 右シフトと、シフト量がビット数以上か
+    pub fn overflowing_shr(self, rhs: u32) -> (usize, bool) { (self >> (rhs & 63u32), rhs >= 64u32) }
+    /// 商（/ と同じ。rhs が 0 ならパニック）
+    pub fn wrapping_div(self, rhs: usize) -> usize { self.overflowing_div(rhs).0 }
+    /// 余り（% と同じ。rhs が 0 ならパニック）
+    pub fn wrapping_rem(self, rhs: usize) -> usize { self.overflowing_rem(rhs).0 }
+    /// シフト量をビット数で割った余りにして左シフトする
+    pub fn wrapping_shl(self, rhs: u32) -> usize { self.overflowing_shl(rhs).0 }
+    /// シフト量をビット数で割った余りにして右シフトする
+    pub fn wrapping_shr(self, rhs: u32) -> usize { self.overflowing_shr(rhs).0 }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shl(self, rhs: u32) -> Option[usize] { if rhs >= 64u32 { None } else { Some(self << rhs) } }
+    /// シフト量がビット数以上なら None
+    pub fn checked_shr(self, rhs: u32) -> Option[usize] { if rhs >= 64u32 { None } else { Some(self >> rhs) } }
+    /// 商。/ と同じ（rhs が 0 ならパニック）
+    pub fn saturating_div(self, rhs: usize) -> usize { self / rhs }
+    /// 平均（あふれない。切り捨てる）
+    pub fn midpoint(self, rhs: usize) -> usize {
+        let f = (self & rhs) + ((self ^ rhs) >> 1u32)
+        f
+    }
+    /// 符号付きの値を足す。あふれたら None
+    pub fn checked_add_signed(self, rhs: isize) -> Option[usize] {
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if o { None } else { Some(v) }
+    }
+    /// 符号付きの値を足す。あふれたら折り返す
+    pub fn wrapping_add_signed(self, rhs: isize) -> usize { self.wrapping_add(rhs as usize) }
+    /// 符号付きの値を足す。あふれたら 0 か MAX に張り付く
+    pub fn saturating_add_signed(self, rhs: isize) -> usize {
+        let (v, o) = self.overflowing_add_signed(rhs)
+        if !o { v } else if rhs < 0 { 0 } else { usize.MAX }
+    }
+    /// 符号付きの値を足した値と、あふれたか
+    pub fn overflowing_add_signed(self, rhs: isize) -> (usize, bool) {
+        let (v, o) = self.overflowing_add(rhs as usize)
+        (v, o != (rhs < 0))
     }
     /// 2 のべき乗か（0 は違う）
     pub fn is_power_of_two(self) -> bool { self != 0 && self & (self - 1) == 0 }

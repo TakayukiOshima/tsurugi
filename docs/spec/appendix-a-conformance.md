@@ -21,6 +21,7 @@
 | §2.3.1 | ビット演算子と比較の優先順位 | conformance/syntax/precedence_bitand |
 | §2.3.2 | 比較演算子の連鎖の禁止 | conformance/syntax/chained_comparison |
 | §1.5.1 | 整数リテラルの範囲 | conformance/types/int_literal_range |
+| §4.2 条項 4 | 整数の overflowing_*（add・sub・mul・neg・pow・div・rem・shl・shr）、wrapping_div/rem/shl/shr、checked_shl/shr、saturating_div、midpoint（丸めの向き・あふれない）、*_add_signed（全幅の型・3 バックエンド） | run/int_overflowing_ops、types/int_overflowing_ok |
 | §4.3 | 浮動小数点数の順序（total_cmp・partial_cmp）、NaN を考慮した min・max・clamp、関連定数と判定メソッド | run/float_ordering |
 | §4.3 | 浮動小数点数に Ord を求めたときの total_cmp の案内 | ui/float_not_ord |
 | §4.3 | 浮動小数点の数学関数・算術の補助・数学定数（3 つの実行方式とコンパイル時の評価でビット単位まで一致、引数の型、整数には使えない） | run/float_math、run/float_math_bits、types/float_math_ok、types/float_atan2_mixed、types/float_math_on_int |
