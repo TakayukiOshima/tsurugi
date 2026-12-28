@@ -278,7 +278,7 @@ fn main() {
 **条項 13.5b**：
 1. `s.array_windows[N]()` は長さ N の連続した部分を 1 つずつずらしながら（重なりあり）`&[N]T` として返す反復子 `std.array.ArrayWindows`、`s.array_chunks[N]()` は先頭から N ずつ区切った部分（重なりなし）を `&[N]T` として返す反復子 `ArrayChunks` で、最後の N 未満の部分は返さず `remainder()` で得る。どちらも両端から反復でき（`DoubleEndedIterator`）、`ExactSizeIterator`・`Clone` を実装し、元のスライスを借用し続ける。
 2. `s.as_chunks[N]()` は `(&[][N]T, &[]T)`（先頭から N ずつの配列のスライスと残り）、`as_rchunks[N]()` は `(&[]T, &[][N]T)`（先頭の残りと末尾側の配列のスライス）、`as_chunks_mut[N]()` は可変版を返す。
-3. N は明示するか、型注釈・クロージャの引数の型（`|w: &[3]i32| …`）から決まる。決まらなければ E2005。配列のパターン（`for [a, b] in s.array_windows()`）からは決まらない（E2072）。N が 0 ならどれもパニックする（`@track_caller`）。
+3. N は明示するか、型注釈・クロージャの引数の型（`|w: &[3]i32| …`）から決まる。決まらなければ E2005。配列のパターン（`for [a, b] in s.array_windows()`）の要素の数からも決まる（§6 の配列パターン。`..` のあるパターンからは決まらず E2072）。N が 0 ならどれもパニックする（`@track_caller`）。
 4. `s.get_disjoint_mut(idx)`（`idx: [N]usize`）は互いに異なる添字の要素の可変参照を同時に返す：`Result[[N]&mut T, std.slice.GetDisjointMutError]`。範囲外の添字があれば `IndexOutOfBounds`、同じ添字が 2 回あれば `OverlappingIndices`（`Display` を実装）。添字は長さの決まった配列で、`Vec` などは渡せない（E2001）。可変参照を持つ間はもとのスライスを使えない（E3016）。`unsafe fn get_disjoint_unchecked_mut(idx)` は確かめない。
 
 ```tsurugi

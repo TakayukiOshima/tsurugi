@@ -1,0 +1,9 @@
+// expect: error E2070
+// §5.7：配列パターンで長さが決まった後、別の長さのパターンで照合すると E2070
+fn main() {
+    let a = std.array.from_fn(|i| i as i32)
+    match a {
+        [x, y] => println("{} {}", x, y),
+        [x, y, z] => println("{} {} {}", x, y, z),
+    }
+}

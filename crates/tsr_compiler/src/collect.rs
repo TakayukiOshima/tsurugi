@@ -2823,7 +2823,35 @@ impl Tcx {
                 let mut inf = crate::typeck::infer::InferTables::default();
                 let ok = match &p {
                     Predicate::Trait(tr) => {
-                        !matches!(self.select(&mut inf, env, &tr), crate::typeck::traits::SelectResult::NoImpl)
+                        // まだ対応の分からない入れ子の不透明な型（`impl Fn(i32) -> impl Display` の戻り値。Fn の戻り値は
+                        // 関連型でなくトレイトの引数）は推論変数に置き、選んだ実装（実装の側の不透明な型の境界）から求める
+                        let mut left: Vec<u32> = vec![];
+                        for a in tr.substs.iter() {
+                            if let GenericArg::Ty(t) = a {
+                                t.walk(&mut |x| {
+                                    if let TyKind::Opaque(d, j, _) = x.kind() {
+                                        if *d == tr_m && !left.contains(j) {
+                                            left.push(*j);
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        let vars: Vec<(u32, Ty)> = left.iter().map(|j| (*j, inf.new_var())).collect();
+                        let mut tr = tr.clone();
+                        for (j, v) in &vars {
+                            tr = TraitRef { def: tr.def, substs: tr.substs.iter().map(|a| match a { GenericArg::Ty(t) => GenericArg::Ty(replace_opaque(t, tr_m, *j, v)), x => x.clone() }).collect::<Vec<_>>().into() };
+                        }
+                        let ok = !matches!(self.select(&mut inf, env, &tr), crate::typeck::traits::SelectResult::NoImpl);
+                        if ok {
+                            for (j, v) in vars {
+                                let t = erase_regions(&inf.resolve(&v));
+                                if !t.has_infer() && !pairs.iter().any(|(i, _)| *i == j) {
+                                    pairs.push((j, t));
+                                }
+                            }
+                        }
+                        ok
                     }
                     Predicate::Projection(tr, assoc, want) => {
                         match self.normalize_projection(&mut inf, env, tr.def, &tr.substs, *assoc) {

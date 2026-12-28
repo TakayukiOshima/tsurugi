@@ -773,7 +773,23 @@ impl Tcx {
                 });
             }
         }
-        if vars.is_empty() {
+        // 型の推論変数がなく、長さなどの値の推論変数だけが残るとき（`ArrayWindows[i32, ?N].Item`）も、
+        // 頭部で当てはまる impl がただ1つならその関連型にする（`&[?N]i32`。後で配列パターンなどが長さを決める）
+        let ci = |c: &Const| c.any_leaf(&|l| matches!(l, Const::Infer(_)));
+        let const_infer = trf.substs.iter().any(|g| match g {
+            GenericArg::Ty(t) => {
+                let mut f = false;
+                t.walk(&mut |x| match x.kind() {
+                    TyKind::Array(_, c) => f |= ci(c),
+                    TyKind::Adt(_, s) => f |= s.iter().any(|a| matches!(a, GenericArg::Const(c) if ci(c))),
+                    _ => {}
+                });
+                f
+            }
+            GenericArg::Const(c) => ci(c),
+            _ => false,
+        });
+        if vars.is_empty() && !const_infer {
             return None;
         }
         let impls = self.trait_impls.get(&trf.def)?;
@@ -799,7 +815,7 @@ impl Tcx {
             seen += 1;
             single = if seen == 1 { Some((at, probe)) } else { None };
         }
-        if seen >= 1 && uniform.len() == 1 {
+        if seen >= 1 && uniform.len() == 1 && !vars.is_empty() {
             return Some(uniform[0].clone());
         }
         // 例：`(1..10).into_iter()` の `Range[{integer}].IntoIter` は、頭部で当てはまる impl が
@@ -1066,6 +1082,56 @@ impl Tcx {
             w += 1;
             let Some(od) = self.opaques.get(&(d, k)) else { continue };
             for p in &od.preds {
+                // `impl Fn(i32) -> impl Display`：Fn の戻り値はトレイトの引数なので、推論変数に置いて具体的な実装を選び、求める
+                if let Predicate::Trait(tr) = p {
+                    let mut left: Vec<u32> = vec![];
+                    for x in tr.substs.iter() {
+                        if let GenericArg::Ty(t) = x {
+                            t.walk(&mut |y| {
+                                if let TyKind::Opaque(d2, j, _) = y.kind() {
+                                    if *d2 == d && !pairs.iter().any(|(i, _)| i == j) && !left.contains(j) {
+                                        left.push(*j);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if left.is_empty() {
+                        continue;
+                    }
+                    let mut inf = InferTables { reveal: true, ..Default::default() };
+                    let vars: Vec<(u32, Ty)> = left.iter().map(|j| (*j, inf.new_var())).collect();
+                    let known = pairs.clone();
+                    let fix = |t: &Ty| -> Ty {
+                        let mut t = subst(t, s);
+                        for (j, g) in &known {
+                            t = crate::collect::replace_opaque(&t, d, *j, g);
+                        }
+                        for (j, v) in &vars {
+                            t = crate::collect::replace_opaque(&t, d, *j, v);
+                        }
+                        self.reveal_opaques(&erase_regions(&t))
+                    };
+                    let trs: Substs = tr
+                        .substs
+                        .iter()
+                        .map(|x| match x {
+                            GenericArg::Ty(t) => GenericArg::Ty(fix(t)),
+                            GenericArg::Region(_) => GenericArg::Region(Region::Erased),
+                            x => x.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .into();
+                    if matches!(self.select(&mut inf, &ParamEnv::default(), &TraitRef { def: tr.def, substs: trs }), SelectResult::Ok(_)) {
+                        for (j, v) in &vars {
+                            let g = erase_regions(&inf.resolve(v));
+                            if !g.has_infer() && !pairs.iter().any(|(i, _)| i == j) {
+                                pairs.push((*j, g));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let Predicate::Projection(tr, a, want) = p else { continue };
                 let mut missing = false;
                 want.walk(&mut |x| {
