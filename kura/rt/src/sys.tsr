@@ -92,6 +92,44 @@ extern "C" fn tsr_stdin_read(buf: *mut u8, len: usize, line: i32) -> i64 {
     done as i64
 }
 
+/// 先読みの中身を、読み進めずに buf に写す（StdinLock の fill_buf、§13.9.1）。何も届いていなければ届くまで待つ。
+/// 子プロセスは親から渡された分を見る（読み終えていれば 0）
+@export
+extern "C" fn tsr_stdin_peek(buf: *mut u8, len: usize) -> i64 {
+    if child() {
+        let c = child_state()
+        let k = if len < c.stdin.len() - c.stdin_pos { len } else { c.stdin.len() - c.stdin_pos }
+        // SAFETY: buf は len バイトの書込み可能な領域
+        unsafe { std.intrinsics.copy_nonoverlapping(c.stdin.as_ptr().add(c.stdin_pos), buf, k) }
+        return k as i64
+    }
+    while !pump_stdin() { sys.yield_now() }
+    // SAFETY: 単一スレッド。buf は len バイトの書込み可能な領域
+    unsafe {
+        let k = if len < INLEN { len } else { INLEN }
+        let mut i = 0usize
+        while i < k { *buf.add(i) = INBUF[i]; i += 1 }
+        k as i64
+    }
+}
+
+/// 先読みを n バイト読み進める（StdinLock の consume）
+@export
+extern "C" fn tsr_stdin_consume(n: usize) {
+    if child() {
+        let c = child_state()
+        c.stdin_pos = if n < c.stdin.len() - c.stdin_pos { c.stdin_pos + n } else { c.stdin.len() }
+        return
+    }
+    // SAFETY: 単一スレッド
+    unsafe {
+        let k = if n < INLEN { n } else { INLEN }
+        let mut j = 0usize
+        while j + k < INLEN { INBUF[j] = INBUF[j + k]; j += 1 }
+        INLEN -= k
+    }
+}
+
 // ---------------- 時刻 ----------------
 
 static mut BOOT_UNIX: u64 = 0

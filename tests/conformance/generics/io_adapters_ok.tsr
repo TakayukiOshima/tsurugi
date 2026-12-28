@@ -1,0 +1,18 @@
+// expect: ok
+// §13.9.1 条項 14〜16：Cursor・take・chain・copy を総称の関数で組み合わせる（BufRead・Seek の境界）
+use std.io.{Read, Write, BufRead, Seek, SeekFrom, Cursor}
+fn head[R: BufRead](r: R, n: u64) -> Vec[String] { r.take(n).lines().map(|l| l.unwrap()).collect() }
+fn twice[S: Read + Seek](s: &mut S) -> Result[Vec[u8], std.io.Error] {
+    let mut out = Vec.new()
+    let _ = std.io.copy(s, &mut out)?
+    s.rewind()?
+    let _ = std.io.copy(s, &mut out)?
+    Ok(out)
+}
+fn main() {
+    println("{:?}", head(Cursor.new(b"a\nbb\nccc\n"), 5))
+    println("{:?}", twice(&mut Cursor.new(Vec.from_slice(b"xy"))))
+    let mut w = Cursor.new(Vec[u8].new())
+    let _ = std.io.copy(&mut b"12".as_slice().chain(std.io.repeat(51u8).take(2)), &mut w)
+    println("{:?}", w.into_inner())
+}

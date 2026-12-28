@@ -7,6 +7,10 @@ extern "C" {
     pub fn tsr_write(fd: i32, p: *const u8, len: usize)
     /// 標準入力から len バイトまで読む（0 は終わり、-1 は誤り）。line が 0 でなければ改行で止まる（std.io）
     pub fn tsr_stdin_read(buf: *mut u8, len: usize, line: i32) -> i64
+    /// 標準入力の先読みを読み進めずに写す（空なら読み足す。終わりは 0、誤りは -1）
+    pub fn tsr_stdin_peek(buf: *mut u8, len: usize) -> i64
+    /// 標準入力の先読みを n バイト読み進める
+    pub fn tsr_stdin_consume(n: usize)
     pub fn tsr_abort() -> !
     pub fn tsr_exit(code: i32) -> !
     /// プロパティテスト：子プロセスを作る（子では標準出力・標準エラーを捨て、パニックは _exit(101) にする）。子は 0、親は子の pid、失敗は負

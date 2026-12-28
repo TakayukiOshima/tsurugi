@@ -1808,6 +1808,34 @@ impl<'a> Interp<'a> {
                     Bytes::from_u128(len as u128, 8)
                 }
             }
+            "tsr_stdin_peek" => {
+                use std::io::BufRead;
+                let p = args[0].ptr(0);
+                let n = args[1].to_u128() as usize;
+                let stdin = std::io::stdin();
+                let mut lock = stdin.lock();
+                match lock.fill_buf() {
+                    Ok(avail) => {
+                        let k = avail.len().min(n);
+                        let got = avail[..k].to_vec();
+                        drop(lock);
+                        if k > 0 {
+                            self.write(p, &Bytes { data: got, init: vec![true; k], prov: vec![] }, span)?;
+                        }
+                        Bytes::from_u128(k as u128, 8)
+                    }
+                    Err(_) => Bytes::from_u128((-1i64) as u64 as u128, 8),
+                }
+            }
+            "tsr_stdin_consume" => {
+                use std::io::BufRead;
+                let n = args[0].to_u128() as usize;
+                let stdin = std::io::stdin();
+                let mut lock = stdin.lock();
+                let avail = lock.fill_buf().map(|b| b.len()).unwrap_or(0);
+                lock.consume(n.min(avail));
+                Bytes::default()
+            }
             "tsr_fmt_f64" => {
                 let v = f64::from_bits(args[0].to_u128() as u64);
                 let s = fmt_f64(v);

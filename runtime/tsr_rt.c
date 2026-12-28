@@ -101,6 +101,33 @@ int64_t tsr_stdin_read(uint8_t *buf, size_t len, int32_t line) {
     return r < 0 ? -1 : (int64_t)done;
 }
 
+/* 標準入力の先読みのバッファの中身を、読み進めずに buf に写す（StdinLock の fill_buf、§13.9.1）。
+   空なら OS から読み足す。終わりなら 0、誤りなら -1 */
+int64_t tsr_stdin_peek(uint8_t *buf, size_t len) {
+    pthread_mutex_lock(&g_in_lock);
+    int64_t r = 0;
+    if (g_in_pos == g_in_len) {
+        ssize_t n;
+        do { n = read(0, g_in, sizeof g_in); } while (n < 0 && errno == EINTR);
+        if (n < 0) r = -1;
+        else { g_in_pos = 0; g_in_len = (size_t)n; }
+    }
+    if (r == 0) {
+        size_t k = g_in_len - g_in_pos < len ? g_in_len - g_in_pos : len;
+        memcpy(buf, g_in + g_in_pos, k);
+        r = (int64_t)k;
+    }
+    pthread_mutex_unlock(&g_in_lock);
+    return r;
+}
+
+/* 先読みのバッファを n バイト読み進める（StdinLock の consume） */
+void tsr_stdin_consume(size_t n) {
+    pthread_mutex_lock(&g_in_lock);
+    g_in_pos = g_in_len - g_in_pos < n ? g_in_len : g_in_pos + n;
+    pthread_mutex_unlock(&g_in_lock);
+}
+
 /* プロパティテストの子プロセス（tsr_fork_quiet）では、パニックをコアダンプなしの終了にする */
 static int g_quiet_child;
 
