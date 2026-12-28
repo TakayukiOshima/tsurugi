@@ -1,0 +1,12 @@
+// expect: ok
+// §9.6：利用者の型も std.process.Termination を実装すれば main から返せる。ExitStatus の code・Display
+use std.process.{Termination, ExitStatus}
+struct Outcome { failures: u32 }
+impl Termination for Outcome {
+    fn report(&self) -> i32 { if self.failures == 0 { 0 } else { 2 } }
+}
+fn main() -> Outcome {
+    let s = ExitStatus.Code(0)
+    println("{} {:?}", s, s.code())
+    Outcome { failures: 0 }
+}

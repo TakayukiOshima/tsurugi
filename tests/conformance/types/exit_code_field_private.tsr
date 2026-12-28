@@ -1,0 +1,3 @@
+// expect: error E1020
+// §9.6：ExitCode の値のフィールドは非公開で、ExitCode.from(u8)・SUCCESS・FAILURE で作る
+fn main() -> std.process.ExitCode { std.process.ExitCode { code: 3 } }

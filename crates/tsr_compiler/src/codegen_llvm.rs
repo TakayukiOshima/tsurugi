@@ -2455,7 +2455,7 @@ pub fn entry_point(gen: &mut LlvmGen, main: &Instance, report_err: Option<&Insta
     if l.is_zst() {
         let _ = writeln!(s, "  call void {}()\n  ret i32 0", sym);
     } else if let Some(rep) = report_err {
-        // Result[(), E]：Err なら内容を表示して終了コード1
+        // 単位型でない戻り値（Result・ExitCode など）
         let _ = writeln!(s, "  %r = alloca [{} x i8], align {}", l.size.max(1), l.align);
         match l.scalar {
             Some(p) => {
@@ -2465,21 +2465,8 @@ pub fn entry_point(gen: &mut LlvmGen, main: &Instance, report_err: Option<&Insta
                 let _ = writeln!(s, "  call void {}(ptr %r)", sym);
             }
         }
-        let err_idx = tcx.variant_index_by_name(tcx.lang_item("Result"), "Err");
-        let (tag_load, err_ptr) = match &l.variants {
-            Variants::Tagged { tag, tag_offset, variants } => {
-                let off = variants[err_idx as usize].first().copied().unwrap_or(0);
-                (
-                    format!("  %tp = getelementptr inbounds i8, ptr %r, i64 {}\n  %tag = load {}, ptr %tp\n  %isok = icmp ne {} %tag, {}\n", tag_offset, tag.llvm(), tag.llvm(), err_idx),
-                    off,
-                )
-            }
-            _ => ("  %isok = icmp eq i8 1, 1\n".into(), 0),
-        };
-        s.push_str(&tag_load);
-        let _ = writeln!(s, "  br i1 %isok, label %ok, label %err\nok:\n  ret i32 0\nerr:");
-        let _ = writeln!(s, "  %ep = getelementptr inbounds i8, ptr %r, i64 {}", err_ptr);
-        let _ = writeln!(s, "  %code = call i32 {}(ptr %ep)\n  ret i32 %code", gen.fn_sym(rep));
+        // 戻り値への参照を Termination.report に渡し、その終了コードで終える（§9.6）
+        let _ = writeln!(s, "  %code = call i32 {}(ptr %r)\n  ret i32 %code", gen.fn_sym(rep));
     } else {
         let _ = writeln!(s, "  call void {}()\n  ret i32 0", sym);
     }

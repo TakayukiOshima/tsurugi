@@ -1,0 +1,16 @@
+// §9.6・§13.9.5：Command.status（終了コード・シグナル・見つからないプログラムは NotFound）、spawn の io.Error（NUL は InvalidInput）、
+// ExitStatus の code・signal・Display、main が返す ExitCode で終わる（3 バックエンドで同じ）
+use std.process.{Command, ExitCode, ExitStatus}
+fn main() -> ExitCode {
+    let s = Command.new("sh").args(&["-c", "exit 3"]).status().unwrap()
+    println("{} {:?} {:?} {}", s, s.code(), s.signal(), s.success())
+    let k = Command.new("sh").args(&["-c", "kill -9 $$"]).status().unwrap()
+    println("{} {:?}", k, k.code())
+    let ok = Command.new("true").status().unwrap()
+    println("{} {}", ok, ok.success())
+    let e = Command.new("no-such-program-xyz").status().unwrap_err()
+    println("{:?} {}", e.kind(), e.to_string().starts_with("no-such-program-xyz: entity not found"))
+    let n = Command.new("echo").arg("a\0b").spawn().map(|_| 0).unwrap_err()
+    println("{:?}", n.kind())
+    if s.success() { ExitCode.SUCCESS } else { ExitCode.from(s.code().unwrap_or(1) as u8) }
+}

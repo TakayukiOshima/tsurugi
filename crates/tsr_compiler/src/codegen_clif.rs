@@ -671,29 +671,12 @@ impl<'a> ClifGen<'a> {
                                 b.ins().call(fr, &[addr]);
                             }
                         }
-                        let err_idx = self.tcx.variant_index_by_name(self.tcx.lang_item("Result"), "Err");
-                        let ok_b = b.create_block();
-                        let err_b = b.create_block();
-                        if let Variants::Tagged { tag, tag_offset, variants } = &l.variants {
-                            let tv = b.ins().load(clif_ty(*tag), MemFlagsData::new(), addr, *tag_offset as i32);
-                            let is_err = b.ins().icmp_imm(IntCC::Equal, tv, err_idx as i64);
-                            b.ins().brif(is_err, err_b, &[], ok_b, &[]);
-                            b.switch_to_block(err_b);
-                            let off = variants[err_idx as usize].first().copied().unwrap_or(0);
-                            let ep = b.ins().iadd_imm(addr, off as i64);
-                            let rf = self.inst_func(rep);
-                            let rr = self.module.declare_func_in_func(rf, b.func);
-                            let c = b.ins().call(rr, &[ep]);
-                            let code = b.inst_results(c)[0];
-                            b.ins().return_(&[code]);
-                        } else {
-                            b.ins().jump(ok_b, &[]);
-                            b.switch_to_block(err_b);
-                            b.ins().trap(TrapCode::unwrap_user(1));
-                        }
-                        b.switch_to_block(ok_b);
-                        let z = b.ins().iconst(types::I32, 0);
-                        b.ins().return_(&[z]);
+                        // 戻り値への参照を Termination.report に渡し、その終了コードで終える
+                        let rf = self.inst_func(rep);
+                        let rr = self.module.declare_func_in_func(rf, b.func);
+                        let c = b.ins().call(rr, &[addr]);
+                        let code = b.inst_results(c)[0];
+                        b.ins().return_(&[code]);
                     } else {
                         b.ins().call(fr, &[]);
                         let z = b.ins().iconst(types::I32, 0);
@@ -2457,12 +2440,12 @@ pub fn emit_object(tcx: &Tcx, kind: crate::BuildKind, cache: Option<&mut crate::
             let m = crate::find_main(tcx).ok_or("no `main` function found in the package root")?;
             let mi = Instance::item(m, empty_substs());
             roots.push(mi.clone());
-            if let TyKind::Adt(d, s) = tcx.fn_sig(m).output.kind() {
-                if tcx.is_lang(*d, "Result") {
-                    let ri = Instance::item(tcx.lang_item("report_main_error"), vec![s[1].clone()].into());
-                    roots.push(ri.clone());
-                    report = Some(ri);
-                }
+            // 単位型でない戻り値は Termination.report で終了コードにする（§9.6）
+            let ret = tcx.fn_sig(m).output.clone();
+            if !ret.is_unit() {
+                let ri = Instance::item(tcx.lang_item("report_main_error"), vec![GenericArg::Ty(ret.clone())].into());
+                roots.push(ri.clone());
+                report = Some(ri);
             }
             main = Some(mi);
         }

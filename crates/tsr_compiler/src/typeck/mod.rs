@@ -416,6 +416,13 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
             fcx.len_origins.push((ret.clone(), sp));
         }
     }
+    // main の戻り値の型は std.process.Termination を実装しなければならない（§9.6）
+    if !ret.is_unit() && crate::find_main(tcx) == Some(d) {
+        if let Some(term) = tcx.lang("Termination") {
+            let sp = tcx.fn_sigs.get(&d).and_then(|s| s.output_span).unwrap_or_else(|| fcx.span(value));
+            fcx.register(TraitRef { def: term, substs: vec![GenericArg::Ty(ret.clone())].into() }, sp);
+        }
+    }
     let t = fcx.check_expr_with(value, Expect::Has(ret.clone()));
     if !(ret.is_unit() && fcx.is_block(value)) || !t.is_unit() {
         fcx.coerce(value, &t, &ret);
