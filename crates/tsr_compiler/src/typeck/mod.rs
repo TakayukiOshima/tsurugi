@@ -2531,7 +2531,9 @@ impl<'a> FnCtxt<'a> {
         while let TyKind::Ref(_, _, u) = peel.kind() {
             peel = self.shallow(u);
         }
-        if matches!(peel.kind(), TyKind::Infer(InferTy::Var(_))) {
+        // 中に推論変数が残っていても（`collect[Vec[_]]()` の `Vec[?T]`）、先に解く。要素型によって選ぶ実装が変わる
+        // メソッド（`[]String.join` と `[]Vec[T].join`）を、決まる前に誤って選ばないように
+        if matches!(peel.kind(), TyKind::Infer(InferTy::Var(_))) || self.resolve(&rt).has_infer() {
             self.select_where_possible();
         }
         let rts = self.shallow(&rt);
