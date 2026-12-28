@@ -2286,7 +2286,15 @@ impl<'a> Parser<'a> {
                     }
                     let alo = self.span();
                     let pat = self.pat()?;
-                    let guard = if self.eat(K::KwIf) { Some(self.expr()?) } else { None };
+                    // ガードは if の条件と同じく let チェーンを書ける（`Some(x) if let Ok(n) = x.parse() && n > 0`。§6.3）
+                    let guard = if self.eat(K::KwIf) {
+                        let save = std::mem::replace(&mut self.in_cond, true);
+                        let g = self.range_expr();
+                        self.in_cond = save;
+                        Some(g?)
+                    } else {
+                        None
+                    };
                     self.expect(K::FatArrow)?;
                     let body = self.expr_or_assign()?;
                     arms.push(MatchArm { pat, guard, body, span: alo.to(self.prev_span()) });

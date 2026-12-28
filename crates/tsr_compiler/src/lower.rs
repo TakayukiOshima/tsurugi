@@ -1028,7 +1028,8 @@ impl<'t> Lowerer<'t> {
                 for a in arms {
                     self.scopes.push(vec![]);
                     let pat = self.lower_pat(&a.pat);
-                    let guard = a.guard.as_ref().map(|g| self.lower_expr(g));
+                    // let チェーンのガードの束縛は、後ろの項と腕の本体から見える
+                    let guard = a.guard.as_ref().map(|g| if is_let_chain(g) { self.lower_let_chain(g) } else { self.lower_expr(g) });
                     let body = self.lower_expr(&a.body);
                     self.scopes.pop();
                     hir_arms.push(Arm { pat, guard, body, span: a.span });

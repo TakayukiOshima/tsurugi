@@ -1969,16 +1969,49 @@ impl<'a> Builder<'a> {
                 self.guard_mode = true;
                 self.bind_pat_phase(pat, sp.clone(), false);
                 self.guard_mode = false;
-                let c = self.expr_operand(g);
-                self.upvar_map = saved;
-                let gfail = self.new_block();
-                let ok = self.new_block();
-                self.terminate(TermKind::SwitchInt { discr: c, targets: vec![(0, gfail)], otherwise: ok }, span);
-                self.switch_to(gfail);
                 let depth = self.scopes.len() - 1;
-                self.exit_scopes(depth, span);
-                self.goto(fail, span);
-                self.switch_to(ok);
+                if self.is_let_chain(g) {
+                    // let チェーンのガード（§6.3）：ガードの let の束縛も共有参照として作って項を順に評価し、
+                    // すべて真になってから、ガードの束縛、腕のパターンの束縛の順に値を移す。
+                    // 失敗したら、その時点までの一時変数を drop して次の腕へ（項ごとに行き先を作る）
+                    let mut ops = vec![];
+                    self.chain_operands(g, &mut ops);
+                    let mut pending: Vec<(PatId, Place)> = vec![];
+                    for op in ops {
+                        let f = self.new_block();
+                        match self.hir.expr(op).kind.clone() {
+                            ExprKind::Let(p, scrut) => {
+                                let gp = self.expr_place(scrut, false);
+                                self.test_pat(p, gp.clone(), f);
+                                self.guard_mode = true;
+                                self.bind_pat_phase(p, gp.clone(), false);
+                                self.guard_mode = false;
+                                pending.push((p, gp));
+                            }
+                            _ => {
+                                let c = self.expr_operand(op);
+                                self.branch_if(c, f, span);
+                            }
+                        }
+                        let cont = self.cur;
+                        self.switch_to(f);
+                        self.exit_scopes(depth, span);
+                        self.goto(fail, span);
+                        self.switch_to(cont);
+                    }
+                    self.commit_chain(&mut pending, &saved);
+                    self.upvar_map = saved;
+                } else {
+                    let c = self.expr_operand(g);
+                    self.upvar_map = saved;
+                    let gfail = self.new_block();
+                    let ok = self.new_block();
+                    self.terminate(TermKind::SwitchInt { discr: c, targets: vec![(0, gfail)], otherwise: ok }, span);
+                    self.switch_to(gfail);
+                    self.exit_scopes(depth, span);
+                    self.goto(fail, span);
+                    self.switch_to(ok);
+                }
             }
             self.bind_pat(pat, sp.clone());
             self.expr_into(dest.clone(), arm.body);
