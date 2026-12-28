@@ -1,0 +1,42 @@
+// §8.10：dyn A + B（主トレイトを複数持つ dyn）。両方のメソッド・書いた順によらない同じ型・drop・Send・Share との組合せ・
+// 関連型の値（Item = i32）・ジェネリックな引数・dyn A への変換（3 バックエンドで同じ）
+use std.fmt.{Display, Debug}
+trait Named { fn name(&self) -> String }
+trait Area { fn area(&self) -> f64 }
+struct Sq { s: f64 }
+impl Named for Sq { fn name(&self) -> String { String.from("sq") } }
+impl Area for Sq { fn area(&self) -> f64 { self.s * self.s } }
+impl Drop for Sq { fn drop(&mut self) { println("drop sq") } }
+struct Circle { r: f64 }
+impl Named for Circle { fn name(&self) -> String { String.from("circle") } }
+impl Area for Circle { fn area(&self) -> f64 { 3.0 * self.r * self.r } }
+fn show(x: &dyn Named + Area) { println("{} {}", x.name(), x.area()) }
+fn swapped(x: &dyn Area + Named) -> f64 { x.area() }
+trait Conv[T] { fn conv(&self) -> T }
+trait Tag { fn tag(&self) -> &str { "tag" } }
+struct W { v: i32 }
+impl Conv[i64] for W { fn conv(&self) -> i64 { self.v as i64 * 10 } }
+impl Conv[String] for W { fn conv(&self) -> String { format("w{}", self.v) } }
+impl Tag for W {}
+fn gen[T: Display](x: &dyn Conv[T] + Tag) -> String { format("{} {}", x.conv(), x.tag()) }
+fn up(x: &dyn Display + Debug) -> &dyn Display { x }
+fn main() {
+    let v: Vec[Box[dyn Named + Area]] = Vec.from_iter([Box.new(Sq { s: 2.0 }) as Box[dyn Named + Area], Box.new(Circle { r: 1.0 })])
+    for x in v.iter() { show(&**x); println("{}", swapped(&**x)) }
+    let d: Box[dyn Display + Debug + Send] = Box.new(3)
+    println("{} {:?}", d, d)
+    let it: Box[dyn Iterator[Item = i32] + Debug] = Box.new(0..3)
+    println("{:?}", it)
+    let s: i32 = it.sum()
+    println("{}", s)
+    let w = W { v: 4 }
+    println("{}", gen[i64](&w))
+    println("{}", gen[String](&w))
+    let a: &dyn Conv[i64] + Tag = &w
+    let b: &dyn Tag + Conv[i64] = a
+    println("{}", b.conv())
+    println("{}", up(&7))
+    let s: std.sync.Arc[dyn Display + Debug + Send + Share] = std.sync.Arc.new(String.from("arc"))
+    let h = std.thread.spawn(move || format("{} {:?}", s, s))
+    println("{}", h.join())
+}

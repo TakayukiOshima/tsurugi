@@ -1,5 +1,5 @@
 // expect: error E2019
-// §8.10 dyn に書けるトレイトは一つだけ
+// §8.10：dyn には複数のトレイトを書けるが、同じトレイトを2回は書けない
 trait A { fn a(&self) -> i32 }
-fn f(_x: &dyn A + Clone) {}
+fn f(_x: &dyn A + A) {}
 fn main() {}

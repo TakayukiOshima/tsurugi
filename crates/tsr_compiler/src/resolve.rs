@@ -74,6 +74,9 @@ impl Tcx {
                     String::new()
                 };
                 self.collect_items(m, &ast.items, pi);
+                for bs in std::mem::take(&mut ast.dyns) {
+                    self.dyn_pending.push((m, bs));
+                }
                 if !props.is_empty() {
                     let fid = self.sm.add_as(format!("<property:{}>", self.sm.file(file).path), format!("<property:{}>", self.sm.file(file).loc_path), props.clone(), false);
                     let past = tsr_syntax::parse_file(&props, fid, &self.diags);

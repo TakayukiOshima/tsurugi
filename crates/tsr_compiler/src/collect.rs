@@ -171,6 +171,8 @@ impl Tcx {
                 let mut forbid = Holes::Forbid;
                 let holes = if matches!(holes, Holes::Sig(_)) { &mut forbid } else { holes };
                 let mut principal: Option<TraitRef> = None;
+                // 2つ目以降の主トレイト（`dyn A + B`。合成トレイトに置き換える）
+                let mut extra: Vec<TraitRef> = vec![];
                 let mut autos = 0u8;
                 let mut auto_principal = None;
                 // 省略時は 'static（参照の中なら、参照の生存期間に置き換える）。関数本体の中の型注釈などライフタイムを
@@ -213,9 +215,11 @@ impl Tcx {
                         self.lower_trait_path(scope, b, Ty::error(), elided, holes)
                     };
                     let Some(tr) = tr else { return Ty::error() };
-                    if !bs.is_empty() && !(self.is_lang(tr.def, "Send") || self.is_lang(tr.def, "Share")) && principal.is_none() {
-                        bindings = bs;
-                        bindings_span = b.span;
+                    if !bs.is_empty() && !(self.is_lang(tr.def, "Send") || self.is_lang(tr.def, "Share")) {
+                        if bindings.is_empty() {
+                            bindings_span = b.span;
+                        }
+                        bindings.extend(bs);
                     }
                     if self.is_lang(tr.def, "Send") || self.is_lang(tr.def, "Share") {
                         if auto_principal.is_none() {
@@ -225,10 +229,41 @@ impl Tcx {
                         continue;
                     }
                     if principal.is_some() {
-                        self.emit(Diagnostic::error("E2019", "typeck-dyn-multiple").span(t.span));
+                        extra.push(tr);
                         continue;
                     }
                     principal = Some(tr);
+                }
+                // `dyn A + B`：主トレイトをすべて上位トレイトに持つ合成トレイトの dyn にする（§8.10）。
+                // 引数は主トレイトを DefId の順に並べ、それぞれの Self を除いた引数をつなげる
+                if !extra.is_empty() {
+                    let mut parts: Vec<TraitRef> = principal.take().into_iter().chain(extra).collect();
+                    parts.sort_by_key(|p| p.def);
+                    let dup = parts.windows(2).any(|w| w[0].def == w[1].def);
+                    let has_fn = parts.iter().any(|p| self.fn_trait_kind(p.def).is_some());
+                    let key: Vec<DefId> = parts.iter().map(|p| p.def).collect();
+                    let synth = self.dyn_synth.get(&key).map(|x| x.0);
+                    match synth {
+                        Some(sd) if !dup && !has_fn => {
+                            if self.sigs_done.get() {
+                                for p in &parts {
+                                    self.check_object_safety(p.def, t.span);
+                                }
+                            } else {
+                                self.dyn_checks.borrow_mut().extend(parts.iter().map(|p| (p.def, t.span)));
+                            }
+                            let mut v = vec![GenericArg::Ty(Ty::error())];
+                            for p in &parts {
+                                v.extend(p.substs[1..].iter().cloned());
+                            }
+                            principal = Some(TraitRef { def: sd, substs: v.into() });
+                        }
+                        _ => {
+                            let key = if dup { "typeck-dyn-duplicate" } else { "typeck-dyn-multiple" };
+                            self.emit(Diagnostic::error("E2019", key).span(t.span));
+                            return Ty::error();
+                        }
+                    }
                 }
                 // `dyn Send`・`dyn Send + Share`：自動トレイト自身を主トレイトにする（Send を優先）
                 let tr = match principal {
@@ -242,7 +277,7 @@ impl Tcx {
                         tr
                     }
                 };
-                if self.fn_trait_kind(tr.def).is_none() {
+                if self.fn_trait_kind(tr.def).is_none() && !self.is_dyn_synth(tr.def) {
                     if self.sigs_done.get() {
                         self.check_object_safety(tr.def, t.span);
                     } else {
@@ -1117,7 +1152,137 @@ impl Tcx {
 
     // ================= collection passes =================
 
+    /// `dyn A + B` の合成トレイトか
+    pub fn is_dyn_synth(&self, d: DefId) -> bool {
+        self.def(d).kind == DefKind::Trait && matches!(self.def(d).ast, DefAst::None) && self.traits.get(&d).map(|t| !t.is_marker_builtin).unwrap_or(false) && self.dyn_synth.values().any(|x| x.0 == d)
+    }
+
+    /// `dyn A + B` の主トレイト（Send・Share・ライフタイム以外）を、名前だけで DefId に解決する（失敗すれば None）
+    fn dyn_principal_defs(&self, m: DefId, bs: &[ast::Path]) -> Option<Vec<DefId>> {
+        let mut out = vec![];
+        for b in bs {
+            if b.segments.len() == 1 && b.segments[0].ident.name.starts_with('\'') {
+                continue;
+            }
+            let mut res = self.lookup_scope(m, &b.segments[0].ident.name, Ns::Type);
+            for sg in &b.segments[1..] {
+                res = res.and_then(|r| self.lookup_member(r, &sg.ident.name, Ns::Type, m));
+            }
+            let Some(Res::Def(d)) = res else { return None };
+            if self.def(d).kind != DefKind::Trait {
+                return None;
+            }
+            if self.is_lang(d, "Send") || self.is_lang(d, "Share") {
+                continue;
+            }
+            out.push(d);
+        }
+        Some(out)
+    }
+
+    /// `dyn A + B`（主トレイトが2つ以上）ごとに、`trait A + B: A + B {}` と `impl[T: A + B] (A + B) for T {}` に当たる
+    /// 合成トレイトと包括実装を作る（§8.10）。主トレイトの組（DefId の昇順）ごとに1つで、書いた順・場所によらず同じ型になる
+    fn create_dyn_synth(&mut self) {
+        for (m, bs) in std::mem::take(&mut self.dyn_pending) {
+            let Some(mut ds) = self.dyn_principal_defs(m, &bs) else { continue };
+            ds.sort();
+            let n = ds.len();
+            ds.dedup();
+            if ds.len() < 2 || ds.len() != n || self.dyn_synth.contains_key(&ds) {
+                continue;
+            }
+            let name = ds.iter().map(|d| self.def(*d).name.clone()).collect::<Vec<_>>().join(" + ");
+            let span = bs[0].span;
+            let pkg = self.def(m).package;
+            let mk = |kind: DefKind, name: String| Def {
+                kind,
+                name,
+                span,
+                parent: None,
+                module: m,
+                is_pub: true,
+                ast: DefAst::None,
+                attrs: vec![],
+                package: pkg,
+                doc: String::new(),
+            };
+            let tr = self.add_def(mk(DefKind::Trait, name));
+            let imp = self.add_def(mk(DefKind::Impl, "<impl>".into()));
+            self.traits.insert(
+                tr,
+                TraitData { methods: vec![], assoc_tys: vec![], consts: vec![], supertraits: vec![], is_marker_builtin: false, is_unsafe: false },
+            );
+            self.impls.insert(
+                imp,
+                ImplData { trait_ref: None, self_ty: Ty::error(), items: HashMap::new(), assoc_tys: HashMap::new(), span, is_unsafe: false },
+            );
+            self.dyn_synth.insert(ds, (tr, imp));
+        }
+    }
+
+    /// 合成トレイトの主トレイト：合成トレイト（または包括実装）の恒等代入 s（[Self, 各主トレイトの引数…]）から、
+    /// 各主トレイトへの参照を作る
+    fn dyn_synth_parts(&self, parts: &[DefId], s: &Substs) -> Vec<TraitRef> {
+        let mut off = 1;
+        parts
+            .iter()
+            .map(|p| {
+                let k = self.generics_of(*p).params.len() - 1;
+                let mut v = vec![s[0].clone()];
+                v.extend(s[off..off + k].iter().cloned());
+                off += k;
+                TraitRef { def: *p, substs: v.into() }
+            })
+            .collect()
+    }
+
+    /// 合成トレイトのジェネリクス・実装の頭・上位トレイト・述語を、collect_signatures の段階 k で埋める
+    fn fill_dyn_synth(&mut self, stage: u32) {
+        let mut all: Vec<(Vec<DefId>, (DefId, DefId))> = self.dyn_synth.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        all.sort_by_key(|(_, (t, _))| *t);
+        for (parts, (tr, imp)) in all {
+            match stage {
+                // ジェネリクス：トレイトは Self と各主トレイトの引数（Self を除く）を順に。実装は Self の代わりに T
+                1 => {
+                    let mut tg = Generics { parent: None, parent_count: 0, params: vec![], has_self: true };
+                    tg.params.push(GenericParamDef { name: "Self".into(), index: 0, kind: GenericParamKind::Type, span: self.def(tr).span, synthetic: false, infer_from_body: false });
+                    for p in &parts {
+                        for q in self.generics_of(*p).params.iter().skip(1) {
+                            let mut q = q.clone();
+                            q.index = tg.params.len() as u32;
+                            tg.params.push(q);
+                        }
+                    }
+                    let mut ig = tg.clone();
+                    ig.has_self = false;
+                    ig.params[0].name = "T".into();
+                    self.generics.insert(tr, tg);
+                    self.generics.insert(imp, ig);
+                }
+                2 => {
+                    let s = self.identity_substs(imp);
+                    let i = self.impls.get_mut(&imp).unwrap();
+                    i.self_ty = s[0].ty();
+                    i.trait_ref = Some(TraitRef { def: tr, substs: s });
+                }
+                3 => {
+                    let s = self.identity_substs(tr);
+                    let sups = self.dyn_synth_parts(&parts, &s);
+                    self.traits.get_mut(&tr).unwrap().supertraits = sups;
+                }
+                _ => {
+                    let s = self.identity_substs(tr);
+                    self.predicates.insert(tr, vec![Predicate::Trait(TraitRef { def: tr, substs: s })]);
+                    let s = self.identity_substs(imp);
+                    let preds = self.dyn_synth_parts(&parts, &s).into_iter().map(Predicate::Trait).collect();
+                    self.predicates.insert(imp, preds);
+                }
+            }
+        }
+    }
+
     pub fn collect_signatures(&mut self) {
+        self.create_dyn_synth();
         let n = self.defs.len();
         // 1. ジェネリクス（述語なし）
         for i in 0..n {
@@ -1127,6 +1292,7 @@ impl Tcx {
                 self.generics.insert(d, g);
             }
         }
+        self.fill_dyn_synth(1);
         // 1.5 impl ヘッダで省略したライフタイム（`impl Add[&str] for T`、`impl Display for View['_]`、`impl View`）は、
         // それぞれ impl の匿名のライフタイム引数にする（§8.4）。メソッドなど impl の中の項目の引数の番号はその分ずらす
         for i in 0..n {
@@ -1190,6 +1356,7 @@ impl Tcx {
             imp.self_ty = self_ty;
             imp.trait_ref = trait_ref;
         }
+        self.fill_dyn_synth(2);
         // 2.4 上位トレイト（述語の中の `I.Item` を上位トレイトから探せるよう、述語より先に求める）
         for i in 0..n {
             let d = DefId(i as u32);
@@ -1212,6 +1379,7 @@ impl Tcx {
                 .collect();
             self.traits.get_mut(&d).unwrap().supertraits = sups;
         }
+        self.fill_dyn_synth(3);
         // 2.5 述語（境界）
         for i in 0..n {
             let d = DefId(i as u32);
@@ -1220,6 +1388,7 @@ impl Tcx {
                 self.predicates.insert(d, preds);
             }
         }
+        self.fill_dyn_synth(4);
         // 3. impl の関連型
         for i in 0..n {
             let d = DefId(i as u32);

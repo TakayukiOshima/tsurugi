@@ -117,7 +117,8 @@ typeck-deref-mut-missing = `{ $ty }` の参照先は変更できません：`Der
 typeck-binding-not-allowed = 関連型の束縛 `{ $name } = …` は境界の中でのみ書けます
 typeck-duplicate-binding = 関連型 `{ $name }` を2回以上束縛しています
 typeck-assoc-binding-mismatch = `{ $ty }` の `{ $assoc }` は `{ $found }` ですが、境界は `{ $expected }` を要求しています
-typeck-dyn-multiple = `Send`・`Share` 以外のトレイトを2つ以上持つ `dyn` は未対応です。トレイトを1つにしてください（上位トレイトは持てます）
+typeck-dyn-multiple = ここでは `Send`・`Share` 以外のトレイトを2つ以上持つ `dyn` は使えません（トレイトは型を書いた場所で名前から解決できなければならず、`Fn` 系のトレイトは組み合わせられません）
+typeck-dyn-duplicate = この `dyn` 型に同じトレイトが2回現れています
 typeck-dyn-lifetime = トレイトオブジェクトのライフタイム境界は1つだけです
 typeck-not-object-safe = トレイト `{ $trait }` はトレイトオブジェクト（`dyn { $trait }`）にできません
 typeck-not-object-safe.assoc-type = 関連型 `{ $name }` を持つためです

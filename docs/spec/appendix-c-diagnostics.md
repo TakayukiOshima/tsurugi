@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：179 コード、214 種類のメッセージ。
+収録数：179 コード、213 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -80,7 +80,6 @@
 | E2019 | `{ $name }`（型 `{ $ty }`）は Send ではありませんが、`.await` をまたいで生きています。Future は Send でなければならないので、`.await` の前に drop するか、`Arc[T]` などの Send な型を使ってください | `{ $name }` (type `{ $ty }`) is not `Send` but is alive across an `.await`; the Future must be `Send`, so drop it before the `.await` or use a `Send` type such as `Arc[T]` |  |
 | E2019 | `.await` は `async fn` の本体か `async { … }` の中でしか書けません | `.await` can only be used inside an `async fn` or an `async { … }` block |  |
 | E2019 | トレイトオブジェクトのライフタイム境界は1つだけです | a trait object can have only one lifetime bound |  |
-| E2019 | `Send`・`Share` 以外のトレイトを2つ以上持つ `dyn` は未対応です。トレイトを1つにしてください（上位トレイトは持てます） | `dyn` with more than one trait other than `Send` and `Share` is not supported; use a single trait (it may have supertraits) |  |
 | E2020 | `{ $ty }` はトレイト `{ $trait }` を実装していません | the trait `{ $trait }` is not implemented for `{ $ty }` | ✓ |
 | E2021 | `{ $ty }` は関数ではないため呼び出せません | `{ $ty }` is not a function and cannot be called |  |
 | E2022 | 型 `{ $ty }` にフィールド `{ $name }` がありません | no field `{ $name }` on type `{ $ty }` |  |

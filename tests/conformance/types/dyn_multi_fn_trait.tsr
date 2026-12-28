@@ -1,0 +1,5 @@
+// expect: error E2019
+// §8.10：Fn・FnMut・FnOnce はほかの主トレイトと組み合わせて dyn にできない（Send・Share は組み合わせられる）
+use std.fmt.Debug
+fn f(_x: &dyn Fn() -> i32 + Debug) {}
+fn main() {}

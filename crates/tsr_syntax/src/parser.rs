@@ -94,7 +94,7 @@ pub fn significant(tokens: &[Token], text: &str) -> (Vec<Token>, HashMap<usize, 
 pub fn parse_file(text: &str, file: u32, diags: &Diags) -> File {
     let toks = lex(text, file, diags);
     let (toks, docs) = significant(&toks, text);
-    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false, in_cond: false, in_async: false };
+    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false, in_cond: false, in_async: false, dyns: vec![] };
     let f = p.file();
     for e in p.errors {
         diags.emit(e);
@@ -106,7 +106,7 @@ pub fn parse_file(text: &str, file: u32, diags: &Diags) -> File {
 pub fn parse_expr_str(text: &str, file: u32, diags: &Diags) -> Expr {
     let toks = lex(text, file, diags);
     let (toks, docs) = significant(&toks, text);
-    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false, in_cond: false, in_async: false };
+    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false, in_cond: false, in_async: false, dyns: vec![] };
     let e = p.expr().unwrap_or(Expr { kind: ExprKind::Error, span: Span::new(file, 0, 0) });
     for d in p.errors {
         diags.emit(d);
@@ -126,6 +126,8 @@ struct Parser<'a> {
     in_cond: bool,
     /// `async fn` の本体・`async { … }` の中を読んでいる（`.await` を待つ呼出しに置き換える。§7.13）
     in_async: bool,
+    /// ライフタイム以外の境界を2つ以上持つ `dyn`（File::dyns）
+    dyns: Vec<Vec<Path>>,
 }
 
 type PResult<T> = Result<T, ()>;
@@ -266,7 +268,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        File { file: self.file, attrs: vec![], items }
+        File { file: self.file, attrs: vec![], items, dyns: std::mem::take(&mut self.dyns) }
     }
 
     fn attr(&mut self) -> PResult<Attr> {
@@ -1305,7 +1307,11 @@ impl<'a> Parser<'a> {
             }
             K::KwDyn => {
                 self.bump();
-                TypeKind::Dyn(self.bounds()?)
+                let bs = self.bounds()?;
+                if bs.iter().filter(|b| !(b.segments.len() == 1 && b.segments[0].ident.name.starts_with('\''))).count() >= 2 {
+                    self.dyns.push(bs.clone());
+                }
+                TypeKind::Dyn(bs)
             }
             K::KwImpl => {
                 self.bump();

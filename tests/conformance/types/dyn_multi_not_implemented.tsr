@@ -1,0 +1,6 @@
+// expect: error E2020
+// §8.10：dyn A + B へ変換できるのは、A と B の両方を実装する型だけ
+use std.fmt.{Display, Debug}
+@derive(Debug)
+struct OnlyDebug {}
+fn main() { let _b: Box[dyn Display + Debug] = Box.new(OnlyDebug {}) }

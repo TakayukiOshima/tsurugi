@@ -43,6 +43,8 @@ pub struct File {
     pub file: u32,
     pub attrs: Vec<Attr>,
     pub items: Vec<Item>,
+    /// ライフタイム以外の境界を2つ以上持つ `dyn A + B` の境界（名前解決の後、合成トレイトを作るのに使う。§8.10）
+    pub dyns: Vec<Vec<Path>>,
 }
 
 #[derive(Clone, Debug)]

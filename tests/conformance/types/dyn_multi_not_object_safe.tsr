@@ -1,0 +1,5 @@
+// expect: error E2066
+// §8.10：dyn A + B の主トレイトはどれもオブジェクト安全でなければならない
+use std.fmt.Debug
+fn f(_x: &dyn Debug + Clone) {}
+fn main() {}
