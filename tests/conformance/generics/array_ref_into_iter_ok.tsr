@@ -1,0 +1,4 @@
+// expect: ok
+// §13.7 条項 3a：&[N]T は IntoIterator[Item = &T] を満たし、zip に渡せる
+fn first['a, I: IntoIterator[Item = &'a u8]](it: I) -> Option[&'a u8] { it.into_iter().next() }
+fn main() { let a = [4u8, 5]; println("{:?} {}", first(&a), [1u8, 2].iter().zip(&a).count()) }

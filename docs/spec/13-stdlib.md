@@ -419,6 +419,7 @@ trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 1. `for` 文は `IntoIterator`（または `Iterator`）を使う（§5.6）。すべての `Iterator` は自分自身を返す `IntoIterator` でもある（`impl[I: Iterator] IntoIterator for I`）ので、`IntoIterator[Item = T]` を取る関数に範囲や反復子をそのまま渡せる。
 2. 反復子の適合子（`map`・`filter` など）は遅延評価で、`next` が呼ばれたときに1要素ずつ計算する。
 3. 標準の実装：`Vec[T]`（要素をムーブ）、`&Vec[T]`・`&[]T`・`&[N]T`（共有参照）、`&mut Vec[T]`・`&mut []T`・`&mut [N]T`（可変参照）、整数の範囲 `a..b`・`a..=b`、文字の範囲 `'a'..='z'`（§5.6 の項 6a）、`str.chars()`・`split()`、§13.6 のコレクションなど。
+3a. `&[N]T`・`&mut [N]T` の実装はトレイトの実装（`impl['a, T, comptime N: usize] IntoIterator for &'a [N]T`、反復子は `slice.Iter`・`slice.IterMut`）で、`for` 文に限らず `IntoIterator` を取る所で使える（`[[1, 2], [3, 4]].iter().flatten()`）。`zip(o)` は Rust と同じく o に `IntoIterator` を取る（`it.zip(&v)`・`it.zip(&a)`。`zip[U: IntoIterator](self, other: U) -> Zip[Self, U.IntoIter]`）。
 
 4. クロージャを受け取るメソッドの境界：`map[B, F: FnMut(Self.Item) -> B]`、`filter[P: FnMut(&Self.Item) -> bool]`、`fold[B, F: FnMut(B, Self.Item) -> B]`、`any`・`all`・`find`・`position`（`FnMut`）、`for_each[F: FnMut(Self.Item)]`。`map`・`filter` は適合子 `Map[I, F]`・`Filter[I, P]` を返す。
 5. クロージャを受け取るその他のメソッド：`Option.map`・`and_then`・`unwrap_or_else`・`filter`、`Result.map`・`map_err`・`and_then`・`unwrap_or_else`（`FnOnce`）、`Vec.retain`、`[]T.sort_by`・`sort_by_key`・`sort_by_cached_key`（`FnMut`。`Vec[T]` でも使える。`sort_by_cached_key` は安定で、キーを各要素について1回だけ作る）。比較をつなぐには `Ordering.then(o)`・`then_with(f)`（自分が `Equal` のときだけ後ろの比較を使う）。

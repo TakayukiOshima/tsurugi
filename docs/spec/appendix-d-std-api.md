@@ -1031,7 +1031,7 @@ pub trait Iterator
 - `fn take(self, n: usize) -> Take[Self]`
 - `fn skip(self, n: usize) -> Skip[Self]`
 - `fn step_by(self, step: usize) -> StepBy[Self]`
-- `fn zip[U: Iterator](self, other: U) -> Zip[Self, U]`
+- `fn zip[U: IntoIterator](self, other: U) -> Zip[Self, U.IntoIter]` — other は反復できるもの（`IntoIterator`）。反復子のほか `&v`・`&a`・`Vec` を渡せる
 - `fn to_vec(mut self) -> Vec[Self.Item]`
 - `fn map[B, F: FnMut(Self.Item) -> B](self, f: F) -> Map[Self, F]` — 各要素に f を適用する反復子
 - `fn filter[P: FnMut(&Self.Item) -> bool](self, p: P) -> Filter[Self, P]` — p が true を返す要素だけを返す反復子
@@ -7133,6 +7133,18 @@ f(0), f(1), …, f(N-1) を要素とする配列。N は結果の型から決ま
 - `type Item = T`
 - `type IntoIter = IntoIter[T, N]`
 - `fn into_iter(self) -> IntoIter[T, N]`
+
+**`impl['a, T, comptime N: usize] std.iter.IntoIterator for &'a [N]T`**
+
+- `type Item = &'a T`
+- `type IntoIter = std.slice.Iter['a, T]`
+- `fn into_iter(self) -> std.slice.Iter['a, T]`
+
+**`impl['a, T, comptime N: usize] std.iter.IntoIterator for &'a mut [N]T`**
+
+- `type Item = &'a mut T`
+- `type IntoIter = std.slice.IterMut['a, T]`
+- `fn into_iter(self) -> std.slice.IterMut['a, T]`
 
 ```tsurugi
 pub struct IntoIter[T, comptime N: usize]

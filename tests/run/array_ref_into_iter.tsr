@@ -1,0 +1,30 @@
+// §13.7 条項 3a：&[N]T・&mut [N]T の IntoIterator はトレイトの実装（for 文以外でも使える）。
+// zip は IntoIterator を取る（3 バックエンドで同じ）
+fn sum_all['a, I: IntoIterator[Item = &'a i32]](it: I) -> i32 {
+    let mut s = 0
+    for x in it { s += *x }
+    s
+}
+
+fn bump['a, I: IntoIterator[Item = &'a mut i32]](it: I) {
+    for x in it { *x += 100 }
+}
+
+fn main() {
+    let grid = [[1, 2], [3, 4]]
+    let flat: Vec[i32] = grid.iter().flatten().copied().collect()
+    println("{:?} {}", flat, grid.iter().map(|r| sum_all(r)).max().unwrap())
+    let mut a = [1, 2, 3]
+    println("{}", sum_all(&a))
+    bump(&mut a)
+    println("{:?} {:?}", a, (&a).into_iter().rev().collect[Vec[_]]())
+    let mut g = [[1, 2], [3, 4]]
+    for row in g.iter_mut() { for v in row { *v *= 10 } }
+    println("{:?}", g)
+    let names = ["x", "y", "z"]
+    let v = Vec.from_slice(&[7, 8, 9])
+    let pairs: Vec[(&&str, &i32)] = names.iter().zip(&v).collect()
+    println("{:?}", pairs)
+    let owned: Vec[(i32, String)] = [1, 2].into_iter().zip(Vec.from_slice(&[String.from("p"), String.from("q")])).collect()
+    println("{:?} {}", owned, [5, 6].iter().zip(&a).map(|(p, q)| p * q).sum[i32]())
+}
