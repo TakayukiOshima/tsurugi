@@ -1,0 +1,5 @@
+// expect: error E2066
+// §8.10.3 条項 5b：上位トレイトに Sized を持つトレイトは dyn にできない
+trait Big: Sized { fn f(&self) -> i32 }
+fn g(_x: &dyn Big) {}
+fn main() {}

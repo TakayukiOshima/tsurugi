@@ -1,0 +1,53 @@
+// §4.14 条項 3・4、§8.10.3 条項 5a：Sized の組込みの実装、?Sized、where Self: Sized のメソッドを持つトレイトの dyn。
+// dyn では vtable のメソッドだけを呼び、具体的な型では where Self: Sized のメソッドも呼ぶ（3 バックエンドで同じ）
+use std.fmt.Display
+
+trait Shape {
+    fn area(&self) -> f64
+    fn name(&self) -> String { String.from("shape") }
+    // 本体がなくても、Self: Sized を求めるので dyn から除く
+    fn scaled(&self, k: f64) -> Self where Self: Sized
+    fn boxed(self) -> Box[Self] where Self: Sized { Box.new(self) }
+}
+
+@derive(Clone, Debug)
+struct Square { side: f64 }
+impl Shape for Square {
+    fn area(&self) -> f64 { self.side * self.side }
+    fn name(&self) -> String { String.from("square") }
+    fn scaled(&self, k: f64) -> Square { Square { side: self.side * k } }
+}
+
+struct Dot {}
+impl Shape for Dot {
+    fn area(&self) -> f64 { 0.0 }
+    fn scaled(&self, _k: f64) -> Dot { Dot {} }
+}
+
+fn size_of_sized[T: Sized](_x: &T) -> usize { std.mem.size_of[T]() }
+
+fn show[T: ?Sized + Display](x: &T) -> String { format("<{}>", x) }
+
+struct Holder[T: ?Sized] { inner: Box[T] }
+
+fn total(shapes: &[]Box[dyn Shape]) -> f64 {
+    let mut t = 0.0
+    for s in shapes { t += s.area() }
+    t
+}
+
+fn main() {
+    let sq = Square { side: 2.0 }
+    let big = sq.scaled(3.0)
+    println("{} {} {:?}", big.area(), big.name(), sq.clone().boxed())
+    let mut shapes: Vec[Box[dyn Shape]] = Vec.new()
+    shapes.push(Box.new(sq))
+    shapes.push(Box.new(Dot {}))
+    println("{} {} {}", total(&shapes), shapes[0].name(), shapes[1].name())
+    println("{} {} {}", size_of_sized(&1u16), size_of_sized(&(1u8, 2u64)), size_of_sized(&"ab"))
+    println("{} {} {}", show("text"), show(&42), show(&String.from("s")))
+    let h: Holder[str] = Holder { inner: Box.from("held") }
+    let nums: Box[[]i32] = Box.new([1, 2, 3])
+    let n: Holder[[]i32] = Holder { inner: nums }
+    println("{} {}", &*h.inner, n.inner.len())
+}

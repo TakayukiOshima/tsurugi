@@ -1,4 +1,10 @@
 //! マーカートレイト
+/// 大きさがコンパイル時に決まる型（§4.14）。`str`・`[]T`・`dyn Trait`（とそれをただ1つのフィールドとする構造体）以外のすべての型が
+/// 組込みで実装し、利用者は実装できない（E2102）。トレイトのメソッドの `where Self: Sized` は、そのメソッドを
+/// dyn から除く（§8.10.3）。型引数の `?Sized` は書けるが、境界を加えない（§8.2）
+@lang("Sized")
+pub trait Sized {}
+
 @lang("Copy")
 pub trait Copy: std.clone.Clone {}
 

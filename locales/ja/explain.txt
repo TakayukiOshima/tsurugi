@@ -8,6 +8,11 @@ Tsurugi では `a < b < c` は書けません（C のように `(a < b) < c` と
 正しい例:
     if 0 < x && x < 10 { ... }
 
+## E0018
+`?` で緩められる境界は `Sized` だけです。`T: ?Sized` は境界を加えません（型引数はもともと `str` などの大きさの決まらない型でも
+置き換えられます）。ほかの `?Trait` は意味を持ちません（§8.2）。
+    fn show[T: ?Sized + Display](x: &T) { ... }
+
 ## E1001
 `use` で指定したパスが見つかりません。モジュールはファイルの配置で決まります（src/net/http.tsr は `パッケージ名.net.http`）。
 標準ライブラリは `std.` から始めます。綴りを確認してください。
@@ -51,6 +56,18 @@ Tsurugi では `a < b < c` は書けません（C のように `(a < b) < c` と
     fn g() -> Result[i32, std.error.Error] { let x = f()?; Ok(x) }
 正しい：
     impl std.fmt.Display for MyErr { fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("my error") } }
+
+## E2101
+2つのトレイトに、受け手に同じ `self` の形で当たる同じ名前のメソッドがあり、どちらを呼ぶか決まりません（§5.7.2）。
+トレイトを通して呼ぶと選べます。
+誤り：
+    x.size()          // Area と Volume の両方に size(&self) がある
+正しい：
+    Area.size(&x)
+
+## E2102
+`Sized` は、大きさがコンパイル時に決まる型（`str`・`[]T`・`dyn Trait` とそれをただ1つのフィールドとする構造体以外のすべて）にコンパイラが
+実装するもので、手で実装できません（§4.14）。
 
 ## E3001
 ムーブ済みの値を使いました。`Copy` でない型（String、Vec など）は、代入や引数渡しで所有権が移り、

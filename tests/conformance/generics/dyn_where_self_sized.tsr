@@ -1,0 +1,6 @@
+// expect: error E2100
+// §8.10.3 条項 5a：where Self: Sized のメソッドは dyn から除かれ、呼べない（トレイト自体は dyn にできる）
+trait Tr { fn get(&self) -> i32; fn dup(&self) -> Self where Self: Sized }
+struct A {}
+impl Tr for A { fn get(&self) -> i32 { 1 } fn dup(&self) -> A { A {} } }
+fn main() { let b: Box[dyn Tr] = Box.new(A {}); let _ = b.get(); let _ = b.dup(); }

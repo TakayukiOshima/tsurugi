@@ -28,6 +28,7 @@
 | §4.12 | 暗黙の型変換の禁止 | conformance/types/no_implicit_conversion、ui/type_mismatch |
 | §4.13 | 型の決まっていない数値リテラルへのメソッド呼出し（既定型で探す） | conformance/types/literal_method_default |
 | §4.13 | 型推論・型注釈の要求 | conformance/types/inference、annotations_needed |
+| §4.14 条項 4 | Sized の組込みの実装（具体的な型・型引数・str と dyn は実装しない）、手での実装（E2102）、T: Sized を str で呼ぶ（E2020）、where Self: Sized のメソッドを持つトレイトの dyn と、具体的な型での呼出し（3 バックエンド） | run/sized_trait、types/sized_impl_by_hand、types/sized_bound_str、generics/sized_maybe_ok |
 | §4.15 | null の不在 | conformance/types/no_null |
 | §3.4a | 共用体（配置、ビット列の読み替え、ジェネリクス、ManuallyDrop のフィールド、導出、局所の共用体、文脈依存の語） | run/union, conformance/items/union_ok, conformance/items/union_ident_ok, conformance/items/union_read_unsafe, conformance/items/union_lit_fields, conformance/items/union_pattern, conformance/items/union_field_drop, conformance/items/union_borrow_overlap, conformance/items/union_derive_debug, ui/union_errors |
 | §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion、conformance/modules/i32（組込みの型名と同じ名前のパッケージ） |
@@ -142,6 +143,7 @@
 | §8.10.3 | 関連型の値を書く dyn（`Box[dyn Iterator[Item = T]]`・`&mut dyn Iterator`・`+ Send`・自作トレイトと上位トレイト・上位トレイトへの変換・既定の総称メソッドを dyn から呼ぶ、書き忘れ・値の不一致・知らない名前・dyn から呼べないメソッド・ジェネリックな関連型） | run/dyn_assoc_iterator、run/dyn_assoc_trait、generics/dyn_assoc_ok、generics/dyn_assoc_missing、generics/dyn_assoc_mismatch、generics/dyn_assoc_unknown、generics/dyn_method_unavailable、generics/dyn_not_object_safe_gat |
 | §8.10.2 | `Rc[T]`・`Arc[T]`・`Weak[T]` から `dyn Trait` への型強制・上位トレイトへの変換、`Rc[dyn Fn]`・`Arc[dyn Fn]` の呼出し、中身の drop と領域の解放 | run/rc_dyn、run/rc_dyn_fn、generics/rc_dyn_ok、generics/rc_dyn_fnmut_call、generics/rc_dyn_not_implemented、generics/arc_dyn_not_send、generics/rc_dyn_lifetime_escape |
 | §8.10.1 条項 2a | dyn A + B：両方のメソッド・順序によらない同じ型・drop・Send/Share/関連型の値との組合せ・ジェネリックな引数・dyn A への変換（3 バックエンド）、重複（E2019）、Fn 系との組合せ（E2019）、オブジェクト安全でない主トレイト（E2066）、関連型の値の書き忘れ（E2099）、片方だけ実装する型（E2020） | run/dyn_multi_trait、generics/dyn_multi_trait_ok、generics/dyn_multiple_traits、types/dyn_multi_fn_trait、types/dyn_multi_not_object_safe、types/dyn_multi_missing_assoc、types/dyn_multi_not_implemented |
+| §8.10.3 条項 5a・5b | where Self: Sized のメソッドを dyn から呼ぶ（E2100）、trait T: Sized を dyn にする（E2066）、?Clone（E0018） | generics/dyn_where_self_sized、generics/dyn_sized_supertrait、syntax/maybe_bound_not_sized |
 | §8.11 | トレイトの境界の充足、関連型の束縛からの推論 | conformance/generics/trait_bound_missing、generics/iterator_into_iterator、types/deref_pending_int、run/infer_range_item、generics/collect_needs_type、run/iter_adapters、generics/int_range_into_iter |
 | §8.11 条項 3a | 受け手の型に推論変数が残るメソッド呼出し（collect[Vec[_]]() の後の join・concat・sort。3 バックエンド） | run/method_receiver_pending_infer、generics/method_receiver_pending_infer_ok |
 | §8.1 条項 3a | 式の中の明示の値引数に囲む定義の値引数とその式（関数・メソッド・impl、長さの式、bool・char、型引数との組合せ、std のメソッド）、値引数の型の違い・コンパイル時に決まらない式・長さの不一致 | run/comptime_explicit_param_args、generics/comptime_param_explicit_ok、generics/comptime_param_explicit_kind、generics/comptime_param_explicit_runtime、generics/comptime_param_explicit_len |

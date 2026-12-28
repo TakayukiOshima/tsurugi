@@ -650,10 +650,23 @@ impl<'a> Parser<'a> {
         while self.eat(K::Plus) {
             v.push(self.bound()?);
         }
+        // `?Sized`（§8.2）は境界を加えないので取り除く（型引数はもともと大きさの決まらない型でも置き換えられる）
+        v.retain(|p| !(p.segments.len() == 1 && p.segments[0].ident.name == "?Sized"));
         Ok(v)
     }
 
     fn bound(&mut self) -> PResult<Path> {
+        // 緩める境界 `?Sized`。`?` の後に書けるのは Sized だけ（E0018）
+        if self.at(K::Question) {
+            let q = self.bump().span;
+            let p = self.path_ty()?;
+            let last = p.segments.last().map(|s| s.ident.name.clone()).unwrap_or_default();
+            if last != "Sized" || p.segments.last().map_or(false, |s| s.args.is_some()) {
+                self.errors.push(Diagnostic::error("E0018", "syntax-maybe-bound").arg("name", &last).span(q.to(p.span)));
+            }
+            let ident = Ident { name: "?Sized".to_string(), span: q.to(p.span) };
+            return Ok(Path { segments: vec![PathSegment { ident, args: None }], span: q.to(p.span) });
+        }
         // 高階トレイト境界 `for['a] Fn(&'a T) -> &'a U`（§8.12.1）
         let binder = self.for_binder()?;
         if !binder.is_empty() {
