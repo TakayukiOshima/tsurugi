@@ -1,0 +1,12 @@
+// expect: ok
+// §8.10：dyn A + B は書いた順によらず同じ型で、両方のメソッドを呼べ、Send・Share・関連型の値と組み合わせられ、dyn A へ変換できる
+use std.fmt.{Display, Debug}
+fn same(x: &dyn Display + Debug) -> &dyn Debug + Display { x }
+fn only(x: &dyn Display + Debug) -> &dyn Display { x }
+fn take(it: Box[dyn Iterator[Item = u8] + Debug + Send]) -> u32 { let mut n = 0u32; for b in it { n += b as u32 }; n }
+fn main() {
+    let five = 5
+    let v = same(&five)
+    println("{} {:?} {}", v, v, only(v))
+    println("{}", take(Box.new(1u8..4)))
+}

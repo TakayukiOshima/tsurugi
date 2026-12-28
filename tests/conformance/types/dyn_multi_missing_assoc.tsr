@@ -1,0 +1,5 @@
+// expect: error E2099
+// §8.10.3：dyn A + B でも、どの主トレイトの関連型の値もすべて書かなければならない
+use std.fmt.Debug
+fn f(_x: &dyn Iterator + Debug) {}
+fn main() {}

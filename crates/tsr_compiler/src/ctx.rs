@@ -503,6 +503,10 @@ pub struct Tcx {
     pub unsafe_sites: RefCell<Vec<(DefId, Span)>>,
     /// dyn 型に使ったトレイト（シグネチャの収集が終わってからオブジェクト安全性を検査する）
     pub dyn_checks: RefCell<Vec<(DefId, Span)>>,
+    /// 名前解決の前に集めた `dyn A + B` の境界と、それを書いたモジュール
+    pub dyn_pending: Vec<(DefId, Vec<ast::Path>)>,
+    /// `dyn A + B` の合成トレイト：主トレイトの並び（DefId の昇順）→ (合成トレイト, その包括実装)（§8.10）
+    pub dyn_synth: HashMap<Vec<DefId>, (DefId, DefId)>,
     pub sigs_done: std::cell::Cell<bool>,
     pub test_fns: Vec<DefId>,
     pub empty_generics: Generics,
@@ -554,6 +558,8 @@ impl Tcx {
             comptime_blocks: RefCell::new(HashMap::new()),
             unsafe_sites: RefCell::new(vec![]),
             dyn_checks: RefCell::new(vec![]),
+            dyn_pending: vec![],
+            dyn_synth: HashMap::new(),
             sigs_done: std::cell::Cell::new(false),
             test_fns: vec![],
             empty_generics: Generics::default(),
