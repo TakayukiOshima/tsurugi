@@ -1,0 +1,6 @@
+// expect: error E3002
+// §13.3 条項 11：v を借りている間に、後の引数の v.pop() で可変に借りる
+fn main() {
+    let mut v = Vec.from_slice(&[1, 2, 3])
+    println("{:?} {}", v, v.pop().unwrap())
+}
