@@ -178,6 +178,15 @@ pub trait Read {
         }
         Ok(())
     }
+
+    /// 1 バイトずつの反復子（要素は `Result[u8, Error]`）。BufReader で包むと速い
+    fn bytes(self) -> Bytes[Self] { Bytes { inner: self } }
+    /// 最大 limit バイトだけ読む読み手
+    fn take(self, limit: u64) -> Take[Self] { Take { inner: self, limit: limit } }
+    /// self を終わりまで読んだら next を読む読み手
+    fn chain[R: Read](self, next: R) -> Chain[Self, R] { Chain { first: self, second: next, done_first: false } }
+    /// 所有権を渡さずにアダプタで包むための可変参照
+    fn by_ref(&mut self) -> &mut Self { self }
 }
 
 /// 書込み先。`write` は buf の先頭から書いて、書いたバイト数を返す
@@ -200,6 +209,9 @@ pub trait Write {
 
     /// 文字列を UTF-8 のバイト列として書く
     fn write_str(&mut self, s: &str) -> Result[(), Error] { self.write_all(s.as_bytes()) }
+
+    /// 所有権を渡さずにアダプタで包むための可変参照
+    fn by_ref(&mut self) -> &mut Self { self }
 }
 
 /// バイト列のスライスから読む（読んだ分だけスライスを前に進める）
@@ -249,6 +261,9 @@ fn raw_read(buf: &mut []u8, line: bool) -> Result[usize, Error] {
 }
 
 impl Stdin {
+    /// 先読みのバッファを直接見る読み手（`BufRead`）。読み残した分はランタイムのバッファに残るので、
+    /// 手放した後の `read_line` などがそこから続けて読む
+    pub fn lock(&self) -> StdinLock { StdinLock { buf: Vec.repeat_value(0u8, DEFAULT_BUF_SIZE), filled: 0 } }
     /// 1 行（改行を含む）を読んで out の後ろに足し、読んだバイト数を返す。終わりに達していれば 0。
     /// 正しい UTF-8 でなければ InvalidData（その行は読み捨て、out は変えない）
     pub fn read_line(&self, out: &mut String) -> Result[usize, Error] {
@@ -349,6 +364,29 @@ pub fn stderr() -> Stderr { Stderr }
 fn raw_write(fd: i32, buf: &[]u8) {
     // SAFETY: buf は buf.len() バイトの読込み可能な領域
     unsafe { std.sys.tsr_write(fd, buf.as_ptr(), buf.len()) }
+}
+
+impl Stdout {
+    /// 書き手（`Stdout` と同じく、ためずにすぐ書く）
+    pub fn lock(&self) -> StdoutLock { StdoutLock }
+}
+
+impl Stderr {
+    /// 書き手（`Stderr` と同じく、ためずにすぐ書く）
+    pub fn lock(&self) -> StderrLock { StderrLock }
+}
+
+/// `Stdout.lock()` の書き手
+pub struct StdoutLock
+/// `Stderr.lock()` の書き手
+pub struct StderrLock
+
+impl Write for StdoutLock {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error] { Stdout.write(&mut Stdout, buf) }
+}
+
+impl Write for StderrLock {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error] { Stderr.write(&mut Stderr, buf) }
 }
 
 impl Write for Stdout {
@@ -603,7 +641,7 @@ impl[W: Write] Drop for BufWriter[W] {
     }
 }
 
-// ---- シーク（§13.9.1 条項 13） ----
+// ---- シーク（§13.9.4 条項 7） ----
 
 /// シークの基準：先頭から・終わりから・今の位置から
 @derive(Debug, Clone, Copy, Eq)
@@ -676,6 +714,294 @@ impl[W: Write + Seek] Seek for BufWriter[W] {
     fn seek(&mut self, pos: SeekFrom) -> Result[u64, Error] {
         self.flush_buf()?
         self.get_mut().seek(pos)
+    }
+}
+
+// ---- 標準入力の BufRead（§13.9.1 条項 14） ----
+
+/// `Stdin.lock()` の読み手。`fill_buf` はランタイムの先読みを読み進めずに写し、`consume` で読み進める
+pub struct StdinLock {
+    buf: Vec[u8]
+    filled: usize
+}
+
+impl Read for StdinLock {
+    fn read(&mut self, out: &mut []u8) -> Result[usize, Error] {
+        if out.len() == 0 { return Ok(0) }
+        raw_read(out, false)
+    }
+}
+
+impl BufRead for StdinLock {
+    fn fill_buf(&mut self) -> Result[&[]u8, Error] {
+        // 毎回写し直す（ほかの読み手が読み進めていても食い違わない）
+        // SAFETY: buf は buf.len() バイトの書込み可能な領域で、ランタイムはそれ以上書かない
+        let n = unsafe { std.sys.tsr_stdin_peek(self.buf.as_mut_ptr(), self.buf.len()) }
+        if n < 0 { return Err(Error.new(ErrorKind.Other, "failed to read from standard input")) }
+        self.filled = n as usize
+        Ok(&self.buf[..self.filled])
+    }
+    fn consume(&mut self, n: usize) {
+        let k = if n < self.filled { n } else { self.filled }
+        self.filled -= k
+        // SAFETY: 引数だけを使う
+        unsafe { std.sys.tsr_stdin_consume(k) }
+    }
+}
+
+// ---- 読み手のアダプタ（§13.9.1 条項 14） ----
+
+/// `Read.bytes` の反復子
+pub struct Bytes[R] {
+    inner: R
+}
+
+impl[R: Read] Iterator for Bytes[R] {
+    type Item = Result[u8, Error]
+    fn next(&mut self) -> Option[Result[u8, Error]] {
+        let mut b = [0u8; 1]
+        match self.inner.read(&mut b) {
+            Ok(0) => None,
+            Ok(_) => Some(Ok(b[0])),
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+/// `Read.take` の読み手：最大 limit バイトで終わる
+pub struct Take[R] {
+    inner: R
+    limit: u64
+}
+
+impl[R] Take[R] {
+    /// 残りの上限
+    pub fn limit(&self) -> u64 { self.limit }
+    pub fn set_limit(&mut self, limit: u64) { self.limit = limit }
+    pub fn get_ref(&self) -> &R { &self.inner }
+    pub fn get_mut(&mut self) -> &mut R { &mut self.inner }
+    pub fn into_inner(self) -> R { self.inner }
+}
+
+impl[R: Read] Read for Take[R] {
+    fn read(&mut self, buf: &mut []u8) -> Result[usize, Error] {
+        if self.limit == 0 { return Ok(0) }
+        let max = if (buf.len() as u64) < self.limit { buf.len() } else { self.limit as usize }
+        let n = self.inner.read(&mut buf[..max])?
+        self.limit -= n as u64
+        Ok(n)
+    }
+}
+
+impl[R: BufRead] BufRead for Take[R] {
+    fn fill_buf(&mut self) -> Result[&[]u8, Error] {
+        if self.limit == 0 { return Ok("".as_bytes()) }
+        let limit = self.limit
+        let b = self.inner.fill_buf()?
+        let n = if (b.len() as u64) < limit { b.len() } else { limit as usize }
+        Ok(&b[..n])
+    }
+    fn consume(&mut self, n: usize) {
+        let k = if (n as u64) < self.limit { n } else { self.limit as usize }
+        self.limit -= k as u64
+        self.inner.consume(k)
+    }
+}
+
+/// `Read.chain` の読み手：1 つ目を終わりまで読んだら 2 つ目を読む
+pub struct Chain[A, B] {
+    first: A
+    second: B
+    done_first: bool
+}
+
+impl[A, B] Chain[A, B] {
+    pub fn get_ref(&self) -> (&A, &B) { (&self.first, &self.second) }
+    pub fn into_inner(self) -> (A, B) { (self.first, self.second) }
+}
+
+impl[A: Read, B: Read] Read for Chain[A, B] {
+    fn read(&mut self, buf: &mut []u8) -> Result[usize, Error] {
+        if !self.done_first {
+            let n = self.first.read(buf)?
+            if n > 0 || buf.len() == 0 { return Ok(n) }
+            self.done_first = true
+        }
+        self.second.read(buf)
+    }
+}
+
+impl[A: BufRead, B: BufRead] BufRead for Chain[A, B] {
+    fn fill_buf(&mut self) -> Result[&[]u8, Error] {
+        if !self.done_first {
+            let empty = self.first.fill_buf()?.is_empty()
+            if !empty { return self.first.fill_buf() }
+            self.done_first = true
+        }
+        self.second.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        if !self.done_first { self.first.consume(n) } else { self.second.consume(n) }
+    }
+}
+
+// ---- Cursor（§13.9.1 条項 15） ----
+
+/// メモリ上のバッファ（`Vec[u8]`・`&[]u8`・`&mut []u8`・`[N]u8` など）を、位置を持つ読み手・書き手にする
+@derive(Debug, Clone, Eq)
+pub struct Cursor[T] {
+    inner: T
+    pos: u64
+}
+
+impl[T] Cursor[T] {
+    /// 位置 0 で包む
+    pub fn new(inner: T) -> Cursor[T] { Cursor { inner: inner, pos: 0 } }
+    pub fn into_inner(self) -> T { self.inner }
+    pub fn get_ref(&self) -> &T { &self.inner }
+    /// 中のバッファへの可変参照（位置は変わらない）
+    pub fn get_mut(&mut self) -> &mut T { &mut self.inner }
+    /// 次に読み書きする位置
+    pub fn position(&self) -> u64 { self.pos }
+    pub fn set_position(&mut self, pos: u64) { self.pos = pos }
+}
+
+impl[T: AsRef[[]u8]] Cursor[T] {
+    /// 位置から後ろのまだ読んでいない部分（位置が終わりより先なら空）
+    pub fn remaining_slice(&self) -> &[]u8 {
+        let s = self.inner.as_ref()
+        let start = if self.pos < s.len() as u64 { self.pos as usize } else { s.len() }
+        &s[start..]
+    }
+    /// 読み終えたか
+    pub fn is_empty(&self) -> bool { self.remaining_slice().is_empty() }
+}
+
+impl[T: AsRef[[]u8]] Read for Cursor[T] {
+    fn read(&mut self, buf: &mut []u8) -> Result[usize, Error] {
+        let n = {
+            let rest = self.remaining_slice()
+            let n = if buf.len() < rest.len() { buf.len() } else { rest.len() }
+            buf[..n].copy_from_slice(&rest[..n])
+            n
+        }
+        self.pos += n as u64
+        Ok(n)
+    }
+}
+
+impl[T: AsRef[[]u8]] BufRead for Cursor[T] {
+    fn fill_buf(&mut self) -> Result[&[]u8, Error] { Ok(self.remaining_slice()) }
+    fn consume(&mut self, n: usize) { self.pos += n as u64 }
+}
+
+impl[T: AsRef[[]u8]] Seek for Cursor[T] {
+    fn seek(&mut self, pos: SeekFrom) -> Result[u64, Error] {
+        let p = match pos {
+            SeekFrom.Start(n) => n,
+            SeekFrom.End(d) => seek_offset(self.inner.as_ref().len() as u64, d)?,
+            SeekFrom.Current(d) => seek_offset(self.pos, d)?,
+        }
+        self.pos = p
+        Ok(p)
+    }
+}
+
+/// 位置 pos から vec に書く（終わりより先なら間を 0 で埋め、はみ出す分は伸ばす）
+fn cursor_vec_write(vec: &mut Vec[u8], pos: &mut u64, buf: &[]u8) -> Result[usize, Error] {
+    if *pos > (usize.MAX as u64) { return Err(Error.new(ErrorKind.InvalidInput, "cursor position exceeds maximum possible vector length")) }
+    let p = *pos as usize
+    if vec.len() < p { vec.resize(p, 0u8) }
+    let overlap = if vec.len() - p < buf.len() { vec.len() - p } else { buf.len() }
+    vec.as_mut_slice()[p..p + overlap].copy_from_slice(&buf[..overlap])
+    vec.extend_from_slice(&buf[overlap..])
+    *pos += buf.len() as u64
+    Ok(buf.len())
+}
+
+/// 位置 pos から固定長のスライスに書く（入りきらない分は書かない。満杯なら 0 を返し、write_all は WriteZero）
+fn cursor_slice_write(s: &mut []u8, pos: &mut u64, buf: &[]u8) -> Result[usize, Error] {
+    let start = if *pos < s.len() as u64 { *pos as usize } else { s.len() }
+    let n = if s.len() - start < buf.len() { s.len() - start } else { buf.len() }
+    s[start..start + n].copy_from_slice(&buf[..n])
+    *pos += n as u64
+    Ok(n)
+}
+
+impl Write for Cursor[Vec[u8]] {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error] { cursor_vec_write(&mut self.inner, &mut self.pos, buf) }
+}
+
+impl['a] Write for Cursor[&'a mut Vec[u8]] {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error] { cursor_vec_write(self.inner, &mut self.pos, buf) }
+}
+
+impl['a] Write for Cursor[&'a mut []u8] {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error] { cursor_slice_write(self.inner, &mut self.pos, buf) }
+}
+
+impl[comptime N: usize] Write for Cursor[[N]u8] {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error] { cursor_slice_write(&mut self.inner, &mut self.pos, buf) }
+}
+
+// ---- copy・sink・empty・repeat（§13.9.1 条項 16） ----
+
+/// r を終わりまで読んで w に書き、写したバイト数を返す（8 KiB ずつ）
+pub fn copy[R: Read, W: Write](r: &mut R, w: &mut W) -> Result[u64, Error] {
+    let mut buf = Vec.repeat_value(0u8, DEFAULT_BUF_SIZE)
+    let mut total = 0u64
+    loop {
+        let n = r.read(buf.as_mut_slice())?
+        if n == 0 { return Ok(total) }
+        w.write_all(&buf[..n])?
+        total += n as u64
+    }
+}
+
+/// 書いたものを捨てる書き手
+@derive(Debug, Clone, Copy, Default)
+pub struct Sink
+
+/// 書いたものを捨てる書き手を返す
+pub fn sink() -> Sink { Sink }
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error] { Ok(buf.len()) }
+}
+
+/// いつも終わりの読み手（書いたものは捨てる）
+@derive(Debug, Clone, Copy, Default)
+pub struct Empty
+
+/// いつも終わりの読み手を返す
+pub fn empty() -> Empty { Empty }
+
+impl Read for Empty {
+    fn read(&mut self, buf: &mut []u8) -> Result[usize, Error] { Ok(0) }
+}
+
+impl BufRead for Empty {
+    fn fill_buf(&mut self) -> Result[&[]u8, Error] { Ok("".as_bytes()) }
+    fn consume(&mut self, n: usize) {}
+}
+
+impl Write for Empty {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error] { Ok(buf.len()) }
+}
+
+/// 同じバイトを限りなく返す読み手（`take` と組み合わせる）
+@derive(Debug, Clone, Copy)
+pub struct Repeat {
+    byte: u8
+}
+
+/// 同じバイトを限りなく返す読み手を返す
+pub fn repeat(byte: u8) -> Repeat { Repeat { byte: byte } }
+
+impl Read for Repeat {
+    fn read(&mut self, buf: &mut []u8) -> Result[usize, Error] {
+        for b in buf.iter_mut() { *b = self.byte }
+        Ok(buf.len())
     }
 }
 

@@ -596,8 +596,14 @@ fn main() {
 10. `BufReader.new(r)`（`with_capacity(n, r)`、既定は 8 KiB）は読み手 `r: Read` の前にバッファを置く。バッファが空で、求める量がバッファ以上なら、バッファを通さず直接読む。`get_ref`・`get_mut`・`into_inner`（残りのデータは捨てる）・`buffer`・`capacity` を持つ。
 11. `BufWriter.new(w)`（`with_capacity(n, w)`）は書き手 `w: Write` の前にバッファを置き、バッファがあふれるとき・`flush`・`into_inner` のときにまとめて書く。バッファ以上の大きさの書込みは直接書く。drop のときも残りを書くが、その誤りは無視される（確かめるには `flush` を呼ぶ）。
 12. `&mut R`（`R: Read`）・`&mut W`（`W: Write`）も読み手・書き手なので、所有権を渡さずに包める（`BufReader.new(&mut file)`）。包んでいる間、包まれた値は使えない（E3016）。
+13. メモリ上の読み手・書き手：`&[]u8` は `Read`・`BufRead`（読んだ分だけ前に進む）、`Vec[u8]` は `Write`（後ろに足す）を実装する。
+14. 読み手のアダプタ（`Read` の既定のメソッド）：`bytes()` は 1 バイトずつの反復子（要素は `Result[u8, Error]`）、`take(n)` は最大 `n` バイトで終わる読み手 `Take`（`limit()`・`set_limit`・`into_inner`。中が `BufRead` なら `Take` も `BufRead`）、`chain(r)` は終わりまで読んだら `r` を読む読み手 `Chain`（両方が `BufRead` なら `BufRead`）。`by_ref()`（`Read`・`Write`）は所有権を渡さずにアダプタで包むための `&mut Self` を返す。
+    - `Stdin.lock()` は `BufRead` を実装する読み手 `StdinLock` を返す。`fill_buf` はランタイムの先読みのバッファを読み進めずに写し、`consume` で読み進める。そのため読み残した分は失われず、`StdinLock` を手放した後の `Stdin.read_line` などが続けて読む。`Stdout.lock()`・`Stderr.lock()` は `Stdout`・`Stderr` と同じく、ためずにすぐ書く書き手を返す。
+15. `Cursor[T]` はメモリ上のバッファを、位置（`position()`・`set_position`）を持つ読み手・書き手にする。`T: AsRef[[]u8]`（`Vec[u8]`・`&[]u8`・`[N]u8`・`String` など）なら `Read`・`BufRead`・`Seek` を実装し、`remaining_slice()`・`is_empty()` で残りを見る。
+    - 書けるのは `Cursor[Vec[u8]]`・`Cursor[&mut Vec[u8]]`（位置に上書きし、はみ出す分は伸ばし、終わりより先なら間を 0 で埋める）と `Cursor[&mut []u8]`・`Cursor[[N]u8]`（入りきる分だけ書き、満杯なら `write` は 0、`write_all` は `WriteZero`）である。
+16. `std.io.copy(r, w)` は `r` を終わりまで読んで `w` に書き、写したバイト数（`u64`）を返す。`sink()` は書いたものを捨てる書き手、`empty()` はいつも終わりの読み手（`BufRead`。書いたものは捨てる）、`repeat(b)` は同じバイトを限りなく返す読み手（`take` と組み合わせる）を返す。
 
-> **[v0.1 実装]** ランタイムの関数 `tsr_stdin_read(buf, len, line)` が先読みのバッファ（64 KiB）を持ち、ロックで守る。MIR インタプリタ（`tsr run --interp`）は処理系自身の標準入力を同じ約束で読む。Kura では、シリアルの入力と、子プロセスに親から渡された入力を読む。
+> **[v0.1 実装]** ランタイムの関数 `tsr_stdin_read(buf, len, line)` が先読みのバッファ（64 KiB）を持ち、ロックで守る。MIR インタプリタ（`tsr run --interp`）は処理系自身の標準入力を同じ約束で読む。Kura では、シリアルの入力と、子プロセスに親から渡された入力を読む。 `StdinLock` はランタイムの関数 `tsr_stdin_peek(buf, len)`（先読みを読み進めずに写す。空なら読み足す）と `tsr_stdin_consume(n)` で先読みのバッファを共有する（MIR インタプリタはホストの標準入力の `fill_buf`・`consume`、Kura はシリアルの先読み・子プロセスに渡された入力で実装する）。
 
 ### 13.9.2 時間の長さと時刻（std.time）
 

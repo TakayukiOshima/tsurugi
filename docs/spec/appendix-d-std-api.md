@@ -674,6 +674,10 @@ pub trait AsRef[T]
 
 - `fn as_ref(&self) -> &[]T`
 
+**`impl[T, comptime N: usize] AsRef[[]T] for [N]T`**
+
+- `fn as_ref(&self) -> &[]T`
+
 **`impl[T] AsRef[[]T] for Vec[T]`**
 
 - `fn as_ref(&self) -> &[]T`
@@ -7784,6 +7788,10 @@ pub trait Read
 - `fn read_to_end(&mut self, out: &mut Vec[u8]) -> Result[usize, Error]` — 終わりまで読んで out の後ろに足し、足したバイト数を返す
 - `fn read_to_string(&mut self, out: &mut String) -> Result[usize, Error]` — 終わりまで読んで out の後ろに足す。正しい UTF-8 でなければ InvalidData（out は変えない）
 - `fn read_exact(&mut self, buf: &mut []u8) -> Result[(), Error]` — buf をちょうど埋めるまで読む。途中で終わりに達したら UnexpectedEof
+- `fn bytes(self) -> Bytes[Self]` — 1 バイトずつの反復子（要素は `Result[u8, Error]`）。BufReader で包むと速い
+- `fn take(self, limit: u64) -> Take[Self]` — 最大 limit バイトだけ読む読み手
+- `fn chain[R: Read](self, next: R) -> Chain[Self, R]` — self を終わりまで読んだら next を読む読み手
+- `fn by_ref(&mut self) -> &mut Self` — 所有権を渡さずにアダプタで包むための可変参照
 
 ```tsurugi
 pub trait Write
@@ -7794,6 +7802,7 @@ pub trait Write
 - `fn flush(&mut self) -> Result[(), Error]` — ためている出力を書き出す（既定では何もしない）
 - `fn write_all(&mut self, buf: &[]u8) -> Result[(), Error]` — buf をすべて書く。書込み先が 1 バイトも受け取らなければ WriteZero
 - `fn write_str(&mut self, s: &str) -> Result[(), Error]` — 文字列を UTF-8 のバイト列として書く
+- `fn by_ref(&mut self) -> &mut Self` — 所有権を渡さずにアダプタで包むための可変参照
 
 **`impl['a] Read for &'a []u8`**
 
@@ -7824,6 +7833,7 @@ pub fn stdin() -> Stdin
 
 **`impl Stdin`**
 
+- `pub fn lock(&self) -> StdinLock` — 先読みのバッファを直接見る読み手（`BufRead`）。読み残した分はランタイムのバッファに残るので、 手放した後の `read_line` などがそこから続けて読む
 - `pub fn read_line(&self, out: &mut String) -> Result[usize, Error]` — 1 行（改行を含む）を読んで out の後ろに足し、読んだバイト数を返す。終わりに達していれば 0。 正しい UTF-8 でなければ InvalidData（その行は読み捨て、out は変えない）
 - `pub fn lines(&self) -> Lines` — 行ごとの反復子。各行から末尾の改行（`\n` と `\r\n`）を除く
 
@@ -7875,6 +7885,32 @@ pub fn stdout() -> Stdout
 pub fn stderr() -> Stderr
 ```
 標準エラー出力を返す
+
+**`impl Stdout`**
+
+- `pub fn lock(&self) -> StdoutLock` — 書き手（`Stdout` と同じく、ためずにすぐ書く）
+
+**`impl Stderr`**
+
+- `pub fn lock(&self) -> StderrLock` — 書き手（`Stderr` と同じく、ためずにすぐ書く）
+
+```tsurugi
+pub struct StdoutLock
+```
+`Stdout.lock()` の書き手
+
+```tsurugi
+pub struct StderrLock
+```
+`Stderr.lock()` の書き手
+
+**`impl Write for StdoutLock`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+
+**`impl Write for StderrLock`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
 
 **`impl Write for Stdout`**
 
@@ -8009,6 +8045,179 @@ pub fn seek_offset(base: u64, delta: i64) -> Result[u64, Error]
 **`impl[W: Write + Seek] Seek for BufWriter[W]`**
 
 - `fn seek(&mut self, pos: SeekFrom) -> Result[u64, Error]`
+
+```tsurugi
+pub struct StdinLock
+```
+`Stdin.lock()` の読み手。`fill_buf` はランタイムの先読みを読み進めずに写し、`consume` で読み進める
+
+**`impl Read for StdinLock`**
+
+- `fn read(&mut self, out: &mut []u8) -> Result[usize, Error]`
+
+**`impl BufRead for StdinLock`**
+
+- `fn fill_buf(&mut self) -> Result[&[]u8, Error]`
+- `fn consume(&mut self, n: usize)`
+
+```tsurugi
+pub struct Bytes[R]
+```
+`Read.bytes` の反復子
+
+**`impl[R: Read] Iterator for Bytes[R]`**
+
+- `type Item = Result[u8, Error]`
+- `fn next(&mut self) -> Option[Result[u8, Error]]`
+
+```tsurugi
+pub struct Take[R]
+```
+`Read.take` の読み手：最大 limit バイトで終わる
+
+**`impl[R] Take[R]`**
+
+- `pub fn limit(&self) -> u64` — 残りの上限
+- `pub fn set_limit(&mut self, limit: u64)`
+- `pub fn get_ref(&self) -> &R`
+- `pub fn get_mut(&mut self) -> &mut R`
+- `pub fn into_inner(self) -> R`
+
+**`impl[R: Read] Read for Take[R]`**
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, Error]`
+
+**`impl[R: BufRead] BufRead for Take[R]`**
+
+- `fn fill_buf(&mut self) -> Result[&[]u8, Error]`
+- `fn consume(&mut self, n: usize)`
+
+```tsurugi
+pub struct Chain[A, B]
+```
+`Read.chain` の読み手：1 つ目を終わりまで読んだら 2 つ目を読む
+
+**`impl[A, B] Chain[A, B]`**
+
+- `pub fn get_ref(&self) -> (&A, &B)`
+- `pub fn into_inner(self) -> (A, B)`
+
+**`impl[A: Read, B: Read] Read for Chain[A, B]`**
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, Error]`
+
+**`impl[A: BufRead, B: BufRead] BufRead for Chain[A, B]`**
+
+- `fn fill_buf(&mut self) -> Result[&[]u8, Error]`
+- `fn consume(&mut self, n: usize)`
+
+```tsurugi
+@derive(Debug, Clone, Eq)
+pub struct Cursor[T]
+```
+メモリ上のバッファ（`Vec[u8]`・`&[]u8`・`&mut []u8`・`[N]u8` など）を、位置を持つ読み手・書き手にする
+
+**`impl[T] Cursor[T]`**
+
+- `pub fn new(inner: T) -> Cursor[T]` — 位置 0 で包む
+- `pub fn into_inner(self) -> T`
+- `pub fn get_ref(&self) -> &T`
+- `pub fn get_mut(&mut self) -> &mut T` — 中のバッファへの可変参照（位置は変わらない）
+- `pub fn position(&self) -> u64` — 次に読み書きする位置
+- `pub fn set_position(&mut self, pos: u64)`
+
+**`impl[T: AsRef[[]u8]] Cursor[T]`**
+
+- `pub fn remaining_slice(&self) -> &[]u8` — 位置から後ろのまだ読んでいない部分（位置が終わりより先なら空）
+- `pub fn is_empty(&self) -> bool` — 読み終えたか
+
+**`impl[T: AsRef[[]u8]] Read for Cursor[T]`**
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, Error]`
+
+**`impl[T: AsRef[[]u8]] BufRead for Cursor[T]`**
+
+- `fn fill_buf(&mut self) -> Result[&[]u8, Error]`
+- `fn consume(&mut self, n: usize)`
+
+**`impl[T: AsRef[[]u8]] Seek for Cursor[T]`**
+
+- `fn seek(&mut self, pos: SeekFrom) -> Result[u64, Error]`
+
+**`impl Write for Cursor[Vec[u8]]`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+
+**`impl['a] Write for Cursor[&'a mut Vec[u8]]`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+
+**`impl['a] Write for Cursor[&'a mut []u8]`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+
+**`impl[comptime N: usize] Write for Cursor[[N]u8]`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+
+```tsurugi
+pub fn copy[R: Read, W: Write](r: &mut R, w: &mut W) -> Result[u64, Error]
+```
+r を終わりまで読んで w に書き、写したバイト数を返す（8 KiB ずつ）
+
+```tsurugi
+@derive(Debug, Clone, Copy, Default)
+pub struct Sink
+```
+書いたものを捨てる書き手
+
+```tsurugi
+pub fn sink() -> Sink
+```
+書いたものを捨てる書き手を返す
+
+**`impl Write for Sink`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Default)
+pub struct Empty
+```
+いつも終わりの読み手（書いたものは捨てる）
+
+```tsurugi
+pub fn empty() -> Empty
+```
+いつも終わりの読み手を返す
+
+**`impl Read for Empty`**
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, Error]`
+
+**`impl BufRead for Empty`**
+
+- `fn fill_buf(&mut self) -> Result[&[]u8, Error]`
+- `fn consume(&mut self, n: usize)`
+
+**`impl Write for Empty`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+
+```tsurugi
+@derive(Debug, Clone, Copy)
+pub struct Repeat
+```
+同じバイトを限りなく返す読み手（`take` と組み合わせる）
+
+```tsurugi
+pub fn repeat(byte: u8) -> Repeat
+```
+同じバイトを限りなく返す読み手を返す
+
+**`impl Read for Repeat`**
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, Error]`
 
 ## `std.math`
 

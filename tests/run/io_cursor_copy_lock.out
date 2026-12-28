@@ -1,0 +1,17 @@
+"hello there!\0\0\0\0\0\0\0\0X" 21
+"line one\n" 9 Ok(22)
+["line two", "rest"]
+Ok(4) Err(WriteZero)
+[97, 98, 99, 100]
+[97, 98, 0] pos 2
+7 Ok("copy me")
+Ok((10000, 10000, 7))
+Ok(0)
+Ok(0) Ok(3)
+[120, 121, 122]
+abc 0
+[48, 49, 50, 51] rest [52, 53, 54, 55, 56, 57]
+via lock
+"first line\n" "second " "half\n"
+["third", "fourth"]
+[exit 0]

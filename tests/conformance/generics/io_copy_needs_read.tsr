@@ -1,0 +1,7 @@
+// expect: error E2020
+// §13.9.1 条項 16：io.copy の読み手は Read を実装していなければならない
+fn main() {
+    let mut src = Vec.from_slice(&[1u8, 2, 3])
+    let mut out = Vec[u8].new()
+    let _ = std.io.copy(&mut src, &mut out)
+}

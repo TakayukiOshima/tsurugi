@@ -1,0 +1,6 @@
+// expect: error E1020
+// §13.9.1 条項 15：Cursor の位置のフィールドは非公開で、position()・set_position() で扱う
+fn main() {
+    let c = std.io.Cursor.new(Vec[u8].new())
+    println("{}", c.pos)
+}

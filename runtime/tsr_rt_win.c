@@ -127,6 +127,38 @@ int64_t tsr_stdin_read(uint8_t *buf, size_t len, int32_t line) {
     return err ? -1 : (int64_t)done;
 }
 
+/* 標準入力の先読みのバッファの中身を、読み進めずに buf に写す（StdinLock の fill_buf、§13.9.1）。
+   空なら OS から読み足す。終わりなら 0、誤りなら -1 */
+int64_t tsr_stdin_peek(uint8_t *buf, size_t len) {
+    AcquireSRWLockExclusive(&g_in_lock);
+    int64_t r = 0;
+    if (g_in_pos == g_in_len) {
+        HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD got = 0;
+        if (h == NULL || h == INVALID_HANDLE_VALUE) got = 0;
+        else if (!ReadFile(h, g_in, (DWORD)sizeof g_in, &got, NULL)) {
+            if (GetLastError() != ERROR_BROKEN_PIPE) r = -1;
+            got = 0;
+        }
+        g_in_pos = 0;
+        g_in_len = got;
+    }
+    if (r == 0) {
+        size_t k = g_in_len - g_in_pos < len ? g_in_len - g_in_pos : len;
+        memcpy(buf, g_in + g_in_pos, k);
+        r = (int64_t)k;
+    }
+    ReleaseSRWLockExclusive(&g_in_lock);
+    return r;
+}
+
+/* 先読みのバッファを n バイト読み進める（StdinLock の consume） */
+void tsr_stdin_consume(size_t n) {
+    AcquireSRWLockExclusive(&g_in_lock);
+    g_in_pos = g_in_len - g_in_pos < n ? g_in_len : g_in_pos + n;
+    ReleaseSRWLockExclusive(&g_in_lock);
+}
+
 /* ---------- 標準出力・パニック・終了 ---------- */
 
 static HANDLE std_handle(int32_t fd) {

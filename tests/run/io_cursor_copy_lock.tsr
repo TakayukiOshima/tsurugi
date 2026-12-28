@@ -1,0 +1,47 @@
+// §13.9.1 条項 14〜16：io.Cursor（Vec・&mut []u8・[N]u8 への書込み、読込み・BufRead・Seek）、io.copy・sink・empty・repeat、
+// Read.bytes・take・chain・by_ref、Stdout.lock、Stdin.lock の BufRead（読み残しは Stdin.read_line が続けて読む）
+use std.io.{Read, Write, BufRead, Seek, SeekFrom, Cursor, ErrorKind}
+fn main() {
+    let mut c = Cursor.new(Vec[u8].new())
+    c.write_all(b"hello world").unwrap()
+    c.seek(SeekFrom.Start(6)).unwrap()
+    c.write_all(b"there!").unwrap()
+    c.set_position(20); c.write_all(b"X").unwrap()
+    println("{:?} {}", String.from_utf8_lossy(c.get_ref().as_slice()), c.position())
+    let mut r = Cursor.new(b"line one\nline two\nrest")
+    let mut s = String.new(); r.read_line(&mut s).unwrap()
+    println("{:?} {} {:?}", s, r.position(), r.stream_len())
+    let ls: Vec[String] = r.lines().map(|l| l.unwrap()).collect()
+    println("{:?}", ls)
+    let mut a = Cursor.new([0u8; 4])
+    println("{:?} {:?}", a.write(b"abcdef"), a.write_all(b"z").map_err(|e| e.kind()))
+    println("{:?}", a.into_inner())
+    let mut buf = [0u8; 3]
+    let mut sl = Cursor.new(&mut buf[..])
+    sl.write_all(b"ab").unwrap()
+    println("{:?} pos {}", buf, 2)
+    let mut out = Vec.new()
+    let n = std.io.copy(&mut Cursor.new(b"copy me".as_slice()), &mut out).unwrap()
+    println("{} {:?}", n, String.from_utf8(out))
+    let mut big = Vec.new()
+    println("{:?}", std.io.copy(&mut std.io.repeat(7u8).take(10000), &mut big).map(|n| (n, big.len(), big[9999])))
+    println("{:?}", std.io.copy(&mut std.io.empty(), &mut std.io.sink()))
+    let mut e = String.new(); println("{:?} {:?}", std.io.empty().read_to_string(&mut e), std.io.sink().write(b"abc"))
+    let bytes: Vec[u8] = b"xyz".as_slice().bytes().map(|b| b.unwrap()).collect()
+    println("{:?}", bytes)
+    let mut ch = b"ab".as_slice().chain(b"cd".as_slice()).take(3)
+    let mut t = String.new(); ch.read_to_string(&mut t).unwrap(); println("{} {}", t, ch.limit())
+    let mut src = b"0123456789".as_slice()
+    let mut first = [0u8; 4]
+    src.by_ref().take(4).read_exact(&mut first).unwrap()
+    println("{:?} rest {:?}", first, src)
+    let mut out2 = std.io.stdout().lock(); out2.write_all(b"via lock\n").unwrap()
+    // stdin lock：最初の行を BufRead で読み、残りを Stdin.read_line で読む
+    let mut lk = std.io.stdin().lock()
+    let mut l1 = String.new(); lk.read_line(&mut l1).unwrap()
+    let mut l2 = Vec.new(); lk.read_until(32u8, &mut l2).unwrap()
+    let mut l3 = String.new(); std.io.stdin().read_line(&mut l3).unwrap()
+    println("{:?} {:?} {:?}", l1, String.from_utf8_lossy(l2.as_slice()), l3)
+    let rest: Vec[String] = std.io.stdin().lock().lines().map(|l| l.unwrap()).collect()
+    println("{:?}", rest)
+}

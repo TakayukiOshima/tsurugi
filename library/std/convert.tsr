@@ -172,6 +172,9 @@ impl AsRef[[]u8] for String {
 impl[T] AsRef[[]T] for []T {
     fn as_ref(&self) -> &[]T { self }
 }
+impl[T, comptime N: usize] AsRef[[]T] for [N]T {
+    fn as_ref(&self) -> &[]T { self.as_slice() }
+}
 impl[T] AsRef[[]T] for Vec[T] {
     fn as_ref(&self) -> &[]T { self.as_slice() }
 }

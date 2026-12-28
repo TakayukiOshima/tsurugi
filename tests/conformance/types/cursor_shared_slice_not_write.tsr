@@ -1,0 +1,8 @@
+// expect: error E2036
+// §13.9.1 条項 15：Cursor が書けるのは Vec[u8]・&mut Vec[u8]・&mut []u8・[N]u8。共有の参照 &[]u8 には書けない（write_all のメソッドが見つからない）
+use std.io.{Write, Cursor}
+fn main() {
+    let data = [1u8, 2, 3]
+    let mut c = Cursor.new(&data[..])
+    c.write_all(b"x").unwrap()
+}
