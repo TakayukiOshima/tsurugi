@@ -1,0 +1,7 @@
+// expect: error E1020
+// §13.5c：DecodeUtf16Error のフィールドは非公開で、unpaired_surrogate() で読む
+fn main() {
+    for r in std.char.decode_utf16([0xD800u16]) {
+        match r { Ok(_) => {}, Err(e) => println("{}", e.code) }
+    }
+}

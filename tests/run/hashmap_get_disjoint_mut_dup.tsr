@@ -1,0 +1,10 @@
+// §13.6：HashMap.get_disjoint_mut に同じ要素を指すキーを 2 つ渡すとパニック（ないキーどうしは重なりとみなさない）
+use std.collections.HashMap
+fn main() {
+    let mut m: HashMap[String, i32] = HashMap.new()
+    m.insert(String.from("k"), 1)
+    let r: [2]Option[&mut i32] = m.get_disjoint_mut(["x", "y"])
+    println("{:?}", r)
+    let _r2: [2]Option[&mut i32] = m.get_disjoint_mut(["k", "k"])
+    println("not reached")
+}

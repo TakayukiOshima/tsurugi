@@ -1,0 +1,49 @@
+// §13.5・§13.5c・§13.6・§13.9：String.drain・replace_range・extend_from_within、str.encode_utf16、String.from_utf16(_lossy)、
+// std.char.decode_utf16・from_u32・from_digit・from_u32_unchecked、char.MAX など、HashMap.get_disjoint_mut、env.var_os
+use std.collections.HashMap
+fn main() {
+    // String.drain
+    let mut s = String.from("héllo wörld")
+    let d: String = s.drain(1..7).collect()
+    println("{} | {}", d, s)
+    let mut t = String.from("abcdef")
+    { let mut dr = t.drain(2..); println("{:?} {:?} {}", dr.next(), dr.next_back(), dr.as_str()) }
+    println("{}", t)
+    let mut u = String.from("0123456789")
+    u.replace_range(..3, "ab")
+    u.replace_range(5..=6, "XYZW")
+    println("{}", u)
+    let mut w = String.from("ab")
+    w.extend_from_within(..)
+    w.extend_from_within(1..2)
+    println("{}", w)
+    // UTF-16
+    let src = "aé𝄞z"
+    let enc: Vec[u16] = src.encode_utf16().collect()
+    println("{:?}", enc)
+    println("{:?}", String.from_utf16(enc.as_slice()))
+    let bad = [0x61u16, 0xD834u16, 0x62u16, 0xDD1Eu16]
+    println("{:?}", String.from_utf16(&bad).is_err())
+    println("{}", String.from_utf16_lossy(&bad))
+    for r in std.char.decode_utf16(bad.iter().copied()) {
+        match r { Ok(c) => print("{} ", c), Err(e) => print("[{} {:x}] ", e, e.unpaired_surrogate()) }
+    }
+    println("")
+    // char
+    println("{:?} {:?} {:?} {:?}", std.char.from_u32(0x41), std.char.from_u32(0xD800), std.char.from_digit(7, 10), std.char.from_digit(11, 16))
+    println("{:?} {:?} {:?}", char.MAX, char.REPLACEMENT_CHARACTER, char.UNICODE_VERSION)
+    println("{}", unsafe { std.char.from_u32_unchecked(0x3042) })
+    // HashMap.get_disjoint_mut
+    let mut m = HashMap.new()
+    m.insert(String.from("a"), 1i32)
+    m.insert(String.from("b"), 2)
+    let r: [3]Option[&mut i32] = m.get_disjoint_mut(["a", "b", "c"])
+    let [x, y, z] = r
+    let xr = x.unwrap()
+    let yr = y.unwrap()
+    std.mem.swap(xr, yr)
+    println("{:?}", z.is_none())
+    println("{} {}", m["a"], m["b"])
+    // env
+    println("{} {:?}", std.env.var_os("PATH").is_some(), std.env.var_os("TSR_PROBE_NONE"))
+}

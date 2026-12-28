@@ -1,0 +1,3 @@
+// expect: error E2001
+// §13.5c：std.char.from_u32 は Option[char] を返す（無効な値は None）。char を直接は得られない
+fn main() { let c: char = std.char.from_u32(65); println("{}", c) }

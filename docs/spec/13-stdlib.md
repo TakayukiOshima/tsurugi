@@ -295,6 +295,28 @@ fn main() {
 }
 ```
 
+### 13.5c 値からの文字・UTF-16・範囲の編集
+
+1. `std.char.from_u32(v)`（`char.from_u32` と同じ）は有効な Unicode スカラー値（0x10FFFF 以下でサロゲート 0xD800〜0xDFFF でない）なら `Some(c)`、そうでなければ `None`。`std.char.from_digit(d, radix)` は radix 進の 1 桁（10 以上は小文字の英字）。`from_u32_unchecked` は確かめない `unsafe fn`。`char.MAX`（U+10FFFF）・`char.REPLACEMENT_CHARACTER`（U+FFFD）・`char.UNICODE_VERSION`（`(15, 0, 0)`、§13.5）を定数に持つ。
+2. `str.encode_utf16()` は UTF-16 の符号単位（`u16`）の反復子で、基本多言語面の外の文字は高・低サロゲートの組になる。`std.char.decode_utf16(iter)`（`iter: IntoIterator[Item = u16]`）は `Result[char, DecodeUtf16Error]` の反復子で、対になっていないサロゲートごとに `Err` を 1 つ返して続ける（`unpaired_surrogate()` でその符号単位を読む）。
+3. `String.from_utf16(v: &[]u16)` は `Result[String, FromUtf16Error]`（対になっていないサロゲートがあれば `Err`）、`from_utf16_lossy` はそれを置き換え文字にする。
+4. `String.drain(r)`（r はバイト位置の範囲、`RangeBounds[usize]`）は範囲を取り除き、その文字の反復子（`DoubleEndedIterator`、`as_str()` で残りを見る）を返す。範囲は反復子を使い切らなくても呼んだ時点で取り除かれる。`replace_range(r, s)` は範囲を `s` で置き換え、`extend_from_within(r)` は範囲の写しを後ろに足す。範囲が長さを超える・端が文字の境界でなければパニック（文字列は変わらない）。
+
+```tsurugi
+fn main() {
+    let u: Vec[u16] = "a𝄞".encode_utf16().collect()
+    assert(u.len() == 3 && String.from_utf16(u.as_slice()).unwrap() == "a𝄞")
+    assert(String.from_utf16_lossy(&[0x61u16, 0xD800u16]) == "a\u{FFFD}")
+    assert(std.char.from_u32(0xD800) == None && std.char.from_digit(11, 16) == Some('b'))
+    let mut s = String.from("héllo")
+    let d: String = s.drain(1..3).collect()
+    s.replace_range(..1, "J")
+    assert(d == "é" && s == "Jllo")
+}
+```
+
+> **[v0.1 実装]** `String.drain` は取り除いた部分を別の `String` に写してから詰める（反復子は `String` を借りない）。
+
 ## 13.6 コレクション
 
 | 型 | 規範的な性質 |
@@ -329,6 +351,7 @@ fn main() {
 2. `From[Vec[T]]`（表は `From[Vec[(K, V)]]`）で `Vec` から作れる。
 3. 所有する値・共有参照について `IntoIterator` を実装し、`for x in c`・`for x in &c` で反復できる（`VecDeque` は `&mut` も）。
 4. 範囲の型 `std.ops.Bound[T]`（`Included(T)`・`Excluded(T)`・`Unbounded`）と、範囲を表すトレイト `std.ops.RangeBounds[T]`（`start_bound`・`end_bound`）は `core` 層に置く。
+5. `HashMap.get_disjoint_mut(ks: [N]&Q)` は N 個のキーの値への可変参照を同時に返す（`[N]Option[&mut V]`、ないキーは `None`）。同じ要素を指すキーが 2 つあればパニック（ないキーどうしは重なりとみなさない）。
 
 > **[v0.1 実装]** `HashMap`・`HashSet` は開番地法（線形探索）で実装し、削除済みの印を含めた負荷率で作り直す。`VecDeque` は `Vec` と同じく生ポインタの領域を使う環状バッファで、満杯になると容量を2倍にし、折り返していた部分を広げた領域の続きへ移す。`make_contiguous` は折り返していれば容量と同じ大きさの領域を新しく確保して移す（O(n)）。`drain` は `split_off` を2回と `append` で実装し、`DequeDrain` は取り除いた要素を持つ `VecDeque` なので元の `VecDeque` を借りない（Rust の `Drain` と異なり、反復中も元の `VecDeque` を使える）。`range_mut` は `as_mut_slices` の2つのスライスを範囲で切り分けて反復する。`BTreeMap`・`BTreeSet` は最小次数 6（節のキーは 5〜11 個）の B 木で、削除は兄弟から借りるか併合して節の下限を保つ（CLRS の方式）。`BinaryHeap` は `Vec[T]` 上の2分ヒープである。`BTreeMap.iter_mut` は各節のキー・値・子の反復子を積んだスタックで、節のフィールドを別々に借りるので unsafe を使わない。`BTreeOccupiedEntry` は探したキーを持ち、値をそのキーで引き直す（O(log n)）。`extract_range` は下限だけを手がかりに「下限を満たす最小のキー」を取り除く操作（子の最大のキーで降りる先を決め、節の下限を保つ）を k 回くり返す（O(k log² n)）。`split_off` も同じ操作で k 以上の要素を取り出して新しい木に挿入する（移す要素の数を m として O(m log² n)。Rust の O(log n) の分割とは異なる）。`BTreeMap.range_mut` は下限まで降りる道の各節の反復子を、飛ばすキーと子の分だけ進めて積む。`Vec.extract_if` は作るときに長さを 0 にしておき（反復子が手放されずに忘れられても要素が二重に drop されない）、調べた位置と取り除いた個数を持って、残す要素をその個数だけ前へ移す。手放すときにまだ調べていない後ろの部分を詰めて長さを戻す。全体で O(n)。`Vec.splice` は範囲の後ろと範囲を `split_off` で切り離し、置き換えの要素を足してから後ろを `append` で戻す（O(n)）。置き換えは呼んだ時点で終わり、`Splice` は取り除いた要素を持つので元の `Vec` を借りない（Rust の `Splice` は手放すときに置き換え、反復中は元の `Vec` を借りる）。`dedup_by`・`retain_mut` は `swap` だけで要素を動かして最後に `truncate` する。スライスの `sort_unstable_by` は内省ソート（3つの中央値を基準値とする Hoare 分割のクイックソートで、大きい方の区間はループ、小さい方は再帰で扱う。再帰の深さが 2⌊log₂ n⌋+2 を超えた区間はヒープソートに切り替え、長さ 16 以下の区間は挿入ソート）で、要素を `swap` だけで動かす。`rotate_left`・`rotate_right` は3回の反転で実装する。`select_nth_unstable_by` は内省ソートと同じ分割で k を含む側だけを続けて調べるクイックセレクトで、分割の回数が 2⌊log₂ n⌋+2 を超えたらヒープソートに切り替える。配列の `from_fn` は `std.intrinsics.uninit` で作った配列に要素を先頭から書く（パニックは巻き戻さずに中断するので、書いていない要素を drop しない）。`map`・`zip`・`into_vec` は要素を `ptr_read` で移して元の配列を `forget` する。配列を値で反復する `IntoIterator` の `std.array.IntoIter[T, N]` は配列を `ManuallyDrop[[N]T]` に包んで持ち、まだ返していない添字の範囲だけを `ptr_read` で移し、手放すときに `drop_in_place` で drop する（ヒープを使わない）。その drop は要素を drop するだけなので、`Vec` などと同じく、要素の型が参照の先を読まなければ借用の生存期間を延ばさない（§7.4）。`chunks_mut` などスライスの可変版の反復子はすべて、残りの部分を `Option[&mut []T]` で持ち、`split_at_mut` で切り分けるので unsafe を使わない。`Vec.drain` も作るときに長さを範囲の先頭にしておき、手放すときに使い残しを drop して後ろの要素を詰め、長さを戻す（O(n)）。`VecDeque.extract_if` も同じ方式で、論理位置を物理位置に直して1要素ずつ移す（全体で O(n)）。`BTreeMap.extract_if`・`BTreeSet.extract_if` は作るときに表全体を反復子へ移し、`pop_first` で昇順に1つずつ調べて、残す要素は表へ挿入し直す。反復子を手放すとき、まだ調べていない要素を `append` で表へ戻す。全体で O(n log n)。
 
@@ -666,6 +689,7 @@ fn main() {
 3. `copy(from, to)` はファイルの内容と許可を写し、写したバイト数を `Result[u64, io.Error]` で返す。`to` があれば上書きする。`from` がディレクトリ・存在しないときは `Err`。
 4. `std.env.set_current_dir(path)` は作業ディレクトリを変える。以後の相対パスはそこから解釈する。プロセス全体に効く（すべてのスレッドに見える）。ディレクトリでなければ `Err`。`std.env.current_dir()` は `std.fs.current_dir()` と同じ。
 5. `std.env.set_var(name, value)` は環境変数を設定し（あれば置き換える）、`remove_var(name)` は消す（なければ何もしない）。以後の `var`・`vars` と、以後に起動する子プロセスに見える。環境はプロセスで1つの共有された値で、C のライブラリも同時に読むことがあるため、どちらも `unsafe fn` である（`unsafe` の外で呼ぶと E5001）。呼び手は、他のスレッドが同時に環境変数を読み書きしていないことを保証する（スレッドを起動する前に呼ぶのが安全）。名前が空・`=` を含む、または名前・値が NUL を含むとパニックする。
+5a. `std.env.var(name)` は値が正しい UTF-8 でなければ `None` を返す。`var_os(name)` は正しくない部分を置き換え文字（U+FFFD）にした `String` を返す（`OsString` は持たない）。
 6. `OpenOptions` はファイルの開き方を指定する。`OpenOptions.new()`（`File.options()`）は何も許さず、メソッドで `read`・`write`・`append`・`truncate`・`create`・`create_new` を指定してから `open(path)` で開く。メソッドは `&mut OpenOptions` を返し、続けて書ける。
     - `append(true)` は書けるようにし、`io.Write` の書込みをいつもファイルの終わりに足す（`write_at` は指定した位置に書く）。`truncate(true)` は開くときに中身を空にする。`create(true)` はなければ作り、`create_new(true)` は必ず新しく作る（すでにあれば `AlreadyExists`。`create`・`truncate` より優先する）。新しく作るファイルの許可は POSIX で `0644`。
     - 組合せが正しくなければ `InvalidInput`：`read`・`write`・`append` のどれもない、`write`・`append` なしの `create`・`create_new`・`truncate`、`append` と `truncate` の併用。

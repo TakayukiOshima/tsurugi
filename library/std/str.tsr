@@ -1,6 +1,8 @@
 //! 文字列スライス（常に有効な UTF-8）
 
 impl str {
+    /// UTF-16 の符号単位の反復子（基本多言語面の外の文字はサロゲートの組になる）
+    pub fn encode_utf16['a](&'a self) -> EncodeUtf16['a] { EncodeUtf16 { chars: self.chars(), extra: 0 } }
     pub fn len(&self) -> usize { std.intrinsics.str_as_bytes(self).len() }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
     pub fn as_bytes(&self) -> &[]u8 { std.intrinsics.str_as_bytes(self) }
@@ -1232,3 +1234,28 @@ impl['a] std.fmt.Display for EscapeUnicode['a] {
         Ok(())
     }
 }
+
+/// `str.encode_utf16` の反復子
+pub struct EncodeUtf16['a] {
+    chars: Chars['a]
+    /// 次に返す低サロゲート（0 ならなし）
+    extra: u16
+}
+
+impl['a] Iterator for EncodeUtf16['a] {
+    type Item = u16
+    fn next(&mut self) -> Option[u16] {
+        if self.extra != 0 {
+            let e = self.extra
+            self.extra = 0
+            return Some(e)
+        }
+        let c = self.chars.next()?
+        let v = c as u32
+        if v < 65536u32 { return Some(v as u16) }
+        let w = v - 65536u32
+        self.extra = (56320u32 + (w & 1023u32)) as u16
+        Some((55296u32 + (w >> 10u32)) as u16)
+    }
+}
+

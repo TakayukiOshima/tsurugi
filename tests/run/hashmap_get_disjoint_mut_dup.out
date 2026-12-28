@@ -1,0 +1,4 @@
+[None, None]
+panic at hashmap_get_disjoint_mut_dup.tsr:8:36: HashMap.get_disjoint_mut: duplicate keys found
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

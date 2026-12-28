@@ -55,6 +55,65 @@ impl String {
         let _ = self.as_str().slice(at, self.len())
         String { vec: self.vec.split_off(at) }
     }
+    /// 範囲 r（バイト位置）を取り除き、その文字の反復子を返す。範囲は反復子を使い切らなくても、ここで取り除かれる。
+    /// 範囲が長さを超える・文字の境界でなければパニック
+    @track_caller
+    pub fn drain[R: std.ops.RangeBounds[usize]](&mut self, r: R) -> Drain {
+        let (a, b) = self.byte_range(&r, "String.drain")
+        let removed = String { vec: Vec.from_slice(&self.vec.as_slice()[a..b]) }
+        let _ = self.vec.drain(a..b)
+        Drain { s: removed, front: 0, back: b - a }
+    }
+    /// 範囲 r（バイト位置）を s で置き換える。範囲が長さを超える・文字の境界でなければパニック
+    @track_caller
+    pub fn replace_range[R: std.ops.RangeBounds[usize]](&mut self, r: R, s: &str) {
+        let (a, b) = self.byte_range(&r, "String.replace_range")
+        let _ = self.vec.splice(a..b, Vec.from_slice(s.as_bytes()))
+    }
+    /// 範囲 r（バイト位置）の写しを後ろに足す。範囲が長さを超える・文字の境界でなければパニック
+    @track_caller
+    pub fn extend_from_within[R: std.ops.RangeBounds[usize]](&mut self, r: R) {
+        let (a, b) = self.byte_range(&r, "String.extend_from_within")
+        let mut i = a
+        while i < b { let x = self.vec[i]; self.vec.push(x); i += 1 }
+    }
+    @track_caller
+    fn byte_range[R: std.ops.RangeBounds[usize]](&self, r: &R, what: &str) -> (usize, usize) {
+        let a = match r.start_bound() {
+            std.ops.Bound.Included(x) => *x
+            std.ops.Bound.Excluded(x) => *x + 1
+            std.ops.Bound.Unbounded => 0
+        }
+        let b = match r.end_bound() {
+            std.ops.Bound.Included(x) => *x + 1
+            std.ops.Bound.Excluded(x) => *x
+            std.ops.Bound.Unbounded => self.len()
+        }
+        if !(a <= b && b <= self.len()) { panic("{}: range {}..{} out of bounds for length {}", what, a, b, self.len()) }
+        if !self.as_str().is_char_boundary(a) || !self.as_str().is_char_boundary(b) {
+            panic("{}: range {}..{} is not on a char boundary", what, a, b)
+        }
+        (a, b)
+    }
+    /// UTF-16 の符号単位の並びから作る。対になっていないサロゲートがあれば Err
+    pub fn from_utf16(v: &[]u16) -> Result[String, FromUtf16Error] {
+        let mut s = String.with_capacity(v.len())
+        for r in std.char.decode_utf16(v.iter().copied()) {
+            match r {
+                Ok(c) => s.push(c),
+                Err(_) => return Err(FromUtf16Error {}),
+            }
+        }
+        Ok(s)
+    }
+    /// UTF-16 の符号単位の並びから作る。対になっていないサロゲートは置き換え文字（U+FFFD）にする
+    pub fn from_utf16_lossy(v: &[]u16) -> String {
+        let mut s = String.with_capacity(v.len())
+        for r in std.char.decode_utf16(v.iter().copied()) {
+            s.push(r.unwrap_or(char.REPLACEMENT_CHARACTER))
+        }
+        s
+    }
     pub fn into_bytes(self) -> Vec[u8] { self.vec }
     /// UTF-8 の検査をせずにバイト列から作る。
     ///
@@ -274,3 +333,41 @@ impl std.fmt.Debug for String {
 impl std.default.Default for String {
     fn default() -> String { String.new() }
 }
+
+/// `String.from_utf16` の誤り：対になっていないサロゲートがあった
+@derive(Debug, Clone, Eq)
+pub struct FromUtf16Error {}
+
+impl std.fmt.Display for FromUtf16Error {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("invalid utf-16: lone surrogate found") }
+}
+
+/// `String.drain` の反復子：取り除いた範囲の文字を前からも後ろからも返す
+pub struct Drain {
+    s: String
+    front: usize
+    back: usize
+}
+
+impl Drain {
+    /// まだ返していない部分
+    pub fn as_str(&self) -> &str { self.s.as_str().slice(self.front, self.back) }
+}
+
+impl Iterator for Drain {
+    type Item = char
+    fn next(&mut self) -> Option[char] {
+        let c = self.as_str().chars().next()?
+        self.front += c.len_utf8()
+        Some(c)
+    }
+}
+
+impl DoubleEndedIterator for Drain {
+    fn next_back(&mut self) -> Option[char] {
+        let c = self.as_str().chars().next_back()?
+        self.back -= c.len_utf8()
+        Some(c)
+    }
+}
+

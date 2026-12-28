@@ -604,6 +604,12 @@ impl std.default.Default for () {
     fn default() -> () { () }
 }
 impl char {
+    /// 最大の Unicode スカラー値（U+10FFFF）
+    pub const MAX: char = '\\u{10FFFF}'
+    /// 置き換え文字（U+FFFD）。正しくない UTF-8・UTF-16 の代わりに使う
+    pub const REPLACEMENT_CHARACTER: char = '\\u{FFFD}'
+    /// 文字の分類（is_alphabetic など）が従う Unicode の版（(15, 0, 0)）
+    pub const UNICODE_VERSION: (u8, u8, u8) = (15, 0, 0)
     pub fn is_digit(self) -> bool { self >= '0' && self <= '9' }
     /// 英字（Unicode の Alphabetic。`é`・`漢`・`ア` を含む）か
     pub fn is_alphabetic(self) -> bool {
@@ -665,6 +671,14 @@ impl char {
         if v > 1114111u32 || (v >= 55296u32 && v <= 57343u32) { return None }
         // SAFETY: サロゲートと範囲外の値を除いたので、有効な Unicode スカラー値である
         Some(unsafe { std.intrinsics.transmute[u32, char](v) })
+    }
+    /// 確かめずに文字にする
+    ///
+    /// # Safety
+    /// v は有効な Unicode スカラー値（0x10FFFF 以下で、サロゲート 0xD800〜0xDFFF でない）であること
+    pub unsafe fn from_u32_unchecked(v: u32) -> char {
+        // SAFETY: 呼び出し側の約束による
+        unsafe { std.intrinsics.transmute[u32, char](v) }
     }
     /// UTF-8 で表したときのバイト数
     pub fn len_utf8(self) -> usize { let v = self as u32; if v < 128u32 { 1 } else if v < 2048u32 { 2 } else if v < 65536u32 { 3 } else { 4 } }

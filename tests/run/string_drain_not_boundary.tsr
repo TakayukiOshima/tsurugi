@@ -1,0 +1,7 @@
+// §13.5：String.drain の範囲が文字の境界でなければパニック（文字列は変わらない）
+fn main() {
+    let mut s = String.from("aé")
+    println("{}", s.len())
+    let _ = s.drain(0..2)
+    println("not reached")
+}
