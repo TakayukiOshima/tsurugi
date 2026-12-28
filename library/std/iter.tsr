@@ -50,8 +50,9 @@ pub trait Iterator {
         assert(step > 0, "step_by: step must be positive")
         StepBy { it: self, step: step, first: true }
     }
-    fn zip[U: Iterator](self, other: U) -> Zip[Self, U] {
-        Zip { a: self, b: other }
+    /// other は反復できるもの（`IntoIterator`）。反復子のほか `&v`・`&a`・`Vec` を渡せる
+    fn zip[U: IntoIterator](self, other: U) -> Zip[Self, U.IntoIter] {
+        Zip { a: self, b: other.into_iter() }
     }
     fn to_vec(mut self) -> Vec[Self.Item] {
         let mut v = Vec.new()

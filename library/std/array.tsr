@@ -114,6 +114,20 @@ impl[T, comptime N: usize] std.iter.IntoIterator for [N]T {
     }
 }
 
+/// 配列の借用を反復する（`&[N]T` は `&[]T` と同じ `slice.Iter`。`a.iter().flatten()`・`zip(&a)`）
+impl['a, T, comptime N: usize] std.iter.IntoIterator for &'a [N]T {
+    type Item = &'a T
+    type IntoIter = std.slice.Iter['a, T]
+    fn into_iter(self) -> std.slice.Iter['a, T] { self.as_slice().iter() }
+}
+
+/// 配列の可変借用を反復する（`&mut [N]T` は `&mut []T` と同じ `slice.IterMut`）
+impl['a, T, comptime N: usize] std.iter.IntoIterator for &'a mut [N]T {
+    type Item = &'a mut T
+    type IntoIter = std.slice.IterMut['a, T]
+    fn into_iter(self) -> std.slice.IterMut['a, T] { self.as_mut_slice().iter_mut() }
+}
+
 /// 配列の要素を値で返す反復子（`[N]T` の `into_iter`）。
 /// 配列を `ManuallyDrop` に包んで持ち、まだ返していない添字 start..end の要素だけを drop で解放する
 @lang("ArrayIntoIter")
