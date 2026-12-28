@@ -141,6 +141,7 @@
 | §8.10.2 | `Rc[T]`・`Arc[T]`・`Weak[T]` から `dyn Trait` への型強制・上位トレイトへの変換、`Rc[dyn Fn]`・`Arc[dyn Fn]` の呼出し、中身の drop と領域の解放 | run/rc_dyn、run/rc_dyn_fn、generics/rc_dyn_ok、generics/rc_dyn_fnmut_call、generics/rc_dyn_not_implemented、generics/arc_dyn_not_send、generics/rc_dyn_lifetime_escape |
 | §8.10.1 条項 2a | dyn A + B：両方のメソッド・順序によらない同じ型・drop・Send/Share/関連型の値との組合せ・ジェネリックな引数・dyn A への変換（3 バックエンド）、重複（E2019）、Fn 系との組合せ（E2019）、オブジェクト安全でない主トレイト（E2066）、関連型の値の書き忘れ（E2099）、片方だけ実装する型（E2020） | run/dyn_multi_trait、generics/dyn_multi_trait_ok、generics/dyn_multiple_traits、types/dyn_multi_fn_trait、types/dyn_multi_not_object_safe、types/dyn_multi_missing_assoc、types/dyn_multi_not_implemented |
 | §8.11 | トレイトの境界の充足、関連型の束縛からの推論 | conformance/generics/trait_bound_missing、generics/iterator_into_iterator、types/deref_pending_int、run/infer_range_item、generics/collect_needs_type、run/iter_adapters、generics/int_range_into_iter |
+| §8.11 条項 3a | 受け手の型に推論変数が残るメソッド呼出し（collect[Vec[_]]() の後の join・concat・sort。3 バックエンド） | run/method_receiver_pending_infer、generics/method_receiver_pending_infer_ok |
 | §8.1 条項 3a | 式の中の明示の値引数に囲む定義の値引数とその式（関数・メソッド・impl、長さの式、bool・char、型引数との組合せ、std のメソッド）、値引数の型の違い・コンパイル時に決まらない式・長さの不一致 | run/comptime_explicit_param_args、generics/comptime_param_explicit_ok、generics/comptime_param_explicit_kind、generics/comptime_param_explicit_runtime、generics/comptime_param_explicit_len |
 | §9.2 | `?` と `From` の変換 | conformance/errors/try_conversion、run/errors_result |
 | §9.2 | `?` の時点で誤りの型が決まっていない `s.parse()?`（決まった後に From で変換する） | run/try_infer_err_type |

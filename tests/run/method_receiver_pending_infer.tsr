@@ -1,0 +1,13 @@
+// §8.11 条項 3a：受け手の型に推論変数が残るメソッド呼出し（collect[Vec[_]]() の後の join・concat・sort）。
+// 保留中の義務を先に解いて要素型を決めてから、メソッドの実装を選ぶ（3 バックエンドで同じ）
+fn main() {
+    let nums = Vec.from_slice(&[3, 1, 2])
+    println("{}", nums.iter().map(|x| x.to_string()).collect[Vec[_]]().join(","))
+    let parts = Vec.from_slice(&[Vec.from_slice(&[1]), Vec.from_slice(&[2, 3])])
+    println("{:?}", parts.iter().cloned().collect[Vec[_]]().concat())
+    let mut words = ["pear", "fig", "apple"].iter().copied().collect[Vec[_]]()
+    words.sort()
+    println("{} {}", words.join("+"), words.iter().map(|w| w.len()).collect[Vec[_]]().iter().sum[usize]())
+    let n = 7
+    println("{} {}", n.pow(2), "a-b".split("-").collect[Vec[_]]().concat())
+}
