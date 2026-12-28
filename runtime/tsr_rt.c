@@ -395,7 +395,8 @@ int32_t tsr_remove_file(const uint8_t *path, size_t path_len) {
 }
 
 /* メタデータ（§13.9.1）：out[0]=種類（1 ファイル・2 ディレクトリ・3 シンボリックリンク・4 その他）、out[1]=大きさ、
- * out[2]=更新時刻（UNIX 時刻のナノ秒）、out[3]=読み取り専用なら 1。follow が 0 ならリンクをたどらない */
+ * out[2]=更新時刻（UNIX 時刻のナノ秒）、out[3]=読み取り専用なら 1、out[4]=許可の bit（st_mode & 07777）。
+ * follow が 0 ならリンクをたどらない */
 int32_t tsr_path_meta(const uint8_t *path, size_t path_len, int32_t follow, uint64_t *out) {
     char p[4096];
     if (path_cstr(p, sizeof p, path, path_len)) return -1;
@@ -406,7 +407,46 @@ int32_t tsr_path_meta(const uint8_t *path, size_t path_len, int32_t follow, uint
     int64_t ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
     out[2] = ns < 0 ? 0 : (uint64_t)ns;
     out[3] = (st.st_mode & 0222) == 0;
+    out[4] = (uint64_t)(st.st_mode & 07777);
     return 0;
+}
+
+/* シンボリックリンク link を作り、original を指す（original は書いたまま記録する。is_dir は Windows 用） */
+int32_t tsr_symlink(const uint8_t *orig, size_t orig_len, const uint8_t *lnk, size_t lnk_len, int32_t is_dir) {
+    (void)is_dir;
+    char a[4096], b[4096];
+    if (path_cstr(a, sizeof a, orig, orig_len) || path_cstr(b, sizeof b, lnk, lnk_len)) return -1;
+    return symlink(a, b) == 0 ? 0 : -1;
+}
+
+/* ハードリンク link を作り、original と同じファイルを指す */
+int32_t tsr_hard_link(const uint8_t *orig, size_t orig_len, const uint8_t *lnk, size_t lnk_len) {
+    char a[4096], b[4096];
+    if (path_cstr(a, sizeof a, orig, orig_len) || path_cstr(b, sizeof b, lnk, lnk_len)) return -1;
+    return link(a, b) == 0 ? 0 : -1;
+}
+
+/* シンボリックリンクが記録している行き先（malloc 領域、NUL 終端なし）。リンクでなければ NULL */
+uint8_t *tsr_read_link(const uint8_t *path, size_t path_len, size_t *out_len) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return NULL;
+    size_t cap = 256;
+    for (;;) {
+        char *buf = malloc(cap);
+        if (!buf) return NULL;
+        ssize_t n = readlink(p, buf, cap);
+        if (n < 0) { int e = errno; free(buf); errno = e; return NULL; }
+        if ((size_t)n < cap) { *out_len = (size_t)n; return (uint8_t *)buf; }
+        free(buf);
+        cap *= 2;
+    }
+}
+
+/* 許可の bit を設定する（chmod。リンクはたどる） */
+int32_t tsr_set_mode(const uint8_t *path, size_t path_len, uint32_t mode) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return -1;
+    return chmod(p, (mode_t)(mode & 07777)) == 0 ? 0 : -1;
 }
 
 int32_t tsr_create_dir(const uint8_t *path, size_t path_len) {

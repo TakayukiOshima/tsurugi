@@ -5745,8 +5745,23 @@ pub struct Metadata
 ```
 ファイル・ディレクトリの情報（`metadata` を呼んだ時点のもの）
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct Permissions
+```
+ファイルの許可（§13.9.1）。Unix の許可の bit（`0o644` など）を持つ。Windows では読み取り専用の属性から作り、 設定するときは書込みの bit だけを読み取り専用の属性に写す
+
+**`impl Permissions`**
+
+- `pub fn from_mode(mode: u32) -> Permissions` — 許可の bit から作る
+- `pub fn mode(&self) -> u32` — 許可の bit（`0o7777` の範囲）
+- `pub fn set_mode(&mut self, mode: u32)`
+- `pub fn readonly(&self) -> bool` — 書込みの bit（所有者・グループ・その他）がどれも立っていないか
+- `pub fn set_readonly(&mut self, readonly: bool)` — true なら書込みの bit をすべて落とし、false ならすべて立てる（Rust と同じく、その他の利用者も書けるようになる）
+
 **`impl Metadata`**
 
+- `pub fn permissions(&self) -> Permissions` — 許可
 - `pub fn file_type(&self) -> FileType`
 - `pub fn is_file(&self) -> bool`
 - `pub fn is_dir(&self) -> bool`
@@ -5779,6 +5794,26 @@ pub fn remove_dir[P: AsRef[Path]](path: P) -> Result[(), std.io.Error]
 pub fn copy[P: AsRef[Path], Q: AsRef[Path]](from: P, to: Q) -> Result[u64, std.io.Error]
 ```
 ファイルの内容（と許可）を写し、写したバイト数を返す。写す先はあれば上書きする
+
+```tsurugi
+pub fn set_permissions[P: AsRef[Path]](path: P, perm: Permissions) -> Result[(), std.io.Error]
+```
+許可を設定する（Unix では chmod。シンボリックリンクはたどる）
+
+```tsurugi
+pub fn symlink[P: AsRef[Path], Q: AsRef[Path]](original: P, link: Q) -> Result[(), std.io.Error]
+```
+シンボリックリンク link を作り、original を指す。original は書いたまま記録する（相対パスなら link のある ディレクトリから見た位置）。link がすでにあれば誤り。Windows では original がディレクトリならディレクトリへのリンクにする
+
+```tsurugi
+pub fn hard_link[P: AsRef[Path], Q: AsRef[Path]](original: P, link: Q) -> Result[(), std.io.Error]
+```
+ハードリンク link を作り、original と同じファイルを指す（ディレクトリには作れない）
+
+```tsurugi
+pub fn read_link[P: AsRef[Path]](path: P) -> Result[std.path.PathBuf, std.io.Error]
+```
+シンボリックリンクが記録している行き先（たどらずに、書かれたまま返す）。リンクでなければ誤り（InvalidInput）。 Windows では v0.1 は対応しない（誤りを返す）
 
 ```tsurugi
 pub struct File
