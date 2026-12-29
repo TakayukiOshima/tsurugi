@@ -33,7 +33,7 @@ impl Node {
     /// 接続中で、指定の機能を持つ連絡先への接続
     fn helpers(&self, feature: u64, except: &Key) -> Vec[u64] {
         let mut v = Vec.new()
-        for e in self.direct.entries().iter() {
+        for e in self.direct.entries() {
             let conn = *e.1
             match self.conn_peer(conn) {
                 Some((id, _)) => if id != *except && (feature == 0 || self.conn_features(conn).contains(&feature)) { v.push(conn) },
@@ -221,7 +221,7 @@ impl Node {
             }
             // 端点として受け取る：中継 ID から送信者が分かる
             let mut sender: Option[Vec[u8]] = None
-            for e in self.routes.entries().iter() { if (e.1).0 == conn && (e.1).1 == rid { sender = Some((*e.0).clone()) } }
+            for e in self.routes.entries() { if (e.1).0 == conn && (e.1).1 == rid { sender = Some((*e.0).clone()) } }
             match sender {
                 Some(dref) => match Contact.by_device_ref(&self.store, dref.as_slice()) {
                     Some(c) => { let d = c.device_key(); self.on_envelope(&d, env.as_slice(), 0) }
@@ -266,7 +266,7 @@ impl Node {
 
     pub fn relay_conn_closed(&mut self, conn: u64) {
         let mut gone = Vec.new()
-        for e in self.relays.entries().iter() { if e.1.a_conn == conn || e.1.b_conn == conn { gone.push(*e.0) } }
+        for e in self.relays.entries() { if e.1.a_conn == conn || e.1.b_conn == conn { gone.push(*e.0) } }
         for rid in gone.iter() {
             match self.relays.remove(rid) {
                 Some(s) => {
@@ -278,7 +278,7 @@ impl Node {
             }
         }
         let mut dead = Vec.new()
-        for e in self.routes.entries().iter() { if (e.1).0 == conn { dead.push((*e.0).clone()) } }
+        for e in self.routes.entries() { if (e.1).0 == conn { dead.push((*e.0).clone()) } }
         for d in dead.iter() {
             let _ = self.routes.remove(d)
             match Contact.by_device_ref(&self.store, d.as_slice()) { Some(c) => { self.say(format("[conn] {} offline (relay closed)", c.label())); self.emit_connection(&c) }, None => {} }
@@ -302,7 +302,7 @@ impl Node {
         if ty == msg.F_VERSION_INFO || ty == msg.F_UPDATE_REQUEST {
             // 版の交換は認証済みの連絡先との直接接続だけで行う（N-U-02）
             let mut dref: Option[Vec[u8]] = None
-            for e in self.direct.entries().iter() { if *e.1 == conn { dref = Some((*e.0).clone()) } }
+            for e in self.direct.entries() { if *e.1 == conn { dref = Some((*e.0).clone()) } }
             let from = match dref { Some(d) => match Contact.by_device_ref(&self.store, d.as_slice()) { Some(c) => c, None => return }, None => return }
             if from.blocked || !self.store.setting_on("update.p2p") { return }
             if ty == msg.F_VERSION_INFO { self.on_version_info(conn, &body, &from) } else { self.on_update_request(conn, &body, &from) }

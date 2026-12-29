@@ -221,34 +221,21 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
         None
     }
 
-    /// キーの一覧（挿入順ではない）
-    pub fn keys(&self) -> Vec[&K] {
-        let mut out = Vec.new()
-        for s in self.slots.iter() {
-            match s {
-                Slot.Full(k, _) => out.push(k)
-                _ => {}
-            }
-        }
-        out
+    /// キーの参照を返す反復子（順序は定めない）。v1.124 から Vec を作らない反復子（`Keys`）を返す
+    pub fn keys(&self) -> Keys[K, V] {
+        Keys { it: Iter { slots: self.slots.as_slice(), i: 0, left: self.len } }
     }
 
-    pub fn entries(&self) -> Vec[(&K, &V)] {
-        let mut out = Vec.new()
-        for s in self.slots.iter() {
-            match s {
-                Slot.Full(k, v) => out.push((k, v))
-                _ => {}
-            }
-        }
-        out
+    /// (キー, 値) の参照を返す反復子。`iter()` と同じ（v1.124 から Vec を作らない）
+    pub fn entries(&self) -> Iter[K, V] {
+        Iter { slots: self.slots.as_slice(), i: 0, left: self.len }
     }
 }
 
 impl[K: Hash + Eq, V] HashMap[K, V] {
     /// (キー, 値) の参照を返す反復子（順序は定めない）
     pub fn iter(&self) -> Iter[K, V] {
-        Iter { slots: self.slots.as_slice(), i: 0 }
+        Iter { slots: self.slots.as_slice(), i: 0, left: self.len }
     }
     /// 値の参照を返す反復子
     pub fn values(&self) -> Values[K, V] {
@@ -580,21 +567,55 @@ impl['a, T: Hash + Eq, F: FnMut(&T) -> bool] std.iter.Iterator for SetExtractIf[
 pub struct Iter['a, K, V] {
     slots: &'a []Slot[K, V]
     i: usize
+    /// まだ返していない要素の数
+    left: usize
 }
 
 impl['a, K, V] std.iter.Iterator for Iter['a, K, V] {
     type Item = (&'a K, &'a V)
+    fn size_hint(&self) -> (usize, Option[usize]) { (self.left, Some(self.left)) }
     fn next(&mut self) -> Option[(&'a K, &'a V)] {
         while self.i < self.slots.len() {
             let i = self.i
             self.i += 1
             match &self.slots[i] {
-                Slot.Full(k, v) => return Some((k, v))
+                Slot.Full(k, v) => {
+                    self.left -= 1
+                    return Some((k, v))
+                }
                 _ => {}
             }
         }
         None
     }
+}
+impl['a, K, V] std.iter.ExactSizeIterator for Iter['a, K, V] {
+    fn len(&self) -> usize { self.left }
+}
+impl['a, K, V] std.clone.Clone for Iter['a, K, V] {
+    fn clone(&self) -> Iter['a, K, V] { Iter { slots: self.slots, i: self.i, left: self.left } }
+}
+
+/// HashMap のキーの参照を返す反復子（`keys()`）
+pub struct Keys['a, K, V] {
+    it: Iter['a, K, V]
+}
+
+impl['a, K, V] std.iter.Iterator for Keys['a, K, V] {
+    type Item = &'a K
+    fn size_hint(&self) -> (usize, Option[usize]) { self.it.size_hint() }
+    fn next(&mut self) -> Option[&'a K] {
+        match self.it.next() {
+            Some((k, _)) => Some(k)
+            None => None
+        }
+    }
+}
+impl['a, K, V] std.iter.ExactSizeIterator for Keys['a, K, V] {
+    fn len(&self) -> usize { self.it.left }
+}
+impl['a, K, V] std.clone.Clone for Keys['a, K, V] {
+    fn clone(&self) -> Keys['a, K, V] { Keys { it: self.it.clone() } }
 }
 
 /// HashMap の値の参照を返す反復子
@@ -604,12 +625,16 @@ pub struct Values['a, K, V] {
 
 impl['a, K, V] std.iter.Iterator for Values['a, K, V] {
     type Item = &'a V
+    fn size_hint(&self) -> (usize, Option[usize]) { self.it.size_hint() }
     fn next(&mut self) -> Option[&'a V] {
         match self.it.next() {
             Some((_, v)) => Some(v)
             None => None
         }
     }
+}
+impl['a, K, V] std.iter.ExactSizeIterator for Values['a, K, V] {
+    fn len(&self) -> usize { self.it.left }
 }
 
 /// HashMap の (キー, 値の可変参照) を返す反復子

@@ -1,0 +1,9 @@
+// expect: error E3002
+// §13.6 共通の操作 4a：keys() の反復子は表を借用するので、回しながら表を変更できない
+use std.collections.HashMap
+fn main() {
+    let mut m: HashMap[i32, i32] = HashMap.from([(1, 1), (2, 2)])
+    for k in m.keys() {
+        let _ = m.remove(k)
+    }
+}

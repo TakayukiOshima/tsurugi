@@ -437,7 +437,7 @@ impl Node {
     fn request_chunks(&mut self, fid: &[]u8) {
         let f = match self.file_row(fid) { Some(f) => f, None => return }
         if f.state != F_REQUESTED { return }
-        for d in self.downloads.entries().iter() { if d.1.file_id.as_slice() == fid { return } }
+        for d in self.downloads.entries() { if d.1.file_id.as_slice() == fid { return } }
         let c = match Contact.get(&self.store, &f.peer) { Some(c) => c, None => return }
         let dref = c.device_ref()
         // ファイル本体は直接接続で送る（中継は 1 件 50MB まで、預かり配送では送らない、10.3）
@@ -622,10 +622,10 @@ impl Node {
         if f.state == F_DONE { return }
         let _ = self.store.db.run_sql("UPDATE files SET state = ? WHERE file_id = ?", &[db.int(F_FAILED), db.blob(fid)])
         let mut ds = Vec.new()
-        for d in self.downloads.entries().iter() { if d.1.file_id.as_slice() == fid { ds.push(*d.0) } }
+        for d in self.downloads.entries() { if d.1.file_id.as_slice() == fid { ds.push(*d.0) } }
         for s in ds.iter() { let _ = self.downloads.remove(s); self.net.file_close(*s) }
         let mut us = Vec.new()
-        for u in self.uploads.entries().iter() { if u.1.file_id.as_slice() == fid { us.push(*u.0) } }
+        for u in self.uploads.entries() { if u.1.file_id.as_slice() == fid { us.push(*u.0) } }
         for s in us.iter() { let _ = self.uploads.remove(s); self.net.file_close(*s) }
         if f.direction == 1 { let _ = std.fs.remove_file(format("{}/files/tmp/{}.part", self.home, fumi.base.enc.hex(fid)).as_str()) }
     }
