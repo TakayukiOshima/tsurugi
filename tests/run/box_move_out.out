@@ -1,0 +1,16 @@
+x y
+pq
+drop second
+got first
+m n 2
+k S { a: "k", b: "l", n: 3 }
+some inner
+if let iflet
+drop iflet
+[1, 2, 5, 8, 9]
+S { a: "u", b: "", n: 4 }
+7 7
+closure
+end
+drop first
+[exit 0]

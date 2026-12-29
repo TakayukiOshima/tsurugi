@@ -3971,6 +3971,11 @@ impl<'a> FnCtxt<'a> {
         (caps, kind)
     }
 
+    /// Deref のトレイト引数の Self が Box か
+    fn cap_box_substs(&self, s: &Substs) -> bool {
+        matches!(s.first(), Some(GenericArg::Ty(t)) if matches!(self.resolve(t).kind(), TyKind::Adt(d, _) if Some(*d) == self.tcx.lang("Box")))
+    }
+
     fn cap_is_copy(&self, t: &Ty) -> bool {
         let t = self.resolve(t);
         self.tcx.builtin_copy(&self.inf, &self.env, &t, 0).unwrap_or(true)
@@ -4028,6 +4033,8 @@ impl<'a> FnCtxt<'a> {
                         CapUse::Mut
                     }
                     Adjust::Borrow(Mutbl::Not) => CapUse::Read,
+                    // Box の中身をムーブする（Copy でない）なら、Box そのものをムーブする（§7.2a）
+                    Adjust::Deref(Some((_, s, target))) if u == CapUse::Move && self.cap_box_substs(s) && !self.cap_is_copy(target) => CapUse::Move,
                     // DerefMut による参照外しは元の値を可変借用する
                     Adjust::Deref(Some(_)) => match u {
                         CapUse::Mut | CapUse::MutDeref => CapUse::Mut,
@@ -4069,7 +4076,10 @@ impl<'a> FnCtxt<'a> {
                 self.cap_expr(*i, mv, floor, acc);
             }
             ExprKind::Unary(UnOp::Deref, x) => {
-                let xu = if self.res.deref_overloads.contains_key(&e) {
+                let box_move = u == CapUse::Move && self.res.deref_overloads.get(&e).is_some_and(|(_, s)| self.cap_box_substs(s));
+                let xu = if box_move {
+                    CapUse::Move
+                } else if self.res.deref_overloads.contains_key(&e) {
                     match u {
                         CapUse::Mut | CapUse::MutDeref => CapUse::Mut,
                         _ => CapUse::Read,

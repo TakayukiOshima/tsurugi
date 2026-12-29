@@ -1,0 +1,9 @@
+// expect: error E3001
+// §7.2a 条項 5：フィールドをムーブすると Box 全体がムーブされるので、同じ Box から別のフィールドはムーブできない
+struct P { a: String, b: String }
+fn main() {
+    let bx = Box.new(P { a: String.from("a"), b: String.from("b") })
+    let a = bx.a
+    let b = bx.b
+    println("{} {}", a, b)
+}

@@ -38,6 +38,7 @@ impl[T] Box[T] {
     // SAFETY: from_raw の呼出し側が、p が Box.into_raw の戻り値であることを保証する（# Safety）
     pub fn get_mut(&mut self) -> &mut T { unsafe { &mut *self.ptr } }
     pub fn set(&mut self, v: T) { *self.get_mut() = v }
+    @lang("box_into_inner")
     pub fn into_inner(self) -> T {
         unsafe {
             // SAFETY: 値を取り出してから領域だけを解放し、Box の drop は行わない
