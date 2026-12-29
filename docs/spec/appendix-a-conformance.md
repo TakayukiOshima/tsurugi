@@ -154,6 +154,7 @@
 | §8.10.1 条項 2a（関数の中のトレイト） | 関数の中で宣言・`use` したトレイトの `dyn A + B`（局所の関数の引数・`Box`・`Vec` の要素・`Send` との組合せ・`Debug` との組合せ）、別の関数の同じ名前のトレイトは別の型、オブジェクト安全でなければ E2066 | run/dyn_multi_local_traits、generics/dyn_multi_local_ok、generics/dyn_multi_local_not_object_safe |
 | §8.10.3 条項 5a・5b | where Self: Sized のメソッドを dyn から呼ぶ（E2100）、trait T: Sized を dyn にする（E2066）、?Clone（E0018） | generics/dyn_where_self_sized、generics/dyn_sized_supertrait、syntax/maybe_bound_not_sized |
 | §8.11 | トレイトの境界の充足、関連型の束縛からの推論 | conformance/generics/trait_bound_missing、generics/iterator_into_iterator、types/deref_pending_int、run/infer_range_item、generics/collect_needs_type、run/iter_adapters、generics/int_range_into_iter |
+| §8.11 条項 2e | 関連型が実装の型引数のまま残るとき、実装の Fn 境界から決める（`(0..3).map(…)`・`filter_map`・`scan`・`zip`・`enumerate` を `Vec[_]` に集めた要素の整数・Option・タプル、後で決まる整数型、3 バックエンド） | run/collect_infer_map、types/collect_infer_map_ok |
 | §8.11 条項 3a | 受け手の型に推論変数が残るメソッド呼出し（collect[Vec[_]]() の後の join・concat・sort。3 バックエンド） | run/method_receiver_pending_infer、generics/method_receiver_pending_infer_ok |
 | §8.1 条項 3a | 式の中の明示の値引数に囲む定義の値引数とその式（関数・メソッド・impl、長さの式、bool・char、型引数との組合せ、std のメソッド）、値引数の型の違い・コンパイル時に決まらない式・長さの不一致 | run/comptime_explicit_param_args、generics/comptime_param_explicit_ok、generics/comptime_param_explicit_kind、generics/comptime_param_explicit_runtime、generics/comptime_param_explicit_len |
 | §9.2 | `?` と `From` の変換 | conformance/errors/try_conversion、run/errors_result |

@@ -1,0 +1,27 @@
+// §8.11 条項 2e：整数の範囲を map などで変換して Vec[_] に集めた要素の型を、クロージャの戻り値から推論する
+fn main() {
+    let v: Vec[_] = (0..3).map(|i| i * 2).collect()
+    println("{} {}", v[2].pow(2), v.len())
+    let w = (0..3).map(|i| Some(i)).collect[Vec[_]]()
+    for o in w.iter() { print("{} ", o.unwrap()) }
+    println("")
+    let s: i32 = w.into_iter().map(|o| o.unwrap()).sum()
+    println("sum {}", s)
+    let t: Vec[_] = (1..=4).filter(|x| x % 2 == 0).map(|x| (x, x * x)).collect()
+    for (a, b) in t.iter() { print("{} ", a.pow(1) + b) }
+    println("")
+    let u: Vec[_] = (0..3).map(|i| i as u8).collect()
+    println("{}", u[1].count_ones())
+    let z: Vec[_] = (0..3).zip(5..).map(|(a, b)| a + b).collect()
+    println("{:?}", z)
+    let e: Vec[_] = (0..3).enumerate().map(|(_, x)| x * 2).collect()
+    let sc: Vec[_] = (0..3).scan(0, |a, x| { *a += x; Some(*a) }).collect()
+    let fm: Vec[_] = (0..4).filter_map(|x| if x > 1 { Some(x * 3) } else { None }).collect()
+    println("{:?} {:?} {:?}", e, sc, fm)
+    let big: Vec[_] = (0..3).map(|i| i + 250).collect()
+    let b0: u8 = big[0]
+    println("{} {}", b0, big[2].checked_add(10).is_none())
+    let hs: Vec[_] = (0..3).map(|i| std.thread.spawn(move || i * i)).collect()
+    let total: i32 = hs.into_iter().map(|h| h.join()).sum()
+    println("threads {}", total)
+}

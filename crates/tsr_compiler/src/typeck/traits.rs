@@ -800,7 +800,7 @@ impl Tcx {
         let mut seen = 0;
         let mut uniform = vars.clone();
         // 頭部で当てはまる impl がただ1つのときの、その関連型（推論変数を含む型でもよい）
-        let mut single: Option<(Ty, InferTables)> = None;
+        let mut single: Option<(Ty, InferTables, DefId, Substs)> = None;
         for imp in impls {
             let id = &self.impls[imp];
             let Some(itr) = &id.trait_ref else { continue };
@@ -817,7 +817,7 @@ impl Tcx {
             let at = probe.resolve(&erase_regions(&subst(at, &fresh)));
             uniform.retain(|v| probe.resolve(v) == at);
             seen += 1;
-            single = if seen == 1 { Some((at, probe)) } else { None };
+            single = if seen == 1 { Some((at, probe, *imp, fresh)) } else { None };
         }
         if seen >= 1 && uniform.len() == 1 && !vars.is_empty() {
             return Some(uniform[0].clone());
@@ -825,7 +825,50 @@ impl Tcx {
         // 例：`(1..10).into_iter()` の `Range[{integer}].IntoIter` は、頭部で当てはまる impl が
         // `impl[I: Iterator] IntoIterator for I` だけで、その関連型 `I` は `Range[{integer}]` に決まる。
         // 関連型が元の推論変数だけで書けるとき（impl の型引数が残らないとき）に限って使う
-        let (at, mut probe) = single?;
+        let (at, mut probe, imp, fresh) = single?;
+        // 関連型が impl の型引数のままなら、impl の関連型の境界で決める。
+        // 例：`Map[Range[{integer}], F].Item` は `impl[B, I: Iterator, F: FnMut(I.Item) -> B] Iterator for Map[I, F]` の B で、
+        // 境界 `F.Output = B` からクロージャの戻り値の型に決まる（`(0..3).map(|i| i * 2).collect[Vec[_]]()` の要素が整数と分かる）
+        let at = {
+            let roots: Vec<Ty> = vars.iter().map(|v| probe.resolve(v)).collect();
+            let mut open = false;
+            at.walk(&mut |x| {
+                if matches!(x.kind(), TyKind::Infer(_)) && !roots.contains(x) {
+                    open = true;
+                }
+            });
+            if open {
+                let penv = self.param_env(imp);
+                // `F: FnMut(A) -> B` はトレイト引数に戻り値の型を持つ（FnMut[F, (A,), B]）。選択すると F（クロージャ）の戻り値の型が B に入る
+                let fn_traits = [self.lang("FnOnce"), self.lang("FnMut"), self.lang("Fn")];
+                for pr in penv.preds.iter().filter(|p| fn_traits.contains(&Some(p.def))) {
+                    let ps: Substs = subst_substs(&pr.substs, &fresh)
+                        .iter()
+                        .map(|g| match g {
+                            GenericArg::Ty(t) => GenericArg::Ty(self.normalize(&mut probe, env, &erase_regions(t))),
+                            x => x.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .into();
+                    let mut p2 = probe.clone();
+                    if let SelectResult::Ok(_) = self.select(&mut p2, env, &TraitRef { def: pr.def, substs: ps }) {
+                        probe = p2;
+                    }
+                }
+                for (ptr, a, t) in penv.projs {
+                    let ps = subst_substs(&ptr.substs, &fresh);
+                    let want = erase_regions(&subst(&t, &fresh));
+                    let got = self.normalize(&mut probe, env, &Ty::new(TyKind::Projection(ptr.def, ps, a)));
+                    if !matches!(got.kind(), TyKind::Projection(..)) {
+                        let mut p2 = probe.clone();
+                        if p2.unify(&got, &want).is_ok() {
+                            probe = p2;
+                        }
+                    }
+                }
+            }
+            probe.resolve(&at)
+        };
         // 関連型が引数の関連型で書かれていれば（`Zip[A, B].Item = (A.Item, B.Item)`）、先に正規化する。
         // 例：`(0..3).zip(1..)` の要素は `({integer}, {integer})`
         let mut has_proj = false;
