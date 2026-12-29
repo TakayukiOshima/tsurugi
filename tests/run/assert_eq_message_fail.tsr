@@ -1,0 +1,5 @@
+// §13.3：assert_eq の書式のメッセージを、失敗の表示に含める
+fn main() {
+    let x = 3
+    assert_eq(x + 1, 5, "x was {} ({})", x, "msg")
+}

@@ -1,0 +1,5 @@
+panic at assert_ne_fail.tsr:4:5: assertion `left != right` failed: same value q
+  left: "q"
+ right: "q"
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

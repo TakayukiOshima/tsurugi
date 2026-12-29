@@ -2494,7 +2494,7 @@ impl<'a> Builder<'a> {
         }
         let first = match kind {
             Builtin::Assert => 1,
-            Builtin::AssertEq => 2,
+            Builtin::AssertEq | Builtin::AssertNe => 2,
             _ => 0,
         };
         let lit = match args.get(first).map(|a| &self.hir.expr(*a).kind) {
@@ -2579,7 +2579,8 @@ impl<'a> Builder<'a> {
                 self.switch_to(ok);
                 self.assign(dest, Rvalue::Use(Operand::unit()), span);
             }
-            Builtin::AssertEq => {
+            Builtin::AssertEq | Builtin::AssertNe => {
+                let ne = kind == Builtin::AssertNe;
                 let Some(fi) = self.tr.fmt_info.get(&e).cloned() else { return };
                 if args.len() < 2 || fi.arg_fns.len() < 2 {
                     return;
@@ -2598,9 +2599,12 @@ impl<'a> Builder<'a> {
                 self.call(ef, vec![Operand::Copy(Place::local(ra)), Operand::Copy(Place::local(rb))], Place::local(eq), false, span);
                 let fail = self.new_block();
                 let ok = self.new_block();
-                self.terminate(TermKind::SwitchInt { discr: Operand::Copy(Place::local(eq)), targets: vec![(0, fail)], otherwise: ok }, span);
+                // assert_eq は等しくなければ、assert_ne は等しければ失敗する
+                let targets = if ne { vec![(0, ok)] } else { vec![(0, fail)] };
+                let otherwise = if ne { fail } else { ok };
+                self.terminate(TermKind::SwitchInt { discr: Operand::Copy(Place::local(eq)), targets, otherwise }, span);
                 self.switch_to(fail);
-                // 失敗時のメッセージ：left / right を Debug で表示
+                // 失敗時のメッセージ：利用者のメッセージ（あれば）と、left / right を Debug で表示
                 let fmt_ty = Ty::new(TyKind::Adt(self.lang_fn("Formatter"), empty_substs()));
                 let f = self.new_local(fmt_ty.clone(), true, None, span, false);
                 let newf = self.fn_const(self.lang_fn("fmt_new"), empty_substs());
@@ -2608,8 +2612,21 @@ impl<'a> Builder<'a> {
                 let write_str = self.lang_fn("fmt_write_str");
                 let res_ty = self.tcx.fn_sig(write_str).output.clone();
                 let (dm, ds) = fi.arg_fns[1].clone();
+                let head = if ne { "assertion `left != right` failed" } else { "assertion `left == right` failed" };
+                {
+                    let fr = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, fmt_ty.clone()), span);
+                    self.assign(Place::local(fr), Rvalue::Ref(BorrowKind::Mut, Place::local(f)), span);
+                    let out = self.temp(res_ty.clone(), span);
+                    let func = self.fn_const(write_str, empty_substs());
+                    let lit = if args.len() > 2 { self.str_const(&format!("{}: ", head)) } else { self.str_const(head) };
+                    self.call(func, vec![Operand::Move(Place::local(fr)), lit], Place::local(out), false, span);
+                }
+                // 利用者のメッセージ（`assert_eq(a, b, "書式", 引数…)`）は失敗したときだけ評価する
+                if args.len() > 2 {
+                    self.fmt_pieces(e, args, span, Place::local(f));
+                }
                 let parts: Vec<(Option<&str>, Option<Local>)> = vec![
-                    (Some("assertion `left == right` failed\n  left: "), None),
+                    (Some("\n  left: "), None),
                     (None, Some(ra)),
                     (Some("\n right: "), None),
                     (None, Some(rb)),

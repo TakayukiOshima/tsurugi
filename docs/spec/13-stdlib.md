@@ -23,7 +23,7 @@
 |---|---|
 | 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
 | トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `ToString` `From` `Into` `AsRef` `TryFrom` `TryInto` `FromStr` `Hash` |
-| 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `matches` `unreachable` `todo` |
+| 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `assert_ne` `matches` `unreachable` `todo` |
 
 利用者の定義はプレリュードの名前を隠す（§3.10）。
 
@@ -55,7 +55,8 @@
 | `writeln(dst, fmt, args…)` / `writeln(dst)` | `write` と同じ | `write` の後に改行を書く（§13.3.1） |
 | `panic(fmt, args…)` | `!` | パニックする（§9.5） |
 | `assert(cond)` / `assert(cond, fmt, args…)` | `()` | `cond` が `false` ならパニックする |
-| `assert_eq(a, b)` | `()` | `a != b` ならパニックし、両方の値を `Debug` で示す |
+| `assert_eq(a, b)` / `assert_eq(a, b, fmt, args…)` | `()` | `a != b` ならパニックし、両方の値を `Debug` で示す。書式があれば、失敗したときだけ評価して `assertion `left == right` failed: メッセージ` の形で示す（v1.131） |
+| `assert_ne(a, b)` / `assert_ne(a, b, fmt, args…)` | `()` | `a == b` ならパニックする。表示は `assert_eq` と同じで、見出しが `assertion `left != right` failed` になる（v1.131） |
 | `matches(e, P)` / `matches(e, P if g)` | `bool` | `e` がパターン `P` に一致し、ガード `g` が真なら `true`（§6.3.1） |
 | `unreachable()` / `todo()` | `!` | 到達しないはずの箇所・未実装の箇所でパニックする |
 

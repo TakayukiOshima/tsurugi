@@ -1,0 +1,5 @@
+// expect: error E2030
+// §13.3：assert_ne は2つの値をとる
+fn main() {
+    assert_ne(1)
+}

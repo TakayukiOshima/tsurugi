@@ -1,0 +1,11 @@
+// §13.3：assert_ne と、assert_eq・assert_ne の書式のメッセージ（成功するときは評価しない）
+fn noisy(n: i32) -> i32 { println("evaluated {}", n); n }
+fn main() {
+    assert_ne(1, 2)
+    assert_ne(String.from("a"), String.from("b"))
+    assert_ne(Some(1), None, "never shown {}", noisy(1))
+    assert_eq([1, 2], [1, 2], "never shown {}", noisy(2))
+    let v: Vec[i32] = Vec.new()
+    assert_ne(v.len(), 1)
+    println("ok")
+}
