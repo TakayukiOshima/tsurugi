@@ -2530,9 +2530,22 @@ impl Tcx {
                 }
             }
         }
+        // 型を解決できなかった（誤りを報告済みの）impl は重なりを調べない。誤りの型はどの型とも単一化するので、
+        // 「衝突する実装」（E2052）が余分に出てしまう
+        let has_err = |imp: &DefId| {
+            self.impls.get(imp).map_or(false, |d| {
+                d.self_ty.has_error() || d.trait_ref.as_ref().map_or(false, |t| t.substs.iter().any(|g| matches!(g, GenericArg::Ty(t) if t.has_error())))
+            })
+        };
         for (tr, imps) in &self.trait_impls {
             for (i, a) in imps.iter().enumerate() {
+                if has_err(a) {
+                    continue;
+                }
                 for b in &imps[i + 1..] {
+                    if has_err(b) {
+                        continue;
+                    }
                     // 一方が他方を特殊化するなら重なってよい（§8.6.1）
                     if self.spec_ancestor(*a, *b) || self.spec_ancestor(*b, *a) {
                         continue;

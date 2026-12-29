@@ -1,0 +1,31 @@
+error[E1007]: cannot find type `ParseIntError` in this scope
+ --> impl_unresolved_no_overlap.tsr:3:19
+  |
+3 | impl From[std.num.ParseIntError] for E {
+  |                   ^^^^^^^^^^^^^ not found in this scope
+  |
+
+error[E1007]: cannot find type `ParseIntError` in this scope
+ --> impl_unresolved_no_overlap.tsr:4:25
+  |
+4 |     fn from(_e: std.num.ParseIntError) -> E { E {} }
+  |                         ^^^^^^^^^^^^^ not found in this scope
+  |
+
+error[E1007]: cannot find type `NoSuch` in this scope
+ --> impl_unresolved_no_overlap.tsr:8:12
+  |
+8 | impl T for NoSuch {}
+  |            ^^^^^^ not found in this scope
+  |
+
+error[E2052]: conflicting implementations of trait `T` for type `S`
+  --> impl_unresolved_no_overlap.tsr:10:1
+   |
+ 9 | impl T for S {}
+   | --------------- first implementation here
+10 | impl T for S {}
+   | ^^^^^^^^^^^^^^^ 
+   |
+
+aborting due to 4 previous error(s)
