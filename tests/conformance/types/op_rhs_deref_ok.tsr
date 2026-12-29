@@ -1,0 +1,12 @@
+// expect: ok
+// §8.7 条項 3a：String + &String は Add[&str] を使い、結果は String
+fn join(a: &String, b: &String) -> String {
+    let mut s = a.clone() + &b
+    s += &a
+    s
+}
+fn main() {
+    let x = String.from("x")
+    let r: String = join(&x, &String.from("y"))
+    println("{}", r)
+}
