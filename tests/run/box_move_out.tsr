@@ -1,0 +1,58 @@
+// §7.2a：Box の中身のムーブ（*b・引数・戻り値・値で取るメソッド・フィールド・**b・match・if let・let の分解・クロージャ）
+@derive(Debug)
+struct S { a: String, b: String, n: i32 }
+impl S { fn eat(self) -> String { self.a + &self.b } }
+struct D { name: String }
+impl Drop for D { fn drop(&mut self) { println("drop {}", self.name) } }
+enum Tree[T] { Leaf, Node(Box[Tree[T]], T, Box[Tree[T]]) }
+impl[T: Ord + Copy] Tree[T] {
+    fn insert(self, v: T) -> Tree[T] {
+        match self {
+            Tree.Leaf => Tree.Node(Box.new(Tree.Leaf), v, Box.new(Tree.Leaf))
+            Tree.Node(l, x, r) => if v < x { Tree.Node(Box.new(l.insert(v)), x, r) } else { Tree.Node(l, x, Box.new(r.insert(v))) }
+        }
+    }
+    fn walk(&self, out: &mut Vec[T]) { if let Tree.Node(l, x, r) = self { l.walk(out); out.push(*x); r.walk(out) } }
+}
+fn take(b: Box[String]) -> String { *b }
+fn unbox2(b: Box[Box[S]]) -> S { **b }
+fn main() {
+    let b = Box.new(String.from("x"))
+    let s = *b
+    println("{} {}", s, take(Box.new(String.from("y"))))
+    let bs = Box.new(S { a: String.from("p"), b: String.from("q"), n: 1 })
+    println("{}", bs.eat())
+    // フィールドをムーブすると、残りのフィールドは取り出した時点の文の終わりで解放される
+    let bd = Box.new((D { name: String.from("first") }, D { name: String.from("second") }))
+    let f = bd.0
+    println("got {}", f.name)
+    // 分解
+    let bx = Box.new(S { a: String.from("m"), b: String.from("n"), n: 2 })
+    let S { a, b: bb, n } = *bx
+    println("{} {} {}", a, bb, n)
+    // 借りるだけなら Box は残る
+    let keep = Box.new(S { a: String.from("k"), b: String.from("l"), n: 3 })
+    let S { ref a, .. } = *keep
+    println("{} {:?}", a, keep)
+    // match で中身を移す
+    let o: Box[Option[String]] = Box.new(Some(String.from("inner")))
+    match *o {
+        Some(v) => println("some {}", v)
+        None => println("none")
+    }
+    if let Some(v) = *Box.new(Some(D { name: String.from("iflet") })) { println("if let {}", v.name) }
+    let mut t = Tree.Leaf
+    for x in [5, 2, 8, 1, 9] { t = t.insert(x) }
+    let mut out = Vec.new()
+    t.walk(&mut out)
+    println("{:?}", out)
+    println("{:?}", unbox2(Box.new(Box.new(S { a: String.from("u"), b: String.new(), n: 4 }))))
+    // Copy の中身は Box を移さない
+    let c = Box.new(7)
+    let x = *c
+    println("{} {}", x, c)
+    let bc = Box.new(String.from("closure"))
+    let f = move || *bc
+    println("{}", f())
+    println("end")
+}

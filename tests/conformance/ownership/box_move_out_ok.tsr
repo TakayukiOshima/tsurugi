@@ -1,0 +1,16 @@
+// expect: ok
+// §7.2a：*b は Box ごとムーブして中身を取り出す。Copy の中身や、借りるだけの分解では Box は残る
+struct P { name: String, n: i32 }
+impl P { fn into_name(self) -> String { self.name } }
+fn open(b: Box[P]) -> (String, i32) { let P { name, n } = *b; (name, n) }
+fn main() {
+    let b = Box.new(P { name: String.from("a"), n: 1 })
+    let k = b.n
+    let P { ref name, .. } = *b
+    println("{} {}", k, name)
+    let s: String = b.into_name()
+    let mut c = Box.new(String.from("c"))
+    let t = *c
+    c = Box.new(t + "!")
+    println("{} {} {:?}", s, c, open(Box.new(P { name: String.from("o"), n: 2 })))
+}

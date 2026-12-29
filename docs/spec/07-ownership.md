@@ -38,6 +38,36 @@ fn main() {
 
 `clone()` で値を複製すれば、両方を使い続けられる。
 
+### 7.2a Box の中身のムーブ
+
+`Box[T]` の中身は `*b` で値としてムーブできる（v1.128）。中身が `Copy` でない値として使われる（変数の初期化・代入・引数・戻り値など）とき、`Box` そのものをムーブして中身を取り出す（`Box.into_inner(b)` と同じ）。以後 `b` は使えない（E3001。代入し直せば再び使える）。
+
+```tsurugi
+enum List { Nil, Cons(String, Box[List]) }
+fn last(l: List) -> Option[String] {
+    match l {
+        List.Nil => None
+        List.Cons(s, rest) => match *rest {     // 中身を移して照合する
+            List.Nil => Some(s)
+            more => last(more)
+        }
+    }
+}
+fn main() {
+    let b = Box.new(String.from("x"))
+    let s = *b                                  // b はムーブされた
+    let l = List.Cons(String.from("a"), Box.new(List.Cons(String.from("b"), Box.new(List.Nil))))
+    assert(s == "x" && last(l) == Some(String.from("b")))
+}
+```
+
+1. 中身をムーブするのは、`*b` のほか、`Box` を自動で参照外しする式が値として使われるときである。`self` を値で取るメソッドの受け手（`b.consume()`）、`Box` の中の構造体のフィールド（`b.f`・`(*b).f`）、`Box[Box[T]]` の `**b` がこれに当たる。
+2. `match`・`if let`・`let` の対象が `Box` の中身で、パターンに値でムーブする束縛があれば、`Box` ごとムーブして中身を照合する。値でムーブする束縛がなければ（`ref` の束縛や `Copy` の値だけなら）、中身を借りて照合し、`Box` は残る。
+3. 中身が `Copy` なら複製するだけで、`Box` はムーブしない。参照の先の `Box`（`&Box[T]`）から中身をムーブすることはできない（E3013）。借用されている `Box` の中身はムーブできない（E3006）。
+4. クロージャの本体が `Box` の中身をムーブすれば、そのクロージャは `Box` を値で捕捉し、`FnOnce` になる。
+5. Rust と違い、中身の一部（フィールド）だけをムーブしても `Box` 全体をムーブする。残りのフィールドは、取り出した式を含む文の終わりで drop され、同じ `Box` から別のフィールドをもう一度ムーブすることはできない（E3001）。複数のフィールドを取り出すには `let S { a, b, .. } = *bx` のように分解する。`*b = v` で中身を入れ直すこともできない（`b = Box.new(v)` と書く）。
+6. `Box[dyn Trait]` などの大きさの決まらない中身はムーブできない（`Box[dyn FnOnce…]` の呼出しは §8.10.6）。
+
 ## 7.3 drop（後始末）
 
 1. 所有者の寿命が終わるとき、その値が `Drop` を実装していれば `Drop.drop(&mut 値)` を呼び、その後でフィールド・要素を再帰的に drop する。`Drop` を実装しない型でも、drop が必要なフィールドを持てば、それらを drop する。

@@ -531,8 +531,11 @@ impl<'a> Builder<'a> {
         self.val_to_place(v, &t, self.span(e))
     }
     fn expr_operand(&mut self, e: ExprId) -> Operand {
-        let v = self.lower_adjusted(e, false);
         let t = self.tr.expr_ty_adjusted(e);
+        if self.box_move_needed(e, &t) {
+            return Operand::Move(self.box_move_place(e));
+        }
+        let v = self.lower_adjusted(e, false);
         self.val_to_operand(v, &t, self.span(e))
     }
     fn expr_into(&mut self, dest: Place, e: ExprId) {
@@ -543,8 +546,13 @@ impl<'a> Builder<'a> {
                 return;
             }
         }
-        let v = self.lower_adjusted(e, false);
         let t = self.tr.expr_ty_adjusted(e);
+        if self.box_move_needed(e, &t) {
+            let p = self.box_move_place(e);
+            self.assign(dest, Rvalue::Use(Operand::Move(p)), span);
+            return;
+        }
+        let v = self.lower_adjusted(e, false);
         let rv = match v {
             Val::Place(p) => Rvalue::Use(if self.is_copy(&t) { Operand::Copy(p) } else { Operand::Move(p) }),
             Val::Rv(rv) => rv,
@@ -554,6 +562,94 @@ impl<'a> Builder<'a> {
             return;
         }
         self.assign(dest, rv, span);
+    }
+
+    /// Deref の実装が Box のものか（Deref のトレイト引数の Self が Box）
+    fn is_box_deref(&self, substs: &Substs) -> bool {
+        matches!(substs.first(), Some(GenericArg::Ty(t)) if matches!(t.kind(), TyKind::Adt(d, _) if Some(*d) == self.tcx.lang("Box")))
+    }
+
+    /// 式が Box の中身（またはその中のフィールド）を指す場所の式か（§7.2a）。
+    /// `*b`（b: Box[T]）、Box を自動で参照外しするフィールド・メソッドの受け手（`b.f`・`b.m()` で self を値で取る）、
+    /// およびそれらのフィールド
+    fn box_move_path(&self, e: ExprId) -> bool {
+        let adj = self.tr.adjustments.get(&e).cloned().unwrap_or_default();
+        if !adj.is_empty() {
+            return adj.iter().all(|a| matches!(a, Adjust::Deref(Some((_, s, _))) if self.is_box_deref(s)));
+        }
+        match &self.hir.expr(e).kind {
+            ExprKind::Unary(AUnOp::Deref, _) => self.tr.deref_overloads.get(&e).is_some_and(|(_, s)| self.is_box_deref(s)),
+            ExprKind::Field(b, _) | ExprKind::TupleField(b, _) => self.box_move_path(*b),
+            _ => false,
+        }
+    }
+
+    /// 式の値をムーブするのに、Box の中身を取り出す必要があるか（Copy でない、大きさの決まった値）
+    fn box_move_needed(&self, e: ExprId, t: &Ty) -> bool {
+        !self.is_copy(t) && !matches!(t.kind(), TyKind::Dyn(..) | TyKind::Str | TyKind::Slice(_)) && self.box_move_path(e)
+    }
+
+    /// Box.into_inner(op) の結果を入れた一時変数（スコープの終わりに drop する）
+    fn box_into_inner(&mut self, op: Operand, target: &Ty, span: Span) -> Place {
+        let t = self.temp(target.clone(), span);
+        let f = self.fn_const(self.lang_fn("box_into_inner"), vec![GenericArg::Ty(target.clone())].into());
+        self.call(f, vec![op], Place::local(t), false, span);
+        self.scopes.last_mut().unwrap().push(t);
+        Place::local(t)
+    }
+
+    /// box_move_path の式を、Box ごとムーブして中身を取り出した場所として作る（§7.2a）
+    fn box_move_place(&mut self, e: ExprId) -> Place {
+        let span = self.span(e);
+        let adj = self.tr.adjustments.get(&e).cloned().unwrap_or_default();
+        if !adj.is_empty() {
+            let ty0 = self.ety(e);
+            let mut place = if self.box_move_path_unadjusted(e) {
+                self.box_move_place_unadjusted(e)
+            } else {
+                let v = self.lower_unadjusted(e, false);
+                self.val_to_place(v, &ty0, span)
+            };
+            for a in adj {
+                if let Adjust::Deref(Some((_, _, target))) = a {
+                    place = self.box_into_inner(Operand::Move(place), &target, span);
+                }
+            }
+            return place;
+        }
+        self.box_move_place_unadjusted(e)
+    }
+    fn box_move_path_unadjusted(&self, e: ExprId) -> bool {
+        match &self.hir.expr(e).kind {
+            ExprKind::Unary(AUnOp::Deref, _) => self.tr.deref_overloads.get(&e).is_some_and(|(_, s)| self.is_box_deref(s)),
+            ExprKind::Field(b, _) | ExprKind::TupleField(b, _) => self.box_move_path(*b),
+            _ => false,
+        }
+    }
+    fn box_move_place_unadjusted(&mut self, e: ExprId) -> Place {
+        let span = self.span(e);
+        let ty = self.ety(e);
+        match self.hir.expr(e).kind.clone() {
+            ExprKind::Unary(AUnOp::Deref, x) => {
+                let op = self.expr_operand(x);
+                self.box_into_inner(op, &ty, span)
+            }
+            ExprKind::Field(b, _) | ExprKind::TupleField(b, _) => {
+                let idx = self.tr.field_idx.get(&e).copied().unwrap_or(0);
+                let bp = self.box_move_place(b);
+                bp.field(idx as u32, ty)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// match・if let・let の対象の場所。パターンが値をムーブし、対象が Box の中身なら Box ごと取り出す（§7.2a）
+    fn scrut_place(&mut self, s: ExprId, pats: &[PatId]) -> Place {
+        let t = self.tr.expr_ty_adjusted(s);
+        if pats.iter().any(|p| self.pat_moves(*p)) && self.box_move_needed(s, &t) {
+            return self.box_move_place(s);
+        }
+        self.expr_place(s, false)
     }
 
     fn lower_adjusted(&mut self, e: ExprId, mutable: bool) -> Val {
@@ -1417,6 +1513,11 @@ impl<'a> Builder<'a> {
                         let place = self.expr_place(*i, false);
                         self.bind_pat(*pat, place);
                     }
+                    // Box の中身の分解（§7.2a）：ムーブする束縛があれば Box ごと取り出し、なければ中身を借りて束縛する
+                    (None, Some(i)) if self.box_move_path(*i) => {
+                        let place = self.scrut_place(*i, &[*pat]);
+                        self.bind_pat(*pat, place);
+                    }
                     (None, Some(i)) => {
                         let it = self.tr.expr_ty_adjusted(*i);
                         let t = self.new_local(it, false, None, *span, false);
@@ -1944,7 +2045,8 @@ impl<'a> Builder<'a> {
     }
 
     fn lower_match(&mut self, dest: Place, s: ExprId, arms: &[hir::Arm], span: Span) {
-        let sp = self.expr_place(s, false);
+        let pats: Vec<PatId> = arms.iter().map(|a| a.pat).collect();
+        let sp = self.scrut_place(s, &pats);
         let join = self.new_block();
         // 束縛を持つ or パターンは選択肢ごとの腕に展開する
         let mut expanded: Vec<(PatId, &hir::Arm)> = vec![];
@@ -1981,7 +2083,7 @@ impl<'a> Builder<'a> {
                         let f = self.new_block();
                         match self.hir.expr(op).kind.clone() {
                             ExprKind::Let(p, scrut) => {
-                                let gp = self.expr_place(scrut, false);
+                                let gp = self.scrut_place(scrut, &[p]);
                                 self.test_pat(p, gp.clone(), f);
                                 self.guard_mode = true;
                                 self.bind_pat_phase(p, gp.clone(), false);
@@ -2059,7 +2161,7 @@ impl<'a> Builder<'a> {
             match self.hir.expr(op).kind.clone() {
                 ExprKind::Let(p, scrut) => {
                     self.commit_chain(&mut pending, &saved);
-                    let sp = self.expr_place(scrut, false);
+                    let sp = self.scrut_place(scrut, &[p]);
                     self.test_pat(p, sp.clone(), fail);
                     self.guard_mode = true;
                     self.bind_pat_phase(p, sp.clone(), false);

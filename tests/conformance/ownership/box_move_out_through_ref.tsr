@@ -1,0 +1,8 @@
+// expect: error E3013
+// §7.2a 条項 3：参照の先の Box から中身はムーブできない
+fn take(r: &Box[String]) -> String {
+    **r
+}
+fn main() {
+    println("{}", take(&Box.new(String.from("x"))))
+}

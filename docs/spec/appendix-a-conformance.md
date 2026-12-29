@@ -104,6 +104,7 @@
 | §6 配列パターン | 長さが未定の配列を .. のないパターンで照合すると要素の数が長さになる（array_windows・array_chunks・get_disjoint_mut・from_fn、3 バックエンド）、決まった後の別の長さは E2070 | run/array_pattern_len_infer、generics/array_pattern_infer_len_ok、types/array_pattern_infer_len_mismatch |
 | §7.2 | ムーブ・コピー | conformance/ownership/clone_fixes_move、copy_types、ui/use_after_move、borrowck-reject/use_after_move、move_in_loop、partial_move、move_out_of_ref、move_while_borrowed |
 | §7.3 | drop の順序・drop フラグ・部分ムーブ後の drop・一時値の延長 | run/ownership_drop、closures_drop、temp_lifetime、conformance/ownership/partial_move_then_borrow、ui/temporary_dropped、borrowck-reject/temporary_dropped |
+| §7.2a | Box の中身のムーブ（`*b`・引数・戻り値・値で取るメソッドの受け手・フィールド・`**b`・match・if let・let の分解、借りるだけなら Box は残る、Copy の中身、クロージャの捕捉、残りのフィールドの drop、3 バックエンド）、ムーブ後の使用は E3001、借用中は E3006、`&Box` からは E3013 | run/box_move_out、ownership/box_move_out_ok、ownership/box_move_out_twice、ownership/box_move_out_through_ref |
 | §7.4 | 借用規則 | ui/borrow_conflict、borrowck-reject/mut_while_shared、two_mut_borrows、use_while_mut_borrowed、assign_while_borrowed、assign_through_shared、mut_borrow_of_immutable |
 | §7.5 | NLL・二段階借用・反復子の無効化 | conformance/ownership/nll_ok、two_phase、borrowck-reject/iterator_invalidation、for_shared_ref_invalidation、for_mut_ref_invalidation、into_iter_held_across_push、iter_mut_aliasing |
 | §7.6〜§7.8 | ライフタイム | conformance/ownership/lifetime_elision、missing_lifetime_pub、borrowck-reject/dangling_scope、escaping_via_vec、return_ref_to_local、struct_holding_ref_outlives、lifetime_mismatch、implied_outlives_caller、conformance/ownership/implied_outlives、cell_invariant |
