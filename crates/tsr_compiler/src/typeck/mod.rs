@@ -4200,10 +4200,10 @@ impl<'a> FnCtxt<'a> {
         if kind == Builtin::Asm {
             return self.check_asm(args, span);
         }
-        let (fmt_start, ret) = match kind {
+        let (fmt_start, mut ret) = match kind {
             Builtin::Print | Builtin::Println | Builtin::Eprint | Builtin::Eprintln => (0, Ty::unit()),
             Builtin::Format => (0, self.tcx.string_ty()),
-            Builtin::Write => (1, self.fmt_result_ty()),
+            Builtin::Write | Builtin::Writeln => (1, self.fmt_result_ty()),
             Builtin::Panic | Builtin::Unreachable | Builtin::Todo => (0, Ty::never()),
             Builtin::Assert => (1, Ty::unit()),
             Builtin::AssertEq => (2, Ty::unit()),
@@ -4213,20 +4213,44 @@ impl<'a> FnCtxt<'a> {
         if self.comptime_floor.is_some() && matches!(kind, Builtin::Print | Builtin::Println | Builtin::Eprint | Builtin::Eprintln) {
             self.err(Diagnostic::error("E4002", "comptime-io").arg("name", format!("{:?}", kind).to_lowercase()).span(span));
         }
-        if kind == Builtin::Write {
-            // 書込み先は &mut W（W: std.fmt.Write）。値は移さず再借用する（§13.3.1）
+        if matches!(kind, Builtin::Write | Builtin::Writeln) {
+            // 書込み先は &mut W。値は移さず再借用する。W が std.fmt.Write を実装せず std.io.Write を実装する
+            // （その見込みがある）なら io の書込みにし、Result[(), std.io.Error] を返す（§13.3.1）
+            let name = if kind == Builtin::Write { "write" } else { "writeln" };
             match args.first() {
                 Some(d) => {
                     let dt = self.check_expr(*d);
                     let w = self.inf.new_var();
                     let want = Ty::mk_ref(Region::Erased, Mutbl::Mut, w.clone());
                     if self.demand_eq(self.span(*d), &want, &dt) {
-                        if let Some(tr) = self.tcx.lang("FmtWrite") {
+                        let wr = self.resolve(&w);
+                        let io = match (self.tcx.lang("FmtWrite"), self.tcx.lang("IoWrite"), self.tcx.lang("Result"), self.tcx.lang("IoError")) {
+                            (Some(fw), Some(iw), Some(_), Some(_)) if !matches!(wr.kind(), TyKind::Infer(InferTy::Var(_))) => {
+                                let mut probe = self.inf.clone();
+                                let no_fmt = matches!(
+                                    self.tcx.select(&mut probe, &self.env, &TraitRef { def: fw, substs: vec![GenericArg::Ty(wr.clone())].into() }),
+                                    SelectResult::NoImpl
+                                );
+                                let mut probe = self.inf.clone();
+                                no_fmt
+                                    && !matches!(
+                                        self.tcx.select(&mut probe, &self.env, &TraitRef { def: iw, substs: vec![GenericArg::Ty(wr.clone())].into() }),
+                                        SelectResult::NoImpl
+                                    )
+                            }
+                            _ => false,
+                        };
+                        let tn = if io { "IoWrite" } else { "FmtWrite" };
+                        if let Some(tr) = self.tcx.lang(tn) {
                             self.register(TraitRef { def: tr, substs: vec![GenericArg::Ty(w)].into() }, self.span(*d));
+                        }
+                        if io {
+                            let (r, ie) = (self.tcx.lang("Result").unwrap(), self.tcx.lang("IoError").unwrap());
+                            ret = Ty::new(TyKind::Adt(r, vec![GenericArg::Ty(Ty::unit()), GenericArg::Ty(Ty::new(TyKind::Adt(ie, empty_substs())))].into()));
                         }
                     }
                 }
-                None => self.err(Diagnostic::error("E2030", "typeck-arg-count").arg("name", "write").arg("expected", 2).arg("found", 0).span(span)),
+                None => self.err(Diagnostic::error("E2030", "typeck-arg-count").arg("name", name).arg("expected", if kind == Builtin::Write { 2 } else { 1 }).arg("found", 0).span(span)),
             }
         }
         if kind == Builtin::Assert {
@@ -4413,8 +4437,14 @@ impl<'a> FnCtxt<'a> {
                 *p = FmtPiece::Arg(FmtHole { index, func, plain: spec.is_plain(), fill: spec.fill, flags, width, precision });
             }
             pieces.retain(|p| !matches!(p, FmtPiece::Lit(l) if l.is_empty()));
-        } else if kind != Builtin::Assert && kind != Builtin::AssertEq && kind != Builtin::Unreachable && kind != Builtin::Todo && kind != Builtin::Println && kind != Builtin::Eprintln {
+        } else if kind != Builtin::Assert && kind != Builtin::AssertEq && kind != Builtin::Unreachable && kind != Builtin::Todo && kind != Builtin::Println && kind != Builtin::Eprintln && kind != Builtin::Writeln {
             self.err(Diagnostic::error("E2060", "typeck-fmt-not-literal").span(span));
+        }
+        if kind == Builtin::Writeln && !args.is_empty() {
+            match pieces.last_mut() {
+                Some(FmtPiece::Lit(l)) => l.push('\n'),
+                _ => pieces.push(FmtPiece::Lit("\n".into())),
+            }
         }
         self.res.fmt_info.insert(e, FmtInfo { pieces, arg_fns, first_arg: fmt_start });
         ret

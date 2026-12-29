@@ -1,0 +1,7 @@
+// expect: error E2020
+// §13.3.1 条項 6：書込み先が std.fmt.Write も std.io.Write も実装しなければ E2020
+struct S {}
+fn main() {
+    let mut s = S {}
+    let _ = writeln(&mut s, "x")
+}

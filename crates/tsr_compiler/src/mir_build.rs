@@ -2358,7 +2358,9 @@ impl<'a> Builder<'a> {
             self.call(newf, vec![], Place::local(f), false, span);
             self.fmt_pieces(e, args, span, Place::local(f));
             let a = reborrow(self);
-            let wt = self.fn_const(self.lang_fn("fmt_write_to"), vec![GenericArg::Ty(inner.clone())].into());
+            // 結果が Result[(), std.io.Error] なら std.io.Write への書込み（§13.3.1）
+            let io = matches!(self.tr.expr_ty(e).kind(), TyKind::Adt(_, s) if matches!(s.get(1), Some(GenericArg::Ty(t)) if matches!(t.kind(), TyKind::Adt(d, _) if self.tcx.lang.get("IoError") == Some(d))));
+            let wt = self.fn_const(self.lang_fn(if io { "io_write_fmt" } else { "fmt_write_to" }), vec![GenericArg::Ty(inner.clone())].into());
             self.call(wt, vec![a, Operand::Move(Place::local(f))], dest, false, span);
         }
     }
@@ -2443,7 +2445,7 @@ impl<'a> Builder<'a> {
                 let ff = self.fn_const(self.lang_fn("fmt_finish"), empty_substs());
                 self.call(ff, vec![Operand::Move(Place::local(f))], dest, false, span);
             }
-            Builtin::Write => self.lower_write(dest, e, args, span),
+            Builtin::Write | Builtin::Writeln => self.lower_write(dest, e, args, span),
             Builtin::Panic => {
                 let Some(f) = self.build_formatter(e, args, span) else { return };
                 self.panic_with(f, span);

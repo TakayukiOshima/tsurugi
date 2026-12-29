@@ -8149,6 +8149,11 @@ pub trait Read
 - `fn by_ref(&mut self) -> &mut Self` — 所有権を渡さずにアダプタで包むための可変参照
 
 ```tsurugi
+pub fn write_fmt_to[W: Write](w: &mut W, f: std.fmt.Formatter) -> Result[(), Error]
+```
+`std.io.Write` への組込みの `write`・`writeln`（§13.3.1）：書式化した結果をまとめて write_all で書く
+
+```tsurugi
 pub trait Write
 ```
 書込み先。`write` は buf の先頭から書いて、書いたバイト数を返す

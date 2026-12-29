@@ -1,0 +1,11 @@
+hello 1 "x"
+no newline 
+line 0: 0
+line 1: 1
+line 2: 4
+
+"P[\n  7]\nend"
+true 32
+buffered 42
+[log] dyn
+[exit 0]
