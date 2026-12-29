@@ -1,0 +1,9 @@
+// expect: ok
+// §13.5：[N]char・&[N]char・&[]char は Pattern を実装する
+fn fields(s: &str, seps: &[]char) -> Vec[String] { s.split(seps).map(|x| x.to_string()).collect() }
+fn main() {
+    let v: Vec[&str] = "a,b;c".split([',', ';']).collect()
+    assert(v.len() == 3)
+    assert(fields("1 2\t3", &[' ', '\t']).len() == 3)
+    assert("..x..".trim_matches(&['.']) == "x")
+}

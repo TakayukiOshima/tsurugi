@@ -1,0 +1,17 @@
+// §13.5：文字の配列・スライスを文字列のパターンにする（どれかの文字と等しい1文字に一致）
+fn main() {
+    let s = "a,b;c d"
+    let v: Vec[&str] = s.split([',', ';', ' ']).collect()
+    println("{:?}", v)
+    let set = [',', ';']
+    println("{:?}", s.split(&set).collect[Vec[&str]]())
+    let sl: &[]char = &set
+    println("{:?} {:?}", s.find(sl), s.rfind([',', ';']))
+    println("{}", "--x--".trim_matches(['-']))
+    println("{:?}", "xa,b".strip_prefix(['x', 'y']))
+    println("{}", "a1b2".replace(['1', '2'], "_"))
+    println("{}", "héllo,wörld".split([',', 'ö']).count())
+    println("{:?}", "a,b".split_once([',']))
+    println("{}", s.contains([';']) && !s.starts_with(['b']))
+    println("{:?}", "a-b_c".rsplit(['-', '_']).collect[Vec[&str]]())
+}

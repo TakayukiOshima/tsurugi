@@ -2796,7 +2796,7 @@ pub struct Chars['a]
 ```tsurugi
 pub trait Pattern
 ```
-文字列の中を探すパターン。`&str`（部分文字列）・`char`（1文字）・`FnMut(char) -> bool`（条件を満たす1文字）・ `&String`・`&&str` が実装する。空の文字列は、すべての文字の境界に長さ 0 で一致する
+文字列の中を探すパターン。`&str`（部分文字列）・`char`（1文字）・`FnMut(char) -> bool`（条件を満たす1文字）・ `[N]char`・`&[N]char`・`&[]char`（どれかの文字）・`&String`・`&&str` が実装する。空の文字列は、すべての文字の境界に長さ 0 で一致する
 
 - `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]` — s のバイト位置 from（文字の境界）以降で最初に一致する範囲 (始まり, 終わり)
 - `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]` — s の中で、終わりがバイト位置 to（文字の境界）以下の、最後に一致する範囲
@@ -2832,6 +2832,27 @@ pub trait Pattern
 - `fn suffix_len(&mut self, s: &str) -> Option[usize]`
 
 **`impl[F: FnMut(char) -> bool] Pattern for F`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+**`impl[comptime N: usize] Pattern for [N]char`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+**`impl['b, comptime N: usize] Pattern for &'b [N]char`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+**`impl['b] Pattern for &'b []char`**
 
 - `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
 - `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
