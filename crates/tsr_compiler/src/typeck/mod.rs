@@ -1468,11 +1468,11 @@ impl<'a> FnCtxt<'a> {
                     // なければ Op で a = a op b と同じ意味（a は Copy かムーブ後再代入。Output は a の型）
                     let rt0 = self.check_expr_with(*r, Expect::Has(lt.clone()));
                     let rt = self.auto_deref_prim(*r, &rt0);
-                    match self.lookup_op_trait(*op, &lts, &rt, span, true) {
+                    match self.lookup_op_trait_coerced(*op, &lts, *r, &rt, span, true) {
                         Some((k, _)) => {
                             self.res.op_kinds.insert(e, k);
                         }
-                        None => match self.lookup_op_trait(*op, &lts, &rt, span, false) {
+                        None => match self.lookup_op_trait_coerced(*op, &lts, *r, &rt, span, false) {
                             Some((k, out)) => {
                                 self.demand_eq(span, &lts, &out);
                                 self.res.op_kinds.insert(e, k);
@@ -3015,6 +3015,40 @@ impl<'a> FnCtxt<'a> {
         Some((OpKind::Overloaded { method: m, substs: trf.substs, by_ref: assign, negate: false }, out))
     }
 
+    /// 演算子のトレイトを探し、右辺の型 rt では見つからず rt が参照なら、右辺を参照外し（組込みの `*`・Deref・配列 → スライス）
+    /// した先 U の `&U` で探し直す（`String + &String` → `Add[&str]`。§8.7）。見つかれば右辺 b に調整を付ける
+    fn lookup_op_trait_coerced(&mut self, op: BinOp, lt: &Ty, b: ExprId, rt: &Ty, span: Span, assign: bool) -> Option<(OpKind, Ty)> {
+        if let Some(r) = self.lookup_op_trait(op, lt, rt, span, assign) {
+            return Some(r);
+        }
+        let rs = self.shallow(rt);
+        if !matches!(rs.kind(), TyKind::Ref(..)) || lt.has_error() || rs.has_error() {
+            return None;
+        }
+        let (tn, _) = Self::op_trait_name(op)?;
+        let tn = if assign { format!("{tn}Assign") } else { tn.to_string() };
+        let tr = self.tcx.lang(&tn)?;
+        for (u, adj) in self.autoderef_steps(&rs, span).into_iter().skip(1) {
+            let u = self.shallow(&u);
+            if matches!(u.kind(), TyKind::Ref(..) | TyKind::Infer(InferTy::Var(_))) {
+                continue;
+            }
+            let cand = Ty::mk_ref(Region::Erased, Mutbl::Not, u);
+            let trf = TraitRef { def: tr, substs: vec![GenericArg::Ty(lt.clone()), GenericArg::Ty(cand.clone())].into() };
+            let mut probe = self.inf.clone();
+            if !matches!(self.tcx.select(&mut probe, &self.env, &trf), SelectResult::Ok(_)) {
+                continue;
+            }
+            let r = self.lookup_op_trait(op, lt, &cand, span, assign)?;
+            for x in adj {
+                self.add_adjust(b, x);
+            }
+            self.add_adjust(b, Adjust::Borrow(Mutbl::Not));
+            return Some(r);
+        }
+        None
+    }
+
     /// 演算子のトレイトが見つからない二項演算の誤り
     fn binop_unsupported(&mut self, op: BinOp, assign: bool, lt: &Ty, rt: &Ty, span: Span) {
         let rs = self.resolve(rt);
@@ -3165,7 +3199,7 @@ impl<'a> FnCtxt<'a> {
                 if Self::is_overloadable(&ls) {
                     let rt0 = self.check_expr_with(b, Expect::Has(lt.clone()));
                     let rt = self.auto_deref_prim(b, &rt0);
-                    return match self.lookup_op_trait(op, &ls, &rt, span, false) {
+                    return match self.lookup_op_trait_coerced(op, &ls, b, &rt, span, false) {
                         Some((k, out)) => {
                             self.res.op_kinds.insert(e, k);
                             out

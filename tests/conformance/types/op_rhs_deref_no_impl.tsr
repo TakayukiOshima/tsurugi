@@ -1,0 +1,7 @@
+// expect: error E2025
+// §8.7 条項 3a：参照外しした先のどれにも実装がなければ E2025（String + &Vec[u8]）
+fn main() {
+    let s = String.from("a")
+    let v: Vec[u8] = Vec.new()
+    let _t = s + &v
+}

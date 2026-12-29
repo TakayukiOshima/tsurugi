@@ -1,0 +1,26 @@
+// §8.7 条項 3a：二項演算子・複合代入の右辺 &T を、実装が見つかるまで参照外しした &U にする
+use std.ops.{Add, AddAssign}
+@derive(Debug, Clone, Copy)
+struct V { x: i32 }
+impl['a] Add[&'a V] for V { type Output = V; fn add(self, o: &V) -> V { V { x: self.x + o.x } } }
+struct W { v: V }
+impl std.ops.Deref for W { type Target = V; fn deref(&self) -> &V { &self.v } }
+fn main() {
+    let a = String.from("a")
+    let b = String.from("b")
+    let c = a.clone() + &b
+    let d = c.clone() + &&b + &String.from("!")
+    let mut e = String.new()
+    e += &d
+    e += &&a
+    let bx: Box[String] = Box.new(String.from("[box]"))
+    e += &bx
+    let f = e.clone() + &bx
+    println("{} {} {} {}", c, d, e, f)
+    // 利用者の型でも同じ：Add[&V] に &W（Deref で V）を渡す
+    let w = W { v: V { x: 5 } }
+    let v = V { x: 1 } + &w
+    let m = &mut String.from("m")
+    let g = String.from("g") + &m
+    println("{:?} {} {}", v, g, b)
+}
