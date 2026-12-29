@@ -1,0 +1,46 @@
+// §6.5 条項 1a：ref・ref mut は対象を移さずに借用して束縛する（照合の後も対象を使える）
+struct P { name: String, n: i32 }
+enum E { A(String), B { s: String, k: i32 } }
+fn main() {
+    // 所有する値を移さずに借用して照合する
+    let o: Option[String] = Some(String.from("hi"))
+    match o {
+        Some(ref s) => println("borrowed {}", s)
+        None => {}
+    }
+    println("still own {:?}", o)
+    // ref mut で中身を書き換える
+    let mut v: Option[Vec[i32]] = Some(Vec.new())
+    if let Some(ref mut xs) = v { xs.push(1); xs.push(2) }
+    println("{:?}", v)
+    // 構造体の省略形
+    let mut p = P { name: String.from("a"), n: 1 }
+    let P { ref name, ref mut n } = p
+    *n += 10
+    println("{} {}", name, n)
+    println("{} {}", p.name, p.n)
+    // let ref
+    let ref r = p.name
+    println("{}", r.len())
+    // @ と組み合わせる
+    let e = E.B { s: String.from("bee"), k: 3 }
+    match e {
+        E.A(ref s) => println("A {}", s)
+        E.B { ref s, k: ref kk @ 1..=5 } => println("B {} {}", s, kk)
+        E.B { .. } => println("other")
+    }
+    match e { E.B { s, .. } => println("moved {}", s), _ => {} }
+    // スライスの残りを参照で
+    let arr = [String.from("x"), String.from("y"), String.from("z")]
+    let [ref first, ref rest @ ..] = arr
+    println("{} {}", first, rest.len())
+    println("{}", arr[2])
+    // タプルの一部だけ ref
+    let t = (String.from("l"), String.from("r"))
+    let (ref l, r) = t
+    println("{} {}", l, r)
+    // ref は名前としても使える
+    let ref_ = 1
+    let x = { let r#ref = 2; r#ref + ref_ }
+    println("{}", x)
+}

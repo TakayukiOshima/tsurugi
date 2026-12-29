@@ -4550,7 +4550,12 @@ impl<'a> FnCtxt<'a> {
             PatKind::Wild | PatKind::Error => expected.clone(),
             PatKind::Binding { local, sub } => {
                 let mutable = self.body.locals[*local as usize].mutable;
-                let mode = if mutable { BindingMode::ByValue } else { bm };
+                // `ref`・`ref mut` は既定の束縛モードによらず借用する（§6.5）
+                let mode = match self.body.locals[*local as usize].by_ref {
+                    Some(m) => BindingMode::ByRef(m),
+                    None if mutable => BindingMode::ByValue,
+                    None => bm,
+                };
                 self.res.binding_modes.insert(p, mode);
                 let lt = match mode {
                     BindingMode::ByValue => expected.clone(),

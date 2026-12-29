@@ -1,0 +1,8 @@
+// expect: error E3011
+// §6.5 条項 1a：ref mut は対象を可変借用するので、不変の変数には使えない
+fn main() {
+    let o: Option[String] = Some(String.from("a"))
+    if let Some(ref mut s) = o {
+        s.push_str("b")
+    }
+}

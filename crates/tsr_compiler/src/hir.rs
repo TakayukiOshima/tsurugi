@@ -1,7 +1,7 @@
 //! HIR：名前解決済み・脱糖済みの関数本体（詳細設計書 4.2〜4.3）
 
 use crate::ctx::Res;
-use crate::ty::{DefId, Ty};
+use crate::ty::{DefId, Mutbl, Ty};
 use tsr_diag::Span;
 use tsr_syntax::ast::{BinOp, Ident, Lit, UnOp};
 
@@ -13,6 +13,8 @@ pub type LocalId = u32;
 pub struct LocalDecl {
     pub name: String,
     pub mutable: bool,
+    /// `ref x`（Some(Not)）・`ref mut x`（Some(Mut)）：値を移さず、照合した場所を借用して束縛する（§6.5）
+    pub by_ref: Option<Mutbl>,
     pub span: Span,
 }
 

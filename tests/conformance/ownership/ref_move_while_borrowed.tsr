@@ -1,0 +1,11 @@
+// expect: error E3006
+// §6.5 条項 1a：ref で借用している間は、対象を移せない
+fn main() {
+    let o: Option[String] = Some(String.from("a"))
+    let r = match o {
+        Some(ref s) => s
+        None => return
+    }
+    let moved = o
+    println("{} {:?}", r, moved)
+}
