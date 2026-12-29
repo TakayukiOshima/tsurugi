@@ -1,0 +1,10 @@
+{"name": "tsurugi", "tags": ["a", "b"]}
+C:\path\n 3
+contains "# inside
+line1
+  "line2"
+[92, 120, 48, 48] [113, 34, 113]
+1 2 0
+5 true
+1 "fmt" 2
+[exit 0]

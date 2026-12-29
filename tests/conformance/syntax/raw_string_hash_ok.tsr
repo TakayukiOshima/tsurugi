@@ -1,0 +1,8 @@
+// expect: ok
+// §1.5.4：生文字列は "# を含められ、型は &str、生バイト文字列は &[N]u8
+fn main() {
+    let a: &str = r##"a "# b"##
+    let b: &[7]u8 = br#"x "y" z"#
+    let c: &str = r#""#
+    println("{} {} {}", a.len(), b.len(), c.len())
+}

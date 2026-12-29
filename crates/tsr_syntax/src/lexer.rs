@@ -102,18 +102,23 @@ impl<'a> Lexer<'a> {
                 }
                 K::RawIdent
             }
-            b'r' if self.peek(1) == b'"' => {
+            // 生文字列 r"…"・r#"…"#（# の数は任意。同じ数の # が続く " で終わる。§1.5）
+            b'r' if self.raw_str_start(1).is_some() => {
                 let lo = self.pos;
-                self.pos += 2;
-                while self.pos < self.src.len() && self.peek(0) != b'"' {
-                    self.pos += 1;
+                if self.raw_str(lo, 1) {
+                    K::RawStr
+                } else {
+                    K::Error
                 }
-                if self.pos >= self.src.len() {
-                    self.err("E0002", "syntax-unterminated-string", lo);
-                    return K::Error;
+            }
+            // 生バイト文字列 br"…"・br#"…"#
+            b'b' if self.peek(1) == b'r' && self.raw_str_start(2).is_some() => {
+                let lo = self.pos;
+                if self.raw_str(lo, 2) {
+                    K::ByteStr
+                } else {
+                    K::Error
                 }
-                self.pos += 1;
-                K::RawStr
             }
             b'b' if self.peek(1) == b'"' => {
                 self.pos += 1;
@@ -188,6 +193,32 @@ impl<'a> Lexer<'a> {
                 }
             }
             _ => self.punct(),
+        }
+    }
+
+    /// self.pos + off から `#`…`"` が続けば # の数を返す
+    fn raw_str_start(&self, off: usize) -> Option<usize> {
+        let mut n = 0;
+        while self.peek(off + n) == b'#' {
+            n += 1;
+        }
+        (self.peek(off + n) == b'"').then_some(n)
+    }
+
+    /// 生文字列を読む（off は接頭辞 r・br の長さ）。閉じていなければ E0002
+    fn raw_str(&mut self, lo: usize, off: usize) -> bool {
+        let n = self.raw_str_start(off).unwrap_or(0);
+        self.pos += off + n + 1;
+        loop {
+            if self.pos >= self.src.len() {
+                self.err("E0002", "syntax-unterminated-string", lo);
+                return false;
+            }
+            if self.peek(0) == b'"' && (1..=n).all(|i| self.peek(i) == b'#') {
+                self.pos += 1 + n;
+                return true;
+            }
+            self.pos += 1;
         }
     }
 
@@ -362,6 +393,14 @@ fn is_ident_cont(c: u8) -> bool {
 }
 
 /// 文字列リテラル本体（引用符を除く）のエスケープを解釈する。
+/// 生文字列のトークンの中身（接頭辞 r・br、# と引用符を除く）
+pub fn raw_str_body(s: &str) -> &str {
+    let s = s.strip_prefix('b').unwrap_or(s);
+    let s = s.strip_prefix('r').unwrap_or(s);
+    let n = s.bytes().take_while(|c| *c == b'#').count();
+    &s[n + 1..s.len() - 1 - n]
+}
+
 pub fn unescape(body: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut it = body.chars().peekable();

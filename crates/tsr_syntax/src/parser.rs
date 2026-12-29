@@ -2151,7 +2151,12 @@ impl<'a> Parser<'a> {
             K::RawStr => {
                 self.bump();
                 let s = self.text_of(t);
-                ExprKind::Lit(Lit::Str(s[2..s.len() - 1].to_string()))
+                ExprKind::Lit(Lit::Str(lexer::raw_str_body(s).to_string()))
+            }
+            K::ByteStr if self.text_of(t).starts_with("br") => {
+                self.bump();
+                let s = self.text_of(t);
+                ExprKind::Lit(Lit::ByteStr(lexer::raw_str_body(s).as_bytes().to_vec()))
             }
             K::ByteStr => {
                 self.bump();
