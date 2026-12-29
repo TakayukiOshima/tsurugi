@@ -4010,8 +4010,8 @@ pub struct HashMap[K: Hash + Eq, V]
 - `fn slot_index[Q: Hash + Eq](&self, k: &Q) -> Option[usize] where K: Borrow[Q]` — キー k の枠の位置（なければ None）
 - `@track_caller pub fn get_disjoint_mut['a, Q: Hash + Eq, comptime N: usize](&'a mut self, ks: [N]&Q) -> [N]Option[&'a mut V] where K: Borrow[Q]` — N 個のキーの値への可変参照を同時に得る（ないキーは None）。同じ要素を指すキーが 2 つあればパニック
 - `pub fn remove[Q: Hash + Eq](&mut self, k: &Q) -> Option[V] where K: Borrow[Q]`
-- `pub fn keys(&self) -> Vec[&K]` — キーの一覧（挿入順ではない）
-- `pub fn entries(&self) -> Vec[(&K, &V)]`
+- `pub fn keys(&self) -> Keys[K, V]` — キーの参照を返す反復子（順序は定めない）。v1.124 から Vec を作らない反復子（`Keys`）を返す
+- `pub fn entries(&self) -> Iter[K, V]` — (キー, 値) の参照を返す反復子。`iter()` と同じ（v1.124 から Vec を作らない）
 
 **`impl[K: Hash + Eq, V] HashMap[K, V]`**
 
@@ -4113,7 +4113,35 @@ HashMap の (キー, 値) の参照を返す反復子
 **`impl['a, K, V] std.iter.Iterator for Iter['a, K, V]`**
 
 - `type Item = (&'a K, &'a V)`
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `fn next(&mut self) -> Option[(&'a K, &'a V)]`
+
+**`impl['a, K, V] std.iter.ExactSizeIterator for Iter['a, K, V]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, K, V] std.clone.Clone for Iter['a, K, V]`**
+
+- `fn clone(&self) -> Iter['a, K, V]`
+
+```tsurugi
+pub struct Keys['a, K, V]
+```
+HashMap のキーの参照を返す反復子（`keys()`）
+
+**`impl['a, K, V] std.iter.Iterator for Keys['a, K, V]`**
+
+- `type Item = &'a K`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `fn next(&mut self) -> Option[&'a K]`
+
+**`impl['a, K, V] std.iter.ExactSizeIterator for Keys['a, K, V]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, K, V] std.clone.Clone for Keys['a, K, V]`**
+
+- `fn clone(&self) -> Keys['a, K, V]`
 
 ```tsurugi
 pub struct Values['a, K, V]
@@ -4123,7 +4151,12 @@ HashMap の値の参照を返す反復子
 **`impl['a, K, V] std.iter.Iterator for Values['a, K, V]`**
 
 - `type Item = &'a V`
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `fn next(&mut self) -> Option[&'a V]`
+
+**`impl['a, K, V] std.iter.ExactSizeIterator for Values['a, K, V]`**
+
+- `fn len(&self) -> usize`
 
 ```tsurugi
 pub struct IterMut['a, K, V]

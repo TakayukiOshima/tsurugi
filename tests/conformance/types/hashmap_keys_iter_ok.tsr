@@ -1,0 +1,11 @@
+// expect: ok
+// §13.6 共通の操作 4a：keys() は Keys、entries() は Iter を返し、反復子のメソッドが使える
+use std.collections.HashMap
+use std.collections.{Keys, Iter}
+fn first_keys[K: Clone, V](it: Keys[K, V], n: usize) -> Vec[K] { it.take(n).cloned().collect() }
+fn main() {
+    let m: HashMap[i32, char] = HashMap.from([(1, 'a')])
+    let e: Iter[i32, char] = m.entries()
+    let k: Vec[i32] = first_keys(m.keys(), 5)
+    println("{} {:?}", e.count(), k)
+}

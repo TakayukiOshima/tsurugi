@@ -468,7 +468,7 @@ impl Node {
         self.last_upgrade = t
         let keys = self.routes.keys()
         let mut ks = Vec.new()
-        for k in keys.iter() { if !self.direct.contains_key(*k) { ks.push((*k).clone()) } }
+        for k in keys { if !self.direct.contains_key(k) { ks.push((*k).clone()) } }
         for k in ks.iter() {
             let c = match Contact.by_device_ref(&self.store, k.as_slice()) { Some(c) => c, None => continue }
             if c.blocked || self.direct_denied(&c) { continue }
@@ -497,7 +497,7 @@ impl Node {
         let t = self.net.now()
         let keys = self.dials.keys()
         let mut ks = Vec.new()
-        for k in keys.iter() { ks.push((*k).clone()) }
+        for k in keys { ks.push((*k).clone()) }
         for k in ks.iter() {
             let (peer, started, stage) = match self.dials.get(k) { Some(d) => (d.peer, d.started_ms, d.stage), None => continue }
             if self.reachable(k) { let _ = self.dials.remove(k); continue }

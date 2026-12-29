@@ -427,7 +427,7 @@ impl Net {
     pub fn tick(&mut self) {
         let t = self.now()
         let mut kill = Vec.new()
-        for e in self.conns.entries().iter() {
+        for e in self.conns.entries() {
             let c = e.1
             if !c.dht && !c.authed && c.connected && t - c.opened_ms > HELLO_TIMEOUT_MS { kill.push(c.id) }
             if t - c.last_active_ms > IDLE_CLOSE_MS { kill.push(c.id) }
@@ -439,7 +439,7 @@ impl Net {
     /// 認証済みの接続の一覧
     pub fn authed_conns(&self) -> Vec[u64] {
         let mut v = Vec.new()
-        for e in self.conns.entries().iter() { if e.1.authed { v.push(*e.0) } }
+        for e in self.conns.entries() { if e.1.authed { v.push(*e.0) } }
         v
     }
 }

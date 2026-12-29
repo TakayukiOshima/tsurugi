@@ -224,7 +224,7 @@ impl Dht {
 
     pub fn on_conn_closed(&mut self, conn: u64) {
         let mut dead = Vec.new()
-        for e in self.conns.entries().iter() { if *e.1 == conn { dead.push((*e.0).clone()) } }
+        for e in self.conns.entries() { if *e.1 == conn { dead.push((*e.0).clone()) } }
         for d in dead.iter() { let _ = self.conns.remove(d) }
     }
 
@@ -493,15 +493,15 @@ impl Dht {
     pub fn tick(&mut self, net: &mut Net) {
         let t = net.now()
         let mut late_pings = Vec.new()
-        for e in self.probe_pings.entries().iter() { if t - (e.1).1 > REQUEST_TIMEOUT_MS { late_pings.push(*e.0) } }
+        for e in self.probe_pings.entries() { if t - (e.1).1 > REQUEST_TIMEOUT_MS { late_pings.push(*e.0) } }
         for p in late_pings.iter() { match self.probe_pings.remove(p) { Some((req, _)) => self.reply_probe(net, req, false), None => {} } }
         let mut late_probes = Vec.new()
-        for e in self.probes.entries().iter() { if t - *e.1 > PROBE_TIMEOUT_MS { late_probes.push(*e.0) } }
+        for e in self.probes.entries() { if t - *e.1 > PROBE_TIMEOUT_MS { late_probes.push(*e.0) } }
         // 返事がないのは確認役に届かなかった（確認役が NAT の内側など）だけかもしれないので、到達できない証拠にしない。
         // 確認役が折り返しに失敗したと答えたときだけ数える
         for p in late_probes.iter() { let _ = self.probes.remove(p) }
         let mut timed = Vec.new()
-        for e in self.inflight.entries().iter() { if t - e.1.sent_ms > REQUEST_TIMEOUT_MS { timed.push(*e.0) } }
+        for e in self.inflight.entries() { if t - e.1.sent_ms > REQUEST_TIMEOUT_MS { timed.push(*e.0) } }
         for s in timed.iter() {
             match self.inflight.remove(s) {
                 Some(i) => { self.mark(i.lookup, i.addr.as_str(), 3); self.advance(net, i.lookup) }
@@ -509,13 +509,13 @@ impl Dht {
             }
         }
         let mut late = Vec.new()
-        for e in self.lookups.entries().iter() { if t - e.1.started_ms > LOOKUP_TIMEOUT_MS { late.push(*e.0) } }
+        for e in self.lookups.entries() { if t - e.1.started_ms > LOOKUP_TIMEOUT_MS { late.push(*e.0) } }
         for l in late.iter() { self.finish(net, *l) }
         // 期限切れの記録
         let now = now_s()
         let keys = self.records.keys()
         let mut ks = Vec.new()
-        for k in keys.iter() { ks.push((*k).clone()) }
+        for k in keys { ks.push((*k).clone()) }
         for k in ks.iter() {
             match self.records.get_mut(k) {
                 Some(v) => {
@@ -536,7 +536,7 @@ impl Dht {
     pub fn replicate(&mut self, net: &mut Net) -> usize {
         let t = now_s()
         let mut items = Vec.new()
-        for e in self.records.entries().iter() {
+        for e in self.records.entries() {
             for v in e.1.iter() { if v.1 > t { items.push(((*e.0).clone(), v.0.clone(), v.1 - t)) } }
         }
         let mut n = 0usize

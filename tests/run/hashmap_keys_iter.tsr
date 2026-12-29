@@ -1,0 +1,30 @@
+// §13.6 共通の操作 4a：HashMap.keys()・entries()・values() は Vec を作らない反復子（ExactSizeIterator）
+use std.collections.HashMap
+use std.iter.ExactSizeIterator
+fn main() {
+    let mut m: HashMap[String, i32] = HashMap.new()
+    for (i, w) in ["b", "a", "c", "d"].iter().enumerate() { let _ = m.insert(String.from(*w), i as i32) }
+    let _ = m.remove("d")
+    let mut ks: Vec[String] = m.keys().cloned().collect()
+    ks.sort()
+    let it = m.keys()
+    println("{:?} len={} hint={:?}", ks, it.len(), it.size_hint())
+    let mut es: Vec[(String, i32)] = m.entries().map(|(k, v)| (k.clone(), *v)).collect()
+    es.sort()
+    println("{:?} {}", es, m.entries().len())
+    let total: i32 = m.values().sum()
+    println("{} {} {}", total, m.values().len(), m.keys().any(|k| k == "c"))
+    let mut it2 = m.keys()
+    let _ = it2.next()
+    println("after one: {} {:?}", it2.len(), it2.size_hint())
+    let snap = it2.clone()
+    println("clone len {}", snap.len())
+    // キーを集めてから書き換える（Rust と同じ書き方）
+    let keys: Vec[String] = m.keys().cloned().collect()
+    for k in keys.iter() { *m.get_mut(k).unwrap() += 10 }
+    let mut vs: Vec[i32] = m.values().copied().collect()
+    vs.sort()
+    println("{:?}", vs)
+    let e: HashMap[i32, i32] = HashMap.new()
+    println("{} {:?}", e.keys().len(), e.keys().next())
+}
