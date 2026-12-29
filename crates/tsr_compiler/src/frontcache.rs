@@ -331,7 +331,7 @@ fn compute_outline(tcx: &Tcx) -> Outline {
             if fj < fs.len() && fs[fj].0 <= lo {
                 let (_, end, d) = fs[fj];
                 let mut sh = Sha256::new();
-                sh.update(format!("{};", tcx.def(d).is_pub).as_bytes());
+                sh.update(format!("{};{};", tcx.def(d).is_pub, tcx.def(d).pkg_only).as_bytes());
                 sh.update(tt(t).as_bytes());
                 sh.update([0u8]);
                 sig = Some((d, end, sh));

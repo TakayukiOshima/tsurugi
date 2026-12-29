@@ -1210,6 +1210,7 @@ impl Tcx {
                 parent: None,
                 module: m,
                 is_pub: true,
+                pkg_only: false,
                 ast: DefAst::None,
                 attrs: vec![],
                 package: pkg,
@@ -1659,6 +1660,7 @@ impl Tcx {
                         name: f.name.name.clone(),
                         ty: tcx.lower_ty(&scope, &f.ty, &mut Elided::Forbid, &mut Holes::Forbid),
                         is_pub: f.is_pub || force_pub,
+                        pkg_only: f.pkg_only && !force_pub,
                         span: f.name.span,
                     }
                 })

@@ -91,7 +91,7 @@ pub fn doc(f: &Flags) -> ExitCode {
     for (i, def) in tcx.defs.iter().enumerate() {
         let d = DefId(i as u32);
         let pkg = &tcx.packages[def.package as usize];
-        if !(pkg.is_user || (include_std && pkg.is_std)) || !def.is_pub {
+        if !(pkg.is_user || (include_std && pkg.is_std)) || !def.is_pub || def.pkg_only {
             continue;
         }
         if matches!(def.kind, DefKind::Mod | DefKind::Impl | DefKind::Variant | DefKind::AssocTy) {

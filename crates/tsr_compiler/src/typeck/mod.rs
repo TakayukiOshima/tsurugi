@@ -2074,12 +2074,14 @@ impl<'a> FnCtxt<'a> {
 
     fn check_visibility(&mut self, d: DefId, span: Span) {
         let def = self.tcx.def(d);
-        if def.is_pub {
-            return;
-        }
         let from = self.tcx.def(self.owner).module;
-        if !self.tcx.module_is_descendant(from, def.module) {
-            self.err(Diagnostic::error("E1019", "resolve-private").arg("name", self.tcx.def_name(d)).span(span));
+        if !self.tcx.vis_allows(def.is_pub, def.pkg_only, def.module, from) {
+            let pkg = def.is_pub && def.pkg_only;
+            let mut diag = Diagnostic::error("E1019", "resolve-private").arg("name", self.tcx.def_name(d)).span(span);
+            if pkg {
+                diag = diag.note("resolve-private.package");
+            }
+            self.err(diag);
         }
     }
 
@@ -2684,12 +2686,13 @@ impl<'a> FnCtxt<'a> {
                 if let Some(i) = adt.variants[0].fields.iter().position(|f| f.name == name.name) {
                     let f = &adt.variants[0].fields[i];
                     let from = self.tcx.def(self.owner).module;
-                    if !f.is_pub && !self.tcx.module_is_descendant(from, self.tcx.def(*d).module) {
+                    if !self.tcx.vis_allows(f.is_pub, f.pkg_only, self.tcx.def(*d).module, from) {
                         self.err(
                             Diagnostic::error("E1020", "resolve-private-field")
                                 .arg("name", &name.name)
                                 .arg("ty", self.tcx.def_name(*d))
-                                .span(name.span),
+                                .span(name.span)
+                                .notes_if(f.is_pub && f.pkg_only, "resolve-private-field.package"),
                         );
                     }
                     // 共用体のフィールドを読む（参照を取る・複合代入を含む）には unsafe が要る。どのフィールドが
@@ -3421,12 +3424,13 @@ impl<'a> FnCtxt<'a> {
                     }
                     seen[i] = true;
                     let f = &v.fields[i];
-                    if !f.is_pub && !self.tcx.module_is_descendant(from, self.tcx.def(adt_def).module) {
+                    if !self.tcx.vis_allows(f.is_pub, f.pkg_only, self.tcx.def(adt_def).module, from) {
                         self.err(
                             Diagnostic::error("E1020", "resolve-private-field")
                                 .arg("name", &name.name)
                                 .arg("ty", self.tcx.def_name(adt_def))
-                                .span(name.span),
+                                .span(name.span)
+                                .notes_if(f.is_pub && f.pkg_only, "resolve-private-field.package"),
                         );
                     }
                     let ft = erase_regions(&subst(&f.ty, &substs));

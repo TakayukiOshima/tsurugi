@@ -170,6 +170,14 @@ impl Diagnostic {
         self.notes.push(id.to_string());
         self
     }
+    /// cond が真のときだけ注記を加える
+    pub fn notes_if(self, cond: bool, id: &str) -> Self {
+        if cond {
+            self.note(id)
+        } else {
+            self
+        }
+    }
     pub fn fix(mut self, s: Span, replacement: impl ToString, id: &str) -> Self {
         self.fixes.push(Fix { msg: id.to_string(), span: s, replacement: replacement.to_string() });
         self

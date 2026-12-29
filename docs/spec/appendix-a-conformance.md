@@ -32,6 +32,7 @@
 | §4.14 条項 4 | Sized の組込みの実装（具体的な型・型引数・str と dyn は実装しない）、手での実装（E2102）、T: Sized を str で呼ぶ（E2020）、where Self: Sized のメソッドを持つトレイトの dyn と、具体的な型での呼出し（3 バックエンド） | run/sized_trait、types/sized_impl_by_hand、types/sized_bound_str、generics/sized_maybe_ok |
 | §4.15 | null の不在 | conformance/types/no_null |
 | §3.4a | 共用体（配置、ビット列の読み替え、ジェネリクス、ManuallyDrop のフィールド、導出、局所の共用体、文脈依存の語） | run/union, conformance/items/union_ok, conformance/items/union_ident_ok, conformance/items/union_read_unsafe, conformance/items/union_lit_fields, conformance/items/union_pattern, conformance/items/union_field_drop, conformance/items/union_borrow_overlap, conformance/items/union_derive_debug, ui/union_errors |
+| §3.8 条項 2a | `pub(package)` の項目・フィールド・メソッド・定数・型別名（同じパッケージでは使え、依存する別のパッケージからは E1011・E1001・E1020・E1019 と注記）、`pub(crate)` などは E0010、`tsr fmt` が `pub(package)` を保つ | items/pub_package_ok、syntax/pub_crate_rejected、run/pub_package、suite pub_package_visibility、tsr_fmt pub_package |
 | §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion、conformance/modules/i32（組込みの型名と同じ名前のパッケージ） |
 | §3.12 | 条件付きコンパイル @cfg・std.target | run/cfg_target（Linux・Windows で別の項目が残る）、ui/cfg_errors、suite cfg_test_predicate |
 | §5.6 | for と範囲・配列・可変参照の反復 | run/numeric_casts、run/iter_mut、generics/for_over_copied |

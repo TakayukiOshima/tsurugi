@@ -1,0 +1,6 @@
+// expect: error E0010
+// §3.8 条項 2a：可視性は pub と pub(package) だけで、Rust の pub(crate) は書けない
+pub(crate) fn f() -> i32 { 1 }
+fn main() {
+    println("{}", f())
+}

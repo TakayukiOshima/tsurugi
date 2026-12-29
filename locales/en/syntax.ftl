@@ -15,3 +15,4 @@ syntax-chained-comparison = comparison operators cannot be chained (`{ $a }` fol
 syntax-rest-pattern-here = `..` is only allowed inside tuple, struct and slice patterns (at most once in a slice pattern)
 syntax-bad-pattern-literal = only literals can be used in this pattern
 syntax-let-not-in-cond = `let` expressions are only allowed in `if` and `while` conditions, joined with `&&`
+syntax-vis-only-package = Tsurugi has only `pub` (visible everywhere) and `pub(package)` (visible inside the same package); write `pub(package)` instead

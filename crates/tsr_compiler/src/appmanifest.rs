@@ -218,7 +218,7 @@ pub fn extract(tcx: &Tcx) -> (Option<AppManifest>, Vec<Diagnostic>) {
             ds.push(err("E6003", "`@permission` needs `@app` on the same function", def.span));
         }
         if let Some(a) = def.attr("operation") {
-            if def.kind != DefKind::Fn || !def.is_pub {
+            if def.kind != DefKind::Fn || !def.is_pub || def.pkg_only {
                 ds.push(err("E6004", "`@operation` belongs on a `pub fn` at module level", def.span));
                 continue;
             }

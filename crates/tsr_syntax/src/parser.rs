@@ -350,7 +350,7 @@ impl<'a> Parser<'a> {
         }
         let doc = self.docs.get(&start_pos).cloned().unwrap_or_default();
         let lo = self.span();
-        let is_pub = self.eat(K::KwPub);
+        let (is_pub, pkg_only) = self.vis();
         // `default fn`（特殊化できるメソッド。§8.6.1）：文脈依存のキーワードで、属性 `default` として表す
         if self.at(K::Ident) && self.text_of(self.tok()) == "default" && matches!(self.peek_n(1), K::KwFn | K::KwUnsafe | K::KwAsync) {
             let t = self.bump();
@@ -404,12 +404,13 @@ impl<'a> Parser<'a> {
                             self.skip_nl();
                         }
                         let ilo = self.span();
-                        let p = self.eat(K::KwPub);
+                        let (p, pk) = self.vis();
                         let mut f = self.fn_decl(false, false, Some(abi.clone()))?;
                         f.is_unsafe = true;
                         items.push(Item {
                             attrs: a,
                             is_pub: p,
+                            pkg_only: pk,
                             kind: ItemKind::Fn(Rc::new(f)),
                             span: ilo.to(self.prev_span()),
                             doc: String::new(),
@@ -455,7 +456,7 @@ impl<'a> Parser<'a> {
                 return Err(());
             }
         };
-        Ok(Item { attrs, is_pub, kind, span: lo.to(self.prev_span()), doc })
+        Ok(Item { attrs, is_pub, pkg_only, kind, span: lo.to(self.prev_span()), doc })
     }
 
     fn generics(&mut self) -> PResult<Generics> {
@@ -1010,11 +1011,11 @@ impl<'a> Parser<'a> {
             if self.at(K::RBrace) {
                 break;
             }
-            let is_pub = self.eat(K::KwPub);
+            let (is_pub, pkg_only) = self.vis();
             let name = self.ident()?;
             self.expect(K::Colon)?;
             let ty = self.ty()?;
-            fields.push(FieldDef { is_pub, name, ty });
+            fields.push(FieldDef { is_pub, pkg_only, name, ty });
             if !(self.at(K::Comma) || self.at(K::Newline) || self.at(K::RBrace)) {
                 self.expected("`,` or newline");
                 return Err(());
@@ -1024,14 +1025,46 @@ impl<'a> Parser<'a> {
         Ok(fields)
     }
 
+    /// 可視性：なし・`pub`・`pub(package)`（§3.8）。(公開か, パッケージの中だけか) を返す
+    fn vis(&mut self) -> (bool, bool) {
+        if !self.eat(K::KwPub) {
+            return (false, false);
+        }
+        if self.at(K::LParen) && self.peek_n(2) == K::RParen && self.pos + 1 < self.toks.len() {
+            let t = self.toks[self.pos + 1];
+            let w = self.text_of(t);
+            if w == "package" && t.kind == K::Ident {
+                self.bump();
+                self.bump();
+                self.bump();
+                return (true, true);
+            }
+            // Rust の `pub(crate)`・`pub(super)`・`pub(self)` は書けない。`pub(package)` を案内する
+            if matches!(w, "crate" | "super" | "self" | "in") {
+                self.errors.push(
+                    Diagnostic::error("E0010", "syntax-expected")
+                        .arg("expected", "`package`")
+                        .arg("found", format!("`{}`", w))
+                        .span(t.span)
+                        .note("syntax-vis-only-package"),
+                );
+                self.bump();
+                self.bump();
+                self.bump();
+                return (true, true);
+            }
+        }
+        (true, false)
+    }
+
     fn fields_tuple(&mut self) -> PResult<Vec<FieldDef>> {
         self.expect(K::LParen)?;
         let mut fields = vec![];
         let mut i = 0;
         while !self.at(K::RParen) {
-            let is_pub = self.eat(K::KwPub);
+            let (is_pub, pkg_only) = self.vis();
             let ty = self.ty()?;
-            fields.push(FieldDef { is_pub, name: Ident { name: i.to_string(), span: ty.span }, ty });
+            fields.push(FieldDef { is_pub, pkg_only, name: Ident { name: i.to_string(), span: ty.span }, ty });
             i += 1;
             if !self.eat(K::Comma) {
                 break;
