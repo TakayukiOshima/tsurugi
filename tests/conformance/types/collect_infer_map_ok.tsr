@@ -1,0 +1,9 @@
+// expect: ok
+// §8.11 条項 2e：Map[Range[{integer}], F].Item はクロージャの戻り値の型に決まり、Vec[_] の要素で整数のメソッドが使える
+fn main() {
+    let v: Vec[_] = (0..3).map(|i| i * 2).collect()
+    let p = v[0].pow(2)
+    let w = (0..3).map(|i| Some(i)).collect[Vec[_]]()
+    let o = &w[0]
+    println("{} {:?}", p, o.unwrap())
+}
