@@ -23,7 +23,7 @@
 |---|---|
 | 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
 | トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `ToString` `From` `Into` `AsRef` `TryFrom` `TryInto` `FromStr` `Hash` |
-| 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `assert_ne` `matches` `unreachable` `todo` |
+| 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `assert_ne` `dbg` `matches` `unreachable` `todo` |
 
 利用者の定義はプレリュードの名前を隠す（§3.10）。
 
@@ -57,6 +57,7 @@
 | `assert(cond)` / `assert(cond, fmt, args…)` | `()` | `cond` が `false` ならパニックする |
 | `assert_eq(a, b)` / `assert_eq(a, b, fmt, args…)` | `()` | `a != b` ならパニックし、両方の値を `Debug` で示す。書式があれば、失敗したときだけ評価して `assertion `left == right` failed: メッセージ` の形で示す（v1.131） |
 | `assert_ne(a, b)` / `assert_ne(a, b, fmt, args…)` | `()` | `a == b` ならパニックする。表示は `assert_eq` と同じで、見出しが `assertion `left != right` failed` になる（v1.131） |
+| `dbg(e)` / `dbg(e1, e2, …)` / `dbg()` | `e` の型（複数なら組、なしなら `()`） | 値を評価し、`[ファイル:行:列] 式 = 値` を標準エラー出力に書いて値をそのまま返す（値は `{:#?}` で示し、`Debug` が要る）。値は移るので、残したければ `dbg(&x)` と書く。引数ごとに1行書き、引数がなければ位置だけを書く。`dbg` という名前の関数・変数が見えていれば普通の呼出しになる（v1.132） |
 | `matches(e, P)` / `matches(e, P if g)` | `bool` | `e` がパターン `P` に一致し、ガード `g` が真なら `true`（§6.3.1） |
 | `unreachable()` / `todo()` | `!` | 到達しないはずの箇所・未実装の箇所でパニックする |
 

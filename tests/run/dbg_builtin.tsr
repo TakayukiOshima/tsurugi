@@ -1,0 +1,18 @@
+// §13.3：組込みの dbg は値を標準エラー出力に書いて、そのまま返す
+@derive(Debug)
+struct P { x: i32, name: String }
+fn show[T: std.fmt.Debug](t: T) -> T { dbg(t) }
+fn main() {
+    let a = 2
+    let b = dbg(a * 2) + 1
+    let mut v: Vec[i32] = Vec.new()
+    v.push(1)
+    v.push(2)
+    let v = dbg(v)
+    dbg()
+    let (p, q) = dbg(a, "s{x}")
+    let s = dbg(P { x: 1, name: String.from("n") })
+    let r = dbg(&s)
+    let o = show(Some(3))
+    eprintln("{} {} {} {} {} {:?}", b, v.len(), p, q, r.x, o)
+}

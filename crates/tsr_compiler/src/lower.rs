@@ -199,6 +199,42 @@ impl<'t> Lowerer<'t> {
         }
     }
 
+    /// 組込みの `dbg(式…)`（§13.3）：値を評価して、位置・式の文字列・値（`{:#?}`）を標準エラー出力に書き、値をそのまま返す。
+    /// `match (a, b) { (t0, t1) => { eprintln("[位置] a = {:#?}", t0); …; (t0, t1) } }` に下ろす。
+    /// 引数が1つなら組にせずその値を、引数がなければ位置だけを書いて `()` を返す
+    fn lower_dbg(&mut self, args: &[ast::Expr], span: Span) -> ExprId {
+        let loc = self.tcx.loc_str(span);
+        let esc = |s: &str| s.replace('{', "{{").replace('}', "}}");
+        if args.is_empty() {
+            let f = self.add(ExprKind::Lit(ast::Lit::Str(format!("[{}]", esc(&loc)))), span);
+            return self.add(ExprKind::Builtin { kind: Builtin::Eprintln, args: vec![f] }, span);
+        }
+        let vals: Vec<ExprId> = args.iter().map(|a| self.lower_expr(a)).collect();
+        let scrut = if vals.len() == 1 { vals[0] } else { self.add(ExprKind::Tuple(vals.clone()), span) };
+        self.scopes.push(vec![]);
+        let mut locals = vec![];
+        let mut pats = vec![];
+        for a in args {
+            let l = self.new_local("_dbg", false, a.span);
+            pats.push(self.add_pat(PatKind::Binding { local: l, sub: None }, a.span));
+            locals.push(l);
+        }
+        let pat = if pats.len() == 1 { pats[0] } else { self.add_pat(PatKind::Tuple(pats, None), span) };
+        let mut stmts = vec![];
+        for (a, l) in args.iter().zip(&locals) {
+            let src = self.tcx.sm.snippet(a.span).to_string();
+            let f = self.add(ExprKind::Lit(ast::Lit::Str(format!("[{}] {} = {{:#?}}", esc(&loc), esc(&src)))), a.span);
+            let v = self.add(ExprKind::Local(*l), a.span);
+            let p = self.add(ExprKind::Builtin { kind: Builtin::Eprintln, args: vec![f, v] }, a.span);
+            stmts.push(Stmt::Expr { expr: p, semi: true });
+        }
+        let outs: Vec<ExprId> = locals.iter().map(|l| self.add(ExprKind::Local(*l), span)).collect();
+        let tail = if outs.len() == 1 { outs[0] } else { self.add(ExprKind::Tuple(outs), span) };
+        let body = self.add(ExprKind::Block { stmts, tail: Some(tail), unsafe_: false }, span);
+        self.scopes.pop();
+        self.add(ExprKind::Match(scrut, vec![Arm { pat, guard: None, body, span }]), span)
+    }
+
     fn wild_arm(&mut self, user_pat: Span, body: ExprId, span: Span) -> Arm {
         let w = self.add_pat(PatKind::Wild, user_pat);
         self.body.desugared_wild.push((w, user_pat));
@@ -871,6 +907,9 @@ impl<'t> Lowerer<'t> {
                     if self.find_local(&id.name).is_none()
                         && self.tcx.lookup_scope(self.scope.module, &id.name, Ns::Value).is_none()
                     {
+                        if id.name == "dbg" && !args.iter().any(|a| named_arg(a).is_some()) {
+                            return self.lower_dbg(args, span);
+                        }
                         if let Some(b) = Builtin::from_name(&id.name) {
                             // 名前付きの引数（`x = 式`）は位置引数の後ろに並べる（§13.3）
                             let takes_fmt = !matches!(b, Builtin::SizeOf | Builtin::TypeName | Builtin::Asm);

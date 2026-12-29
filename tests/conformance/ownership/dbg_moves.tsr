@@ -1,0 +1,7 @@
+// expect: error E3001
+// §13.3：dbg は値を移す（残すなら dbg(&s)）
+fn main() {
+    let s = String.from("a")
+    dbg(s)
+    println("{}", s)
+}
