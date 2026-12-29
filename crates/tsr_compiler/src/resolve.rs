@@ -56,7 +56,7 @@ impl Tcx {
                             let child = self.new_module(Some(m), seg.clone(), full, pi, file, Span::new(file, 0, 0));
                             self.mods.get_mut(&m).unwrap().types.insert(
                                 seg.clone(),
-                                Binding { res: Res::Def(child), is_pub: true, span: Span::new(file, 0, 0) },
+                                Binding { res: Res::Def(child), is_pub: true, pkg_only: false, span: Span::new(file, 0, 0) },
                             );
                             child
                         }
@@ -108,6 +108,7 @@ impl Tcx {
             parent,
             module: DefId(self.defs.len() as u32),
             is_pub: true,
+            pkg_only: false,
             ast: DefAst::None,
             attrs: vec![],
             package: pkg,
@@ -117,7 +118,7 @@ impl Tcx {
         id
     }
 
-    fn define(&mut self, m: DefId, ns: Ns, name: &str, res: Res, is_pub: bool, span: Span) {
+    fn define(&mut self, m: DefId, ns: Ns, name: &str, res: Res, (is_pub, pkg_only): (bool, bool), span: Span) {
         let md = self.mods.get_mut(&m).unwrap();
         let table = match ns {
             Ns::Type => &mut md.types,
@@ -135,7 +136,7 @@ impl Tcx {
             }
             return;
         }
-        table.insert(name.to_string(), Binding { res, is_pub, span });
+        table.insert(name.to_string(), Binding { res, is_pub, pkg_only, span });
     }
 
     fn mk_def(&mut self, kind: DefKind, name: &ast::Ident, parent: Option<DefId>, m: DefId, item: &ast::Item, ast: DefAst, pkg: u32) -> DefId {
@@ -146,6 +147,7 @@ impl Tcx {
             parent,
             module: m,
             is_pub: item.is_pub,
+            pkg_only: item.pkg_only,
             ast,
             attrs: item.attrs.clone(),
             package: pkg,
@@ -168,7 +170,7 @@ impl Tcx {
             match &item.kind {
                 ItemKind::Fn(f) => {
                     let d = self.mk_def(DefKind::Fn, &f.name, None, m, item, DefAst::Fn(f.clone()), pkg);
-                    self.define(m, Ns::Value, &f.name.name, Res::Def(d), item.is_pub, f.name.span);
+                    self.define(m, Ns::Value, &f.name.name, Res::Def(d), (item.is_pub, item.pkg_only), f.name.span);
                     if item.has_attr("test") || item.has_attr("bench") {
                         self.test_fns.push(d);
                     }
@@ -176,14 +178,14 @@ impl Tcx {
                 }
                 ItemKind::Struct(s) => {
                     let d = self.mk_def(DefKind::Struct, &s.name, None, m, item, DefAst::Struct(s.clone()), pkg);
-                    self.define(m, Ns::Type, &s.name.name, Res::Def(d), item.is_pub, s.name.span);
+                    self.define(m, Ns::Type, &s.name.name, Res::Def(d), (item.is_pub, item.pkg_only), s.name.span);
                     if !matches!(s.data, ast::VariantData::Named(_)) {
-                        self.define(m, Ns::Value, &s.name.name, Res::Def(d), item.is_pub, s.name.span);
+                        self.define(m, Ns::Value, &s.name.name, Res::Def(d), (item.is_pub, item.pkg_only), s.name.span);
                     }
                 }
                 ItemKind::Enum(e) => {
                     let d = self.mk_def(DefKind::Enum, &e.name, None, m, item, DefAst::Enum(e.clone()), pkg);
-                    self.define(m, Ns::Type, &e.name.name, Res::Def(d), item.is_pub, e.name.span);
+                    self.define(m, Ns::Type, &e.name.name, Res::Def(d), (item.is_pub, item.pkg_only), e.name.span);
                     let mut ns = HashMap::new();
                     for v in &e.variants {
                         let vd = self.add_def(Def {
@@ -193,6 +195,7 @@ impl Tcx {
                             parent: Some(d),
                             module: m,
                             is_pub: true,
+                            pkg_only: false,
                             ast: DefAst::None,
                             attrs: vec![],
                             package: pkg,
@@ -206,7 +209,7 @@ impl Tcx {
                 }
                 ItemKind::Trait(t) => {
                     let d = self.mk_def(DefKind::Trait, &t.name, None, m, item, DefAst::Trait(t.clone()), pkg);
-                    self.define(m, Ns::Type, &t.name.name, Res::Def(d), item.is_pub, t.name.span);
+                    self.define(m, Ns::Type, &t.name.name, Res::Def(d), (item.is_pub, item.pkg_only), t.name.span);
                     let mut data = TraitData::default();
                     data.is_unsafe = t.is_unsafe;
                     for ti in &t.items {
@@ -288,27 +291,27 @@ impl Tcx {
                 }
                 ItemKind::TypeAlias(a) => {
                     let d = self.mk_def(DefKind::TypeAlias, &a.name, None, m, item, DefAst::TypeAlias(a.clone()), pkg);
-                    self.define(m, Ns::Type, &a.name.name, Res::Def(d), item.is_pub, a.name.span);
+                    self.define(m, Ns::Type, &a.name.name, Res::Def(d), (item.is_pub, item.pkg_only), a.name.span);
                 }
                 ItemKind::Const(c) => {
                     let d = self.mk_def(DefKind::Const, &c.name, None, m, item, DefAst::Const(c.clone()), pkg);
                     if !c.has_value {
                         self.emit(Diagnostic::error("E2084", "resolve-const-without-value").arg("name", &c.name.name).span(c.name.span));
                     }
-                    self.define(m, Ns::Value, &c.name.name, Res::Def(d), item.is_pub, c.name.span);
+                    self.define(m, Ns::Value, &c.name.name, Res::Def(d), (item.is_pub, item.pkg_only), c.name.span);
                 }
                 ItemKind::Static(c) => {
                     let d = self.mk_def(DefKind::Static, &c.name, None, m, item, DefAst::Const(c.clone()), pkg);
-                    self.define(m, Ns::Value, &c.name.name, Res::Def(d), item.is_pub, c.name.span);
+                    self.define(m, Ns::Value, &c.name.name, Res::Def(d), (item.is_pub, item.pkg_only), c.name.span);
                 }
                 ItemKind::Use(u) => {
-                    self.mods.get_mut(&m).unwrap().uses.push((u.clone(), item.is_pub));
+                    self.mods.get_mut(&m).unwrap().uses.push((u.clone(), item.is_pub, item.pkg_only));
                 }
                 ItemKind::Extern(b) => {
                     for ei in &b.items {
                         if let ItemKind::Fn(f) = &ei.kind {
                             let d = self.mk_def(DefKind::Fn, &f.name, None, m, ei, DefAst::Fn(f.clone()), pkg);
-                            self.define(m, Ns::Value, &f.name.name, Res::Def(d), ei.is_pub, f.name.span);
+                            self.define(m, Ns::Value, &f.name.name, Res::Def(d), (ei.is_pub, ei.pkg_only), f.name.span);
                         }
                     }
                 }
@@ -473,8 +476,8 @@ impl Tcx {
     // ---------------- lookup ----------------
 
     /// 名前がモジュール m から見えるか（非公開は定義モジュールとその子孫から見える）
-    pub fn is_accessible(&self, owner_mod: DefId, is_pub: bool, from: DefId) -> bool {
-        is_pub || self.module_is_descendant(from, owner_mod)
+    pub fn is_accessible(&self, owner_mod: DefId, (is_pub, pkg_only): (bool, bool), from: DefId) -> bool {
+        self.vis_allows(is_pub, pkg_only, owner_mod, from)
     }
 
     fn lookup_direct(&self, m: DefId, name: &str, ns: Ns) -> Option<Binding> {
@@ -489,17 +492,17 @@ impl Tcx {
     /// モジュール内部（グロブを含む）の名前。from は参照元のモジュール。
     pub fn lookup_in_module(&self, m: DefId, name: &str, ns: Ns, from: DefId) -> Option<Res> {
         if let Some(b) = self.lookup_direct(m, name, ns) {
-            if self.is_accessible(m, b.is_pub, from) {
+            if self.is_accessible(m, (b.is_pub, b.pkg_only), from) {
                 return Some(b.res);
             }
         }
         let globs = self.mods.get(&m)?.globs.clone();
-        for (g, is_pub) in globs {
-            if !self.is_accessible(m, is_pub, from) {
+        for (g, is_pub, pkg_only) in globs {
+            if !self.is_accessible(m, (is_pub, pkg_only), from) {
                 continue;
             }
             if let Some(b) = self.lookup_direct(g, name, ns) {
-                if b.is_pub {
+                if b.is_pub && (!b.pkg_only || self.def(g).package == self.def(from).package) {
                     return Some(b.res);
                 }
             }
@@ -573,10 +576,11 @@ impl Tcx {
     fn resolve_uses(&mut self) {
         // 不動点反復で解決する
         let mods: Vec<DefId> = self.mods.keys().copied().collect();
-        let mut pending: Vec<(DefId, Vec<ast::Ident>, ast::Ident, bool, Span, bool)> = vec![];
-        let mut globs: Vec<(DefId, Vec<ast::Ident>, bool, Span)> = vec![];
+        let mut pending: Vec<(DefId, Vec<ast::Ident>, ast::Ident, (bool, bool), Span, bool)> = vec![];
+        let mut globs: Vec<(DefId, Vec<ast::Ident>, (bool, bool), Span)> = vec![];
         for m in &mods {
-            for (u, is_pub) in self.mods[m].uses.clone() {
+            for (u, is_pub, pkg_only) in self.mods[m].uses.clone() {
+                let is_pub = (is_pub, pkg_only);
                 match &u.tree {
                     ast::UseTree::Simple { path, rename } => {
                         let name = rename.clone().unwrap_or_else(|| path.last().unwrap().clone());
@@ -605,15 +609,15 @@ impl Tcx {
                 }
                 if let Ok(Res::Def(d)) = self.resolve_use_path(*m, prefix, Ns::Type) {
                     if matches!(self.def(d).kind, DefKind::Mod) {
-                        self.mods.get_mut(m).unwrap().globs.push((d, *is_pub));
+                        self.mods.get_mut(m).unwrap().globs.push((d, is_pub.0, is_pub.1));
                         self.mods.get_mut(m).unwrap().use_deps.push((d, *_span));
                     } else if self.def(d).kind == DefKind::Enum {
                         let vs: Vec<(String, DefId)> =
                             self.enum_ns[&d].iter().map(|(k, v)| (k.clone(), *v)).collect();
                         for (k, v) in vs {
                             let md = self.mods.get_mut(m).unwrap();
-                            md.values.entry(k.clone()).or_insert(Binding { res: Res::Def(v), is_pub: *is_pub, span: *_span });
-                            md.types.entry(k).or_insert(Binding { res: Res::Def(v), is_pub: *is_pub, span: *_span });
+                            md.values.entry(k.clone()).or_insert(Binding { res: Res::Def(v), is_pub: is_pub.0, pkg_only: is_pub.1, span: *_span });
+                            md.types.entry(k).or_insert(Binding { res: Res::Def(v), is_pub: is_pub.0, pkg_only: is_pub.1, span: *_span });
                         }
                     }
                     done_globs[gi] = true;
@@ -642,7 +646,7 @@ impl Tcx {
                                 Ns::Type => &mut md.types,
                                 Ns::Value => &mut md.values,
                             };
-                            t.entry(name.name.clone()).or_insert(Binding { res, is_pub, span });
+                            t.entry(name.name.clone()).or_insert(Binding { res, is_pub: is_pub.0, pkg_only: is_pub.1, span });
                         }
                         found = true;
                     }

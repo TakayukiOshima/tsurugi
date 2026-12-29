@@ -51,6 +51,8 @@ pub struct File {
 pub struct Item {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
+    /// `pub(package)`：同じパッケージの中だけに公開する（is_pub も true。§3.8）
+    pub pkg_only: bool,
     pub kind: ItemKind,
     pub span: Span,
     /// 直前のドキュメントコメント（/// 行）
@@ -159,6 +161,8 @@ pub struct FnDecl {
 #[derive(Clone, Debug)]
 pub struct FieldDef {
     pub is_pub: bool,
+    /// `pub(package)`（§3.8）
+    pub pkg_only: bool,
     pub name: Ident,
     pub ty: Type,
 }

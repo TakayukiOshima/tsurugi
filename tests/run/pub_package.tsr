@@ -1,0 +1,22 @@
+// §3.8 条項 2a：pub(package) の項目・フィールド・メソッドは同じパッケージの中で pub と同じに使える
+pub(package) struct Counter {
+    pub(package) n: i32
+    step: i32
+}
+impl Counter {
+    pub(package) fn new(step: i32) -> Counter { Counter { n: 0, step } }
+    pub(package) fn tick(&mut self) -> i32 {
+        self.n += self.step
+        self.n
+    }
+}
+pub(package) const START: i32 = 5
+pub(package) fn run(c: &mut Counter, times: i32) -> i32 {
+    let mut last = START
+    for _ in 0..times { last = c.tick() }
+    last
+}
+fn main() {
+    let mut c = Counter.new(3)
+    println("{} {}", run(&mut c, 4), c.n)
+}

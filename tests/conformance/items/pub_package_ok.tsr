@@ -1,0 +1,13 @@
+// expect: ok
+// §3.8 条項 2a：pub(package) は項目・フィールド・メソッド・タプル構造体のフィールドに書け、同じパッケージの中では pub と同じに使える
+pub(package) struct Pair(pub(package) i32, pub i32)
+pub struct W { pub(package) a: i32 }
+pub(package) const K: i32 = 3
+pub(package) trait Tr { fn f(&self) -> i32 }
+impl Tr for Pair { fn f(&self) -> i32 { self.0 + self.1 } }
+pub(package) type Alias = Pair
+pub(package) fn mk() -> Alias { Pair(1, 2) }
+fn main() {
+    let w = W { a: K }
+    println("{} {}", mk().f(), w.a)
+}

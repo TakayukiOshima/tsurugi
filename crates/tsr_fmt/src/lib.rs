@@ -235,6 +235,8 @@ fn needs_space(p: K, k: K, pp: Option<K>) -> bool {
         // 束縛して照合するパターン `name @ pat`・`rest @ ..`（属性 `@derive` は名前の後には来ない）
         (At, _) if matches!(pp, Some(Ident | RawIdent)) => true,
         (KwFn, LParen) => false,
+        // 可視性 `pub(package)`（§3.8）
+        (KwPub, LParen) => false,
         (a, Amp | Star | Minus | Bang | AndAnd) if is_keyword(a) => true,
         (_, Comma) | (_, Semi) => false,
         (Comma, _) | (Semi, _) => !matches!(k, RParen | RBracket),
@@ -286,6 +288,12 @@ mod tests {
     #[test]
     fn struct_pattern_rest() {
         let src = "fn f(r: R, s: S) -> S {\n    let R { a, .. } = r\n    if let E.V { .. } = e { return s }\n    S { b: a, ..s }\n}\n";
+        assert_eq!(format_source(src, &Config::default()).unwrap(), src);
+    }
+
+    #[test]
+    fn pub_package() {
+        let src = "pub(package) struct P(pub(package) i32, pub i32)\npub struct W {\n    pub(package) a: i32\n}\n";
         assert_eq!(format_source(src, &Config::default()).unwrap(), src);
     }
 

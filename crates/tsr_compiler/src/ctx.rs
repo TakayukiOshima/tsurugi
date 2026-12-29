@@ -46,6 +46,8 @@ pub struct Def {
     /// 名前解決に使うモジュール
     pub module: DefId,
     pub is_pub: bool,
+    /// `pub(package)`：is_pub でも、別のパッケージからは使えない（§3.8）
+    pub pkg_only: bool,
     pub ast: DefAst,
     pub attrs: Vec<ast::Attr>,
     pub package: u32,
@@ -114,6 +116,8 @@ pub enum Res {
 pub struct Binding {
     pub res: Res,
     pub is_pub: bool,
+    /// `pub(package)` の名前（同じパッケージのモジュールからだけ見える）
+    pub pkg_only: bool,
     pub span: Span,
 }
 
@@ -122,8 +126,8 @@ pub struct ModData {
     pub parent: Option<DefId>,
     pub types: HashMap<String, Binding>,
     pub values: HashMap<String, Binding>,
-    pub uses: Vec<(Rc<ast::UseDecl>, bool)>,
-    pub globs: Vec<(DefId, bool)>,
+    pub uses: Vec<(Rc<ast::UseDecl>, bool, bool)>,
+    pub globs: Vec<(DefId, bool, bool)>,
     pub package: u32,
     pub path: Vec<String>,
     pub file: u32,
@@ -281,6 +285,8 @@ pub struct FieldDef {
     pub name: String,
     pub ty: Ty,
     pub is_pub: bool,
+    /// `pub(package)` のフィールド
+    pub pkg_only: bool,
     pub span: Span,
 }
 
@@ -875,6 +881,15 @@ impl Tcx {
         let p = self.def(d).package;
         self.packages.get(p as usize).map(|p| p.is_user).unwrap_or(false)
     }
+    /// 可視性 (is_pub, pkg_only) の名前を、owner_mod で定義されたものとしてモジュール from から使えるか（§3.8）。
+    /// 非公開は定義したモジュールとその子孫から、`pub(package)` は同じパッケージから、`pub` はどこからでも使える
+    pub fn vis_allows(&self, is_pub: bool, pkg_only: bool, owner_mod: DefId, from: DefId) -> bool {
+        if is_pub && (!pkg_only || self.def(owner_mod).package == self.def(from).package) {
+            return true;
+        }
+        self.module_is_descendant(from, owner_mod)
+    }
+
     pub fn module_is_descendant(&self, m: DefId, ancestor: DefId) -> bool {
         // ブロックの項目（§3.1）の非公開は、囲む（ブロックでない）モジュールの中から見える
         let mut ancestor = ancestor;

@@ -391,6 +391,49 @@ impl Drop for Server {
     }
 }
 
+/// `pub(package)`（§3.8 条項 2a）：同じパッケージの別のモジュールからは使え、依存する別のパッケージからは
+/// 項目（E1011・E1001）・フィールド（E1020）・メソッド（E1019）とも使えない
+#[test]
+fn pub_package_visibility() {
+    let dir = std::env::temp_dir().join(format!("tsr-pubpkg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for p in ["lib/src", "app/src"] {
+        std::fs::create_dir_all(dir.join(p)).unwrap();
+    }
+    let w = |p: &str, s: &str| std::fs::write(dir.join(p), s).unwrap();
+    w("lib/Tsurugi.toml", "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2031\"\n");
+    w(
+        "lib/src/lib.tsr",
+        "pub(package) fn helper() -> i32 { 40 }\npub struct Point {\n    pub x: i32\n    pub(package) y: i32\n}\nimpl Point {\n    pub fn new() -> Point { Point { x: 1, y: inner.two() } }\n    pub(package) fn sum(&self) -> i32 { self.x + self.y }\n}\npub fn answer() -> i32 { helper() + Point.new().sum() - 3 }\n",
+    );
+    w("lib/src/inner.tsr", "pub(package) fn two() -> i32 { lib.helper() - 38 }\n");
+    w("app/Tsurugi.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2031\"\n\n[dependencies]\nlib = { path = \"../lib\" }\n");
+    let main = |body: &str| format!("use lib.{{answer, Point}}\n\nfn main() {{\n    let p = Point.new()\n    {}\n}}\n", body);
+    w("app/src/main.tsr", &main("println(\"{} {}\", answer(), p.x)"));
+    let o = tsr().arg("run").current_dir(dir.join("app")).output().unwrap();
+    assert!(o.status.success(), "{}", output_text(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "40 1\n");
+    for (body, code) in [
+        ("let _ = lib.helper()", "E1011"),
+        ("let _ = lib.inner.two()", "E1011"),
+        ("let _ = p.y", "E1020"),
+        ("let _ = Point { x: 1, y: 2 }", "E1020"),
+        ("let _ = p.sum()", "E1019"),
+    ] {
+        w("app/src/main.tsr", &main(body));
+        let o = tsr().arg("check").current_dir(dir.join("app")).output().unwrap();
+        let text = output_text(&o);
+        assert!(!o.status.success() && text.contains(code), "{}: expected {}:\n{}", body, code, text);
+        if code != "E1011" {
+            assert!(text.contains("pub(package)"), "{}: missing note:\n{}", body, text);
+        }
+    }
+    w("app/src/main.tsr", "use lib.helper\n\nfn main() {\n    let _ = helper()\n}\n");
+    let o = tsr().arg("check").current_dir(dir.join("app")).output().unwrap();
+    assert!(!o.status.success() && output_text(&o).contains("E1001"), "{}", output_text(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn registries() {
     use std::io::BufRead;
