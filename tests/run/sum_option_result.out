@@ -1,0 +1,6 @@
+Some(6) None Some(0) Some(120)
+Ok(321) true
+Ok(4.0) Err("bad")
+None 3
+Some(6)
+[exit 0]

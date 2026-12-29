@@ -1297,6 +1297,32 @@ pub struct Chain[A, B]
 
 - `fn from_iter[I: IntoIterator[Item = Result[A, E]]](items: I) -> Result[V, E]`
 
+**`impl[A, I: Iterator[Item = Option[A]]] Iterator for OptionShunt[I]`**
+
+- `type Item = A`
+- `fn next(&mut self) -> Option[A]`
+
+**`impl[A, E, I: Iterator[Item = Result[A, E]]] Iterator for ResultShunt[I, E]`**
+
+- `type Item = A`
+- `fn next(&mut self) -> Option[A]`
+
+**`impl[A, T: Sum[A]] Sum[Option[A]] for Option[T]`**
+
+- `fn sum[I: Iterator[Item = Option[A]]](it: I) -> Option[T]`
+
+**`impl[A, T: Product[A]] Product[Option[A]] for Option[T]`**
+
+- `fn product[I: Iterator[Item = Option[A]]](it: I) -> Option[T]`
+
+**`impl[A, E, T: Sum[A]] Sum[Result[A, E]] for Result[T, E]`**
+
+- `fn sum[I: Iterator[Item = Result[A, E]]](it: I) -> Result[T, E]`
+
+**`impl[A, E, T: Product[A]] Product[Result[A, E]] for Result[T, E]`**
+
+- `fn product[I: Iterator[Item = Result[A, E]]](it: I) -> Result[T, E]`
+
 ```tsurugi
 pub struct FilterMap[I, F]
 ```

@@ -825,6 +825,85 @@ impl[A, E, V: FromIterator[A]] FromIterator[Result[A, E]] for Result[V, E] {
     }
 }
 
+/// Option の反復子から中身を取り出す中継（Sum・Product 用）。None に出会ったら記録して止まり、以後は取り出さない
+struct OptionShunt[I] {
+    it: I
+    hit_none: bool
+}
+impl[A, I: Iterator[Item = Option[A]]] Iterator for OptionShunt[I] {
+    type Item = A
+    fn next(&mut self) -> Option[A] {
+        if self.hit_none { return None }
+        match self.it.next() {
+            Some(Some(v)) => Some(v)
+            Some(None) => {
+                self.hit_none = true
+                None
+            }
+            None => None
+        }
+    }
+}
+
+/// Result の反復子から Ok の中身を取り出す中継（Sum・Product 用）。最初の Err を記録して止まる
+struct ResultShunt[I, E] {
+    it: I
+    err: Option[E]
+}
+impl[A, E, I: Iterator[Item = Result[A, E]]] Iterator for ResultShunt[I, E] {
+    type Item = A
+    fn next(&mut self) -> Option[A] {
+        if self.err.is_some() { return None }
+        match self.it.next() {
+            Some(Ok(v)) => Some(v)
+            Some(Err(e)) => {
+                self.err = Some(e)
+                None
+            }
+            None => None
+        }
+    }
+}
+
+/// Option の反復子の合計：すべて Some なら Some(中身の合計)、None があれば None（そこで止める。§13.7）
+impl[A, T: Sum[A]] Sum[Option[A]] for Option[T] {
+    fn sum[I: Iterator[Item = Option[A]]](it: I) -> Option[T] {
+        let mut sh = OptionShunt { it: it, hit_none: false }
+        let total = T.sum(&mut sh)
+        if sh.hit_none { None } else { Some(total) }
+    }
+}
+/// Option の反復子の積（None があれば None）
+impl[A, T: Product[A]] Product[Option[A]] for Option[T] {
+    fn product[I: Iterator[Item = Option[A]]](it: I) -> Option[T] {
+        let mut sh = OptionShunt { it: it, hit_none: false }
+        let total = T.product(&mut sh)
+        if sh.hit_none { None } else { Some(total) }
+    }
+}
+/// Result の反復子の合計：すべて Ok なら Ok(中身の合計)、Err があれば最初の Err（そこで止める）
+impl[A, E, T: Sum[A]] Sum[Result[A, E]] for Result[T, E] {
+    fn sum[I: Iterator[Item = Result[A, E]]](it: I) -> Result[T, E] {
+        let mut sh = ResultShunt { it: it, err: None }
+        let total = T.sum(&mut sh)
+        match sh.err {
+            Some(e) => Err(e)
+            None => Ok(total)
+        }
+    }
+}
+/// Result の反復子の積（Err があれば最初の Err）
+impl[A, E, T: Product[A]] Product[Result[A, E]] for Result[T, E] {
+    fn product[I: Iterator[Item = Result[A, E]]](it: I) -> Result[T, E] {
+        let mut sh = ResultShunt { it: it, err: None }
+        let total = T.product(&mut sh)
+        match sh.err {
+            Some(e) => Err(e)
+            None => Ok(total)
+        }
+    }
+}
+
 /// `Iterator.filter_map` の反復子
 pub struct FilterMap[I, F] {
     it: I
