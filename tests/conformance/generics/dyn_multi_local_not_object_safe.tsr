@@ -1,0 +1,10 @@
+// expect: error E2066
+// §8.10.1 条項 2a：関数の中のトレイトでも、主トレイトはどれもオブジェクト安全でなければならない
+fn main() {
+    trait A { fn a(&self) -> i32 }
+    trait B { fn make() -> Self }
+    struct S {}
+    impl A for S { fn a(&self) -> i32 { 1 } }
+    impl B for S { fn make() -> S { S {} } }
+    let _x: Box[dyn A + B] = Box.new(S {})
+}

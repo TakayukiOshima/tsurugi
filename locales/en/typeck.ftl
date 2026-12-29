@@ -120,7 +120,7 @@ typeck-deref-mut-missing = cannot modify the value behind `{ $ty }`: it implemen
 typeck-binding-not-allowed = associated type binding `{ $name } = …` is only allowed in a trait bound
 typeck-duplicate-binding = associated type `{ $name }` is bound more than once
 typeck-assoc-binding-mismatch = `{ $assoc }` of `{ $ty }` is `{ $found }`, but the bound requires `{ $expected }`
-typeck-dyn-multiple = `dyn` with more than one trait other than `Send` and `Share` is not supported here (the traits must be named so that they resolve where the type is written, and `Fn` traits cannot be combined)
+typeck-dyn-multiple = `dyn` with more than one trait other than `Send` and `Share` is not supported here (`Fn` traits cannot be combined with other traits)
 typeck-dyn-duplicate = the same trait appears twice in this `dyn` type
 typeck-dyn-lifetime = a trait object can have only one lifetime bound
 typeck-not-object-safe = the trait `{ $trait }` cannot be made into an object (`dyn { $trait }`)

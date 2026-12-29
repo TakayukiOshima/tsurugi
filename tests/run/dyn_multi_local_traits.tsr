@@ -1,0 +1,49 @@
+// §8.10.1 条項 2a：関数の中で宣言・use したトレイトを主トレイトに持つ dyn A + B（v1.118）
+use std.fmt.Debug
+trait Top { fn top(&self) -> i32 }
+fn first() -> String {
+    trait Shape { fn area(&self) -> i32 }
+    trait Label { fn label(&self) -> String }
+    struct Sq { s: i32 }
+    impl Shape for Sq { fn area(&self) -> i32 { self.s * self.s } }
+    impl Label for Sq { fn label(&self) -> String { String.from("sq") } }
+    impl Top for Sq { fn top(&self) -> i32 { 1 } }
+    fn show(x: &dyn Shape + Label) -> String { format("{}={}", x.label(), x.area()) }
+    let v: Vec[Box[dyn Label + Shape + Top]] = Vec.new()
+    let mut v = v
+    v.push(Box.new(Sq { s: 3 }))
+    v.push(Box.new(Sq { s: 5 }))
+    let mut out = String.new()
+    for b in v.iter() {
+        out.push_str(format("{}:{}:{} ", b.label(), b.area(), b.top()).as_str())
+    }
+    out.push_str(show(&Sq { s: 2 }).as_str())
+    out
+}
+fn second() -> String {
+    // 別の関数の同じ名前のトレイトは別のトレイト
+    trait Shape { fn area(&self) -> i64 }
+    trait Label { fn label(&self) -> String }
+    @derive(Debug)
+    struct Ci { r: i64 }
+    impl Shape for Ci { fn area(&self) -> i64 { 3 * self.r * self.r } }
+    impl Label for Ci { fn label(&self) -> String { String.from("ci") } }
+    let b: Box[dyn Shape + Label + Send] = Box.new(Ci { r: 2 })
+    let c: &dyn Label + Debug = &Ci { r: 7 }
+    format("{}={} {:?}", b.label(), b.area(), c)
+}
+fn third() -> usize {
+    use std.io.Write
+    let mut v: Vec[u8] = Vec.new()
+    {
+        let w: &mut dyn Write + Debug = &mut v
+        w.write_all(b"hi").unwrap()
+        println("{:?}", w)
+    }
+    v.len()
+}
+fn main() {
+    println("{}", first())
+    println("{}", second())
+    println("{}", third())
+}
