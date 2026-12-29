@@ -1,0 +1,8 @@
+// expect: error E2020
+// §7.11.4 条項 3a：make_mut は中身が Clone でなければ使えない
+use std.rc.Rc
+struct N {}
+fn main() {
+    let mut r = Rc.new(N {})
+    let _m = Rc.make_mut(&mut r)
+}
