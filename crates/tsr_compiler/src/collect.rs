@@ -1184,6 +1184,15 @@ impl Tcx {
     /// 合成トレイトと包括実装を作る（§8.10）。主トレイトの組（DefId の昇順）ごとに1つで、書いた順・場所によらず同じ型になる
     fn create_dyn_synth(&mut self) {
         for (m, bs) in std::mem::take(&mut self.dyn_pending) {
+            // 関数の中で書いた dyn は、それを囲むいちばん内側のブロックの有効範囲で名前を解く（関数の中のトレイトを使えるように）
+            let sp = bs[0].span;
+            let m = self
+                .block_mods
+                .iter()
+                .filter(|(b, _)| b.file == sp.file && b.lo <= sp.lo && sp.hi <= b.hi)
+                .min_by_key(|(b, _)| b.hi - b.lo)
+                .map(|(_, bm)| *bm)
+                .unwrap_or(m);
             let Some(mut ds) = self.dyn_principal_defs(m, &bs) else { continue };
             ds.sort();
             let n = ds.len();
