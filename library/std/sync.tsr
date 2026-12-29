@@ -128,6 +128,40 @@ impl[T] Arc[T] {
             Ok(v)
         }
     }
+    /// 中身への可変参照を返す（書込み時の複製）。ほかに強参照があれば中身を複製した新しい領域に this を付け替え、
+    /// 弱参照だけがあれば中身を新しい領域へ移して古い領域から切り離す（その弱参照の upgrade は以後 None）。
+    /// どちらもなければ複製せずにそのまま返す（§7.11）
+    pub fn make_mut(this: &mut Arc[T]) -> &mut T where T: Clone {
+        if this.inner().strong.compare_exchange(1, 0, Ordering.Acquire, Ordering.Relaxed).is_err() {
+            // ほかに強参照がある：複製する（古い領域の強参照は this の付け替えで drop して減らす）
+            let n = Arc.new(this.get().clone())
+            *this = n
+        } else if this.inner().weak.load(Ordering.Acquire) != 1 {
+            // 強参照を 1→0 にしたので中身の所有権はここにある。弱参照が残るので、中身を新しい領域へ移し、古い領域は弱参照だけのものにする
+            let p = this.ptr
+            unsafe {
+                // SAFETY: 強参照は 0 にしたので、ほかのスレッドは upgrade できず中身に触れない
+                let v = std.intrinsics.ptr_read(p as *const T)
+                this.ptr = arc_alloc(v)
+                if arc_header(p).weak.fetch_sub(1, Ordering.Release) == 1 {
+                    fence(Ordering.Acquire)
+                    dealloc_arc(p)
+                }
+            }
+        } else {
+            // 強参照も弱参照も this だけ：強参照を戻す（弱参照がないので、その間に upgrade されることはない）
+            this.inner().strong.store(1, Ordering.Release)
+        }
+        // SAFETY: ここで this は中身を指す唯一の参照で、&mut this の間はほかから触れられない
+        unsafe { &mut *this.ptr }
+    }
+    /// 強参照が this だけなら中身を取り出し、そうでなければ中身を複製して返す（this は drop する）
+    pub fn unwrap_or_clone(this: Arc[T]) -> T where T: Clone {
+        match Arc.try_unwrap(this) {
+            Ok(v) => v
+            Err(a) => a.get().clone()
+        }
+    }
     // SAFETY: 強参照がある間は中身は有効
     pub fn get(&self) -> &T { unsafe { &*self.ptr } }
 }

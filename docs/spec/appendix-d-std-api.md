@@ -3692,6 +3692,8 @@ pub struct Weak[T]
 - `pub fn ptr_eq(a: &Rc[T], b: &Rc[T]) -> bool` — 2つの Rc が同じ領域を指すか
 - `pub fn get_mut(this: &mut Rc[T]) -> Option[&mut T]` — 他に強参照も弱参照もなければ、中身への可変参照を返す
 - `pub fn try_unwrap(this: Rc[T]) -> Result[T, Rc[T]]` — 強参照が this だけなら中身を取り出す。そうでなければ this をそのまま返す
+- `pub fn make_mut(this: &mut Rc[T]) -> &mut T where T: std.clone.Clone` — 中身への可変参照を返す（書込み時の複製）。ほかに強参照があれば中身を複製した新しい領域に this を付け替え、 弱参照だけがあれば中身を新しい領域へ移して古い領域から切り離す（その弱参照の upgrade は以後 None）。 どちらもなければ複製せずにそのまま返す（§7.11）
+- `pub fn unwrap_or_clone(this: Rc[T]) -> T where T: std.clone.Clone` — 強参照が this だけなら中身を取り出し、そうでなければ中身を複製して返す（this は drop する）
 - `pub fn get(&self) -> &T`
 
 **`impl[T] std.clone.Clone for Rc[T]`**
@@ -6247,6 +6249,8 @@ pub struct Weak[T]
 - `pub fn ptr_eq(a: &Arc[T], b: &Arc[T]) -> bool` — 2つの Arc が同じ領域を指すか
 - `pub fn get_mut(this: &mut Arc[T]) -> Option[&mut T]` — 他に強参照も弱参照もなければ、中身への可変参照を返す
 - `pub fn try_unwrap(this: Arc[T]) -> Result[T, Arc[T]]` — 強参照が this だけなら中身を取り出す。そうでなければ this をそのまま返す
+- `pub fn make_mut(this: &mut Arc[T]) -> &mut T where T: Clone` — 中身への可変参照を返す（書込み時の複製）。ほかに強参照があれば中身を複製した新しい領域に this を付け替え、 弱参照だけがあれば中身を新しい領域へ移して古い領域から切り離す（その弱参照の upgrade は以後 None）。 どちらもなければ複製せずにそのまま返す（§7.11）
+- `pub fn unwrap_or_clone(this: Arc[T]) -> T where T: Clone` — 強参照が this だけなら中身を取り出し、そうでなければ中身を複製して返す（this は drop する）
 - `pub fn get(&self) -> &T`
 
 **`impl[T] Clone for Arc[T]`**

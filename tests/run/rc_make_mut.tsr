@@ -1,0 +1,47 @@
+// §7.11.4 条項 3a：Rc・Arc の make_mut と unwrap_or_clone（複製・移動・弱参照の切り離し、drop は1回ずつ）
+use std.rc.Rc
+use std.sync.Arc
+@derive(Debug, Clone)
+struct D { n: i32 }
+impl Drop for D { fn drop(&mut self) { println("drop D{}", self.n) } }
+fn main() {
+    // 唯一の参照：複製しない
+    let mut a = Rc.new(Vec.from_slice(&[1, 2]))
+    let a2 = Rc.clone(&a)
+    let unique = Rc.new(0)
+    let mut u = unique
+    *Rc.make_mut(&mut u) += 5
+    // 共有：複製して付け替える（a2 は元のまま）
+    Rc.make_mut(&mut a).push(3)
+    println("{:?} {:?} {} {} {}", a, a2, Rc.ptr_eq(&a, &a2), Rc.strong_count(&a2), u)
+    // 弱参照だけ：中身を移し、弱参照は切り離される
+    let mut b = Rc.new(D { n: 1 })
+    let w = Rc.downgrade(&b)
+    Rc.make_mut(&mut b).n = 10
+    println("weak upgrade {:?} b={:?} weak_count={}", w.upgrade().is_some(), b, Rc.weak_count(&b))
+    std.mem.drop(w)
+    // unwrap_or_clone
+    let c = Rc.new(String.from("c"))
+    let c2 = Rc.clone(&c)
+    let s1 = Rc.unwrap_or_clone(c)
+    let s2 = Rc.unwrap_or_clone(c2)
+    println("{} {}", s1, s2)
+    // Arc も同じ
+    let mut x = Arc.new(D { n: 2 })
+    let y = Arc.clone(&x)
+    Arc.make_mut(&mut x).n = 20
+    println("{:?} {:?} {}", x, y, Arc.strong_count(&y))
+    let mut z = Arc.new(D { n: 3 })
+    let wz = Arc.downgrade(&z)
+    Arc.make_mut(&mut z).n = 30
+    println("arc weak {} {:?}", wz.upgrade().is_some(), z)
+    let mut q = Arc.new(7)
+    *Arc.make_mut(&mut q) += 1
+    println("{}", q)
+    println("{}", Arc.unwrap_or_clone(q))
+    let t = Arc.new(String.from("t"))
+    let th = { let t2 = Arc.clone(&t); std.thread.spawn(move || Arc.unwrap_or_clone(t2)) }
+    let got = th.join()
+    println("{} {}", got, Arc.unwrap_or_clone(t))
+    println("end")
+}

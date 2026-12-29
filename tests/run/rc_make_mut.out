@@ -1,0 +1,14 @@
+[1, 2, 3] [1, 2] false 1 5
+weak upgrade false b=D { n: 10 } weak_count=0
+c c
+D { n: 20 } D { n: 2 } 1
+arc weak false D { n: 30 }
+8
+8
+t t
+end
+drop D30
+drop D2
+drop D20
+drop D10
+[exit 0]

@@ -101,6 +101,34 @@ impl[T] Rc[T] {
             Ok(v)
         }
     }
+    /// 中身への可変参照を返す（書込み時の複製）。ほかに強参照があれば中身を複製した新しい領域に this を付け替え、
+    /// 弱参照だけがあれば中身を新しい領域へ移して古い領域から切り離す（その弱参照の upgrade は以後 None）。
+    /// どちらもなければ複製せずにそのまま返す（§7.11）
+    pub fn make_mut(this: &mut Rc[T]) -> &mut T where T: std.clone.Clone {
+        unsafe {
+            // SAFETY: 強参照の this があるので参照数と中身は有効。単一スレッドのため参照数の更新は競合しない
+            let h = header(this.ptr)
+            if (*h).strong != 1 {
+                let n = Rc.new((*this.ptr).clone())
+                *this = n
+            } else if (*h).weak != 1 {
+                // 強参照は this だけ：中身を読み出して新しい領域に置き、古い領域は弱参照だけのものにする（中身は drop しない）
+                let p = this.ptr
+                let v = std.intrinsics.ptr_read(p as *const T)
+                this.ptr = alloc_with_header(v)
+                (*h).strong = 0
+                (*h).weak -= 1
+            }
+            &mut *this.ptr
+        }
+    }
+    /// 強参照が this だけなら中身を取り出し、そうでなければ中身を複製して返す（this は drop する）
+    pub fn unwrap_or_clone(this: Rc[T]) -> T where T: std.clone.Clone {
+        match Rc.try_unwrap(this) {
+            Ok(v) => v
+            Err(rc) => rc.get().clone()
+        }
+    }
     // SAFETY: ptr は強参照がある間は有効な中身を指す
     pub fn get(&self) -> &T { unsafe { &*self.ptr } }
 }

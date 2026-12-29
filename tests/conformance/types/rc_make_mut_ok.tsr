@@ -1,0 +1,17 @@
+// expect: ok
+// §7.11.4 条項 3a：make_mut は &mut T を、unwrap_or_clone は T を返す
+use std.rc.Rc
+use std.sync.Arc
+fn bump(r: &mut Rc[Vec[i32]]) -> usize {
+    let v: &mut Vec[i32] = Rc.make_mut(r)
+    v.push(1)
+    v.len()
+}
+fn main() {
+    let mut r = Rc.new(Vec.new())
+    let n = bump(&mut r)
+    let a = Arc.new(String.from("a"))
+    let s: String = Arc.unwrap_or_clone(a)
+    let v: Vec[i32] = Rc.unwrap_or_clone(r)
+    println("{} {} {:?}", n, s, v)
+}

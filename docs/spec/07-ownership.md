@@ -327,6 +327,7 @@ fn main() {
 1. `clone()` で強参照の数を増やし、最後の強参照が drop されたときに中身を drop する。
 2. 中身へは共有参照でのみアクセスできる（`DerefMut` を実装しないため、`*r = v` や `r.push(…)` は E2059、§5.4.5）。共有したまま変更するには `Rc[RefCell[T]]`・`Rc[Cell[T]]` とする。
 3. `Rc.strong_count(&r)`・`Rc.weak_count(&r)`・`Rc.ptr_eq(&a, &b)`、他に参照がなければ中身を可変で得る `Rc.get_mut(&mut r)`（`Option`）、強参照が1つなら中身を取り出す `Rc.try_unwrap(r)`（`Result`）を持つ。
+3a. **書込み時の複製**（`T: Clone`、v1.122）：`Rc.make_mut(&mut r)` は中身への可変参照 `&mut T` を返す。ほかに強参照があれば中身を複製した新しい領域に `r` を付け替え（ほかの `Rc` は元の値のまま）、強参照が `r` だけで弱参照があれば中身を（複製せずに）新しい領域へ移して、その弱参照を切り離す（以後 `upgrade()` は `None`）。どちらもなければ複製も移動もしない。`Rc.unwrap_or_clone(r)` は、強参照が `r` だけなら中身を取り出し、そうでなければ中身を複製して返す（`r` は drop する）。`Arc`（§7.12.5）も同じ2つを持つ。
 4. `Rc[T]` は `Rc[dyn Trait]` に型強制できる（§8.10.2）。`Rc[dyn Fn…]` は呼べる（§8.10.6）。表現は中身へのポインタ1つ（`dyn` なら vtable との組）で、参照の数は同じ領域の中身の直前に置く。
 5. **スライス・str を指す Rc**：`Rc[[N]T]` は `Rc[[]T]` に型強制できる（`Box`・`Arc` も同じ。要素の型は変わらない、E2001）。`Rc[[]T]` は `From[Vec[T]]`・`From[&[]T]`（`T: Clone`）・`From[Box[[]T]]`・`FromIterator[T]`（`collect()`）で、`Rc[str]` は `From[&str]`・`From[String]` で作る。中身は参照の数と同じ領域に1回の確保で置き（`Vec` の要素は移し、`&[]T` は複製する）、表現は（中身の先頭, 長さ）の組である。最後の強参照が drop されると要素をすべて drop する。`Rc[str]` は `Borrow[str]` を実装するので、`HashMap[Rc[str], V]` を `&str` で引ける（文字列のインターン）。`Rc[str]` は `Send` でない（E2020）。`Arc[[]T]`・`Arc[str]` も同じ From・`FromIterator` を持ち、`T: Send + Share` なら別のスレッドへ送れる。
 
@@ -391,7 +392,7 @@ fn main() {
 2. スレッドの中でパニックすると、プロセス全体がパニックの終了コード（101）で終わる。
 3. このほか `sleep_ms(ms)`・`sleep_ns(ns)`・`yield_now()`・`available_parallelism()` を持つ。
 
-**条項 7.12.5（Arc）**：`std.sync.Arc[T]` は参照数をアトミックに数える `Rc`（§7.11.4）で、`T: Send + Share` なら `Send`・`Share` である。`Rc` と同じ操作（`clone`・`Deref`・`strong_count`・`weak_count`・`downgrade`・`ptr_eq`・`get_mut`・`try_unwrap`）と、弱参照 `std.sync.Weak[T]`（`upgrade`）を持つ。中身へは共有参照でのみアクセスでき、変更するには `Mutex`・アトミック型（`std.atomic`）と組み合わせる。`Rc` と同じく `Arc[dyn Trait + Send + Share]` に型強制でき（§8.10.2）、スレッド間で共有するトレイトオブジェクトに使える。自動トレイトを書かない `Arc[dyn Trait]` は `Send` でない（E2020）。
+**条項 7.12.5（Arc）**：`std.sync.Arc[T]` は参照数をアトミックに数える `Rc`（§7.11.4）で、`T: Send + Share` なら `Send`・`Share` である。`Rc` と同じ操作（`clone`・`Deref`・`strong_count`・`weak_count`・`downgrade`・`ptr_eq`・`get_mut`・`try_unwrap`・`make_mut`・`unwrap_or_clone`）と、弱参照 `std.sync.Weak[T]`（`upgrade`）を持つ。中身へは共有参照でのみアクセスでき、変更するには `Mutex`・アトミック型（`std.atomic`）と組み合わせる。`Rc` と同じく `Arc[dyn Trait + Send + Share]` に型強制でき（§8.10.2）、スレッド間で共有するトレイトオブジェクトに使える。自動トレイトを書かない `Arc[dyn Trait]` は `Send` でない（E2020）。
 
 **条項 7.12.6（Mutex・Condvar）**：`std.sync.Mutex[T]` は中身への排他的なアクセスを与えるロックで、`T: Send` なら `Send`・`Share` である。
 
