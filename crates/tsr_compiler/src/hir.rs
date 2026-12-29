@@ -138,8 +138,11 @@ pub enum Builtin {
     Eprint,
     Eprintln,
     Format,
-    /// write(dst, "…", 引数…) -> std.fmt.Result：dst（&mut W、W: std.fmt.Write）に書式化して書き込む（§13.3.1）
+    /// write(dst, "…", 引数…)：dst（&mut W）に書式化して書き込む。W: std.fmt.Write なら std.fmt.Result、
+    /// そうでなく W: std.io.Write なら Result[(), std.io.Error] を返す（§13.3.1）
     Write,
+    /// writeln(dst, "…", 引数…)：write の後に改行を書く。書式文字列は省ける（§13.3.1）
+    Writeln,
     Panic,
     Assert,
     AssertEq,
@@ -160,6 +163,7 @@ impl Builtin {
             "eprintln" => Builtin::Eprintln,
             "format" => Builtin::Format,
             "write" => Builtin::Write,
+            "writeln" => Builtin::Writeln,
             "panic" => Builtin::Panic,
             "assert" => Builtin::Assert,
             "assert_eq" => Builtin::AssertEq,

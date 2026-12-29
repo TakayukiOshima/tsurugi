@@ -1,0 +1,39 @@
+// §13.3.1 条項 6・7：std.io.Write への write・writeln（Stdout・Vec[u8]・BufWriter・dyn・総称）、Formatter・String への writeln
+use std.io.Write
+use std.fmt
+struct P { x: i32 }
+impl fmt.Display for P {
+    fn fmt(&self, f: &mut fmt.Formatter) -> fmt.Result {
+        writeln(f, "P[")?
+        write(f, "{:>3}]", self.x)
+    }
+}
+fn emit[W: Write](w: &mut W, n: i32) -> Result[(), std.io.Error] {
+    for i in 0..n {
+        writeln(w, "line {i}: {}", i * i)?
+    }
+    writeln(w)
+}
+fn main() {
+    let mut o = std.io.stdout()
+    writeln(&mut o, "hello {} {:?}", 1, "x").unwrap()
+    write(&mut o, "no newline ").unwrap()
+    writeln(&mut o).unwrap()
+    let mut v: Vec[u8] = Vec.new()
+    emit(&mut v, 3).unwrap()
+    print("{}", String.from_utf8_lossy(v.as_slice()))
+    let mut s = String.new()
+    writeln(&mut s, "{}", P { x: 7 }).unwrap()
+    write(&mut s, "end").unwrap()
+    println("{:?}", s)
+    let r: Result[(), std.io.Error] = writeln(&mut v, "")
+    println("{} {}", r.is_ok(), v.len())
+    {
+        let mut b = std.io.BufWriter.new(std.io.stdout())
+        writeln(&mut b, "buffered {}", 42).unwrap()
+    }
+    let mut d: Vec[u8] = Vec.new()
+    log(&mut d, "dyn").unwrap()
+    print("{}", String.from_utf8_lossy(d.as_slice()))
+}
+fn log(w: &mut dyn Write, msg: &str) -> Result[(), std.io.Error] { writeln(w, "[log] {msg}") }

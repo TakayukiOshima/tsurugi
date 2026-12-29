@@ -51,7 +51,8 @@
 | `print(fmt, args…)` / `println(fmt, args…)` | `()` | 標準出力に書く（`println` は改行を加える） |
 | `eprint(fmt, args…)` / `eprintln(fmt, args…)` | `()` | 標準エラー出力に書く |
 | `format(fmt, args…)` | `String` | 書式化した文字列を返す |
-| `write(dst, fmt, args…)` | `std.fmt.Result` | `dst`（`&mut W`、`W: std.fmt.Write`）に書式化して書き足す（§13.3.1） |
+| `write(dst, fmt, args…)` | `std.fmt.Result`（`std.io.Write` へは `Result[(), std.io.Error]`） | `dst`（`&mut W`、`W: std.fmt.Write` または `W: std.io.Write`）に書式化して書き足す（§13.3.1） |
+| `writeln(dst, fmt, args…)` / `writeln(dst)` | `write` と同じ | `write` の後に改行を書く（§13.3.1） |
 | `panic(fmt, args…)` | `!` | パニックする（§9.5） |
 | `assert(cond)` / `assert(cond, fmt, args…)` | `()` | `cond` が `false` ならパニックする |
 | `assert_eq(a, b)` | `()` | `a != b` ならパニックし、両方の値を `Debug` で示す |
@@ -139,7 +140,9 @@ trait Write {
 2. `std.fmt.Write` は `String` と `Formatter` が実装する。利用者の型も `write_str` を実装すれば書込み先にできる。
 3. `Formatter` に書くとき（`Display`・`Debug` の実装の中の `write(f, …)`）と `String` に書くときは、一時的な文字列を作らずに直接書き足す。`Formatter` への `write` の間、外側の穴の指定（幅・揃えなど）は退避され、`write` の中の穴は自分の指定だけで書式化する。外側の指定は `write` が書いた全体に対して働く（`format("{:>10}", p)` は `p` の `Display` の出力全体を右に揃える）。そのほかの書込み先には、書式化した文字列を `write_str` で1度に渡す。
 4. 引数を書式化する実装が返した誤りは、`format` と同じく無視する。`write` が返す誤りは、書込み先の `write_str` が返したものだけである（`String`・`Formatter` では常に `Ok(())`）。
-5. `write` という名前の関数・変数が見える場所では、その名前はそちらを指す（組込み関数はほかの名前に隠される）。
+5. `write` という名前の関数・変数が見える場所では、その名前はそちらを指す（組込み関数はほかの名前に隠される）。`writeln` も同じ。
+6. **`std.io.Write` への書込み**：`W` が `std.fmt.Write` を実装せず `std.io.Write` を実装するとき（`Stdout`・`Stderr`・`File`・`Vec[u8]`・`BufWriter[W]`・`&mut dyn std.io.Write`・境界 `W: std.io.Write` の型引数など）、`write(dst, …)` は書式化した結果を UTF-8 のバイト列として `write_all` でまとめて書き、`Result[(), std.io.Error]` を返す（`?` で io の誤りとして伝えられる）。どちらを使うかは `dst` の型で決まり、両方を実装する型では `std.fmt.Write` を使う。どちらも実装しなければ E2020（`std.fmt.Write` を求める）。
+7. **`writeln`**：`writeln(dst, fmt, args…)` は書式化した結果の後に改行（`\n`）を1つ書き、`writeln(dst)` は改行だけを書く。書込み先・戻り値の型は `write` と同じ。改行は書式化した結果と一緒に1回の書込みで渡す。
 
 ```tsurugi
 use std.fmt.{Display, Formatter}

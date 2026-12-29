@@ -1,0 +1,15 @@
+// expect: ok
+// §13.3.1 条項 6・7：io.Write への write・writeln は Result[(), std.io.Error] を返し、? で伝えられる
+use std.io.Write
+fn put[W: Write](w: &mut W) -> Result[usize, std.io.Error] {
+    writeln(w, "{} {}", 1, 2)?
+    let r: Result[(), std.io.Error] = write(w, "x")
+    r?
+    Ok(1)
+}
+fn main() {
+    let mut v: Vec[u8] = Vec.new()
+    let mut s = String.new()
+    let f: std.fmt.Result = writeln(&mut s)
+    println("{} {} {}", put(&mut v).unwrap(), v.len(), f.is_ok())
+}

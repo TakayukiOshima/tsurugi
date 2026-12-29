@@ -98,6 +98,7 @@ fn kind_of_code(c: i64) -> ErrorKind {
 }
 
 /// 入出力の誤り
+@lang("IoError")
 @derive(Debug, Clone, Eq)
 /// （§13.9.1）`std.fs`・`std.env`・`std.process` のファイル・ディレクトリの操作もこの型で失敗を返す
 pub struct Error {
@@ -189,7 +190,15 @@ pub trait Read {
     fn by_ref(&mut self) -> &mut Self { self }
 }
 
+/// `std.io.Write` への組込みの `write`・`writeln`（§13.3.1）：書式化した結果をまとめて write_all で書く
+@lang("io_write_fmt")
+pub fn write_fmt_to[W: Write](w: &mut W, f: std.fmt.Formatter) -> Result[(), Error] {
+    let s = std.fmt.finish(f)
+    w.write_all(s.as_bytes())
+}
+
 /// 書込み先。`write` は buf の先頭から書いて、書いたバイト数を返す
+@lang("IoWrite")
 pub trait Write {
     fn write(&mut self, buf: &[]u8) -> Result[usize, Error]
 
