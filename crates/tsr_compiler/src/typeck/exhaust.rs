@@ -547,6 +547,9 @@ pub fn check(tcx: &Tcx, body: &hir::Body, res: &TypeckResults, id: u32, is_let: 
             match body.desugared_wild.iter().find(|(w, _)| *w == arm.pat) {
                 // if let・while let・let … else のパターンが反駁不能
                 Some((_, user)) => tcx.emit(Diagnostic::warning("W0004", "typeck-irrefutable-let").span(*user).note("typeck-irrefutable-let.note")),
+                None if body.matches_wild.contains(&arm.pat) => tcx.emit(
+                    Diagnostic::warning("W0004", "typeck-irrefutable-let").span(body.pat(arm.pat).span).note("typeck-irrefutable-let.matches"),
+                ),
                 None => tcx.emit(Diagnostic::warning("W0003", "typeck-unreachable-arm").span(body.pat(arm.pat).span)),
             }
         }

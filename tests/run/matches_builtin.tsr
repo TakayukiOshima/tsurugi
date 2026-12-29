@@ -1,0 +1,27 @@
+// §6.3.1：組込みの matches(式, パターン if ガード)
+enum E { A(i32), B, C { x: String } }
+struct P { x: i32, y: i32 }
+fn main() {
+    let v = [E.A(3), E.B, E.C { x: String.from("s") }, E.A(1)]
+    for e in v.iter() {
+        print("{}{}{} ", matches(e, E.A(_)) as i32, matches(e, E.A(n) if *n > 2) as i32, matches(e, E.B | E.C { .. }) as i32)
+    }
+    println("")
+    let c = 'x'
+    println("{} {} {}", matches(c, 'a'..='z' | 'A'..='Z'), matches(Some(5), Some(1..=9),), matches(Some(0), Some(1..=9)))
+    let o: Option[String] = Some(String.from("hi"))
+    println("{} {}", matches(o, Some(ref s) if s.len() == 2), o.unwrap())
+    let n = [1, 2, 3, 4].iter().filter(|x| matches(**x, 2 | 3)).count()
+    println("count {}", n)
+    if matches(
+        E.B,
+        E.B
+    ) {
+        println("multi-line")
+    }
+    let p = P { x: 1, y: 2 }
+    if matches(p, P { x: 1, .. }) { println("struct pattern in if") }
+    let w = Some(String.from("42"))
+    println("{}", matches(w, Some(s) if let Ok(k) = s.parse[i32]() && k > 40))
+    println("{}", "abcb".matches("b").count())
+}

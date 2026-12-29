@@ -1,0 +1,7 @@
+// expect: ok
+// §6.3.1 条項 3：反駁不能なパターンの matches は警告（W0004）だが、常に true
+fn main() {
+    let x = 3
+    assert(matches(x, _))
+    assert(matches((1, 2), (_, b) if b == 2))
+}

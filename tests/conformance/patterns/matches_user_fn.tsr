@@ -1,0 +1,7 @@
+// expect: ok
+// §6.3.1 条項 4：matches という名前の関数が見えていれば、matches(a, b) は普通の呼出し
+fn matches(a: i32, b: i32) -> bool { a == b }
+fn main() {
+    let y = 3
+    assert(matches(3, y) && !matches(2, y))
+}

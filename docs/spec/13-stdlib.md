@@ -23,7 +23,7 @@
 |---|---|
 | 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
 | トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `ToString` `From` `Into` `AsRef` `TryFrom` `TryInto` `FromStr` `Hash` |
-| 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `unreachable` `todo` |
+| 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `matches` `unreachable` `todo` |
 
 利用者の定義はプレリュードの名前を隠す（§3.10）。
 
@@ -56,6 +56,7 @@
 | `panic(fmt, args…)` | `!` | パニックする（§9.5） |
 | `assert(cond)` / `assert(cond, fmt, args…)` | `()` | `cond` が `false` ならパニックする |
 | `assert_eq(a, b)` | `()` | `a != b` ならパニックし、両方の値を `Debug` で示す |
+| `matches(e, P)` / `matches(e, P if g)` | `bool` | `e` がパターン `P` に一致し、ガード `g` が真なら `true`（§6.3.1） |
 | `unreachable()` / `todo()` | `!` | 到達しないはずの箇所・未実装の箇所でパニックする |
 
 **条項 13.3（書式文字列）**：
