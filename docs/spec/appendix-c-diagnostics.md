@@ -256,7 +256,7 @@
 | W0001 | 変数 `{ $name }` は使われていません | unused variable: `{ $name }` |  |
 | W0002 | 変数 `{ $name }` は mut にする必要がありません | variable `{ $name }` does not need to be mutable |  |
 | W0003 | 到達しないパターンです。前の腕がすべての値を処理しています | unreachable pattern: earlier arms already cover every value |  |
-| W0004 | `if let`・`while let`・`let ... else` のパターンが反駁不能です | irrefutable pattern in `if let`, `while let` or `let ... else` |  |
+| W0004 | `if let`・`while let`・`let ... else`・`matches` のパターンが反駁不能です | irrefutable pattern in `if let`, `while let`, `let ... else` or `matches` |  |
 | W0005 | 使わなければならない `{ $name }` の戻り値を捨てています | unused return value of `{ $name }` that must be used |  |
 | W0005 | 使わなければならない型 `{ $ty }` の値を捨てています | unused value of type `{ $ty }` that must be used |  |
 | W0006 | 未知の属性 `@{ $name }` は無視されます | unknown attribute `@{ $name }`; it is ignored |  |

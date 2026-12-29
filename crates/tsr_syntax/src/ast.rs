@@ -519,6 +519,9 @@ pub enum ExprKind {
     /// ラベル付きのループ `'a: loop { … }`（中身は Loop・While・WhileLet・For）
     Labeled(Ident, Box<Expr>),
     Match { scrut: Box<Expr>, arms: Vec<MatchArm> },
+    /// 組込みの `matches(式, パターン if ガード)`（§5.x）。パターンに一致すれば true。
+    /// `call` は同じ括弧を普通の引数として読んだもの（`matches` という名前の関数・変数があればそちらを呼ぶ）
+    Matches { scrut: Box<Expr>, pat: Pat, guard: Option<Box<Expr>>, call: Option<Vec<Expr>> },
     Loop(Block),
     While { cond: Box<Expr>, body: Block },
     For { pat: Pat, iter: Box<Expr>, body: Block },

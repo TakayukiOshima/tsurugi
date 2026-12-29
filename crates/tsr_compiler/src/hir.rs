@@ -31,6 +31,8 @@ pub struct Body {
     /// if let・while let・let … else の脱糖で補った `_` の腕：(補ったパターン, 利用者のパターンの位置)。
     /// この腕に到達しえない（利用者のパターンが反駁不能）ときは W0004 を出す
     pub desugared_wild: Vec<(PatId, Span)>,
+    /// `matches(e, P)` を下ろした match の後ろの `_` の腕（P が反駁不能なら W0004）
+    pub matches_wild: Vec<PatId>,
     /// let … else の else ブロック（発散しなければならない、E2058）
     pub let_else: Vec<ExprId>,
     /// else のない if let から作った match（then の値は () でなければならない）

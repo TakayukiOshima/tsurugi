@@ -72,7 +72,7 @@ impl<'t> Lowerer<'t> {
         Lowerer {
             tcx,
             scope: tcx.scope_for(d),
-            body: Body { owner: d, exprs: vec![], pats: vec![], locals: vec![], params: vec![], value: 0, closures: vec![], desugared_wild: vec![], let_else: vec![], if_let_no_else: vec![], unit_recvs: Default::default() },
+            body: Body { owner: d, exprs: vec![], pats: vec![], locals: vec![], params: vec![], value: 0, closures: vec![], desugared_wild: vec![], matches_wild: vec![], let_else: vec![], if_let_no_else: vec![], unit_recvs: Default::default() },
             scopes: vec![vec![]],
             loops: vec![],
             pending_label: None,
@@ -1026,6 +1026,28 @@ impl<'t> Lowerer<'t> {
                 let x = self.lower_expr(inner);
                 self.pending_label = None;
                 return x;
+            }
+            A::Matches { scrut, pat, guard, call } => {
+                // `matches` という名前の関数・変数があれば、普通の呼出しとして読む
+                if let Some(args) = call {
+                    if self.find_local("matches").is_some() || self.tcx.lookup_scope(self.scope.module, "matches", Ns::Value).is_some() {
+                        let callee = ast::Expr { kind: A::Name(ast::Ident { name: "matches".into(), span: e.span }), span: e.span };
+                        let c = ast::Expr { kind: A::Call(Box::new(callee), args.clone()), span: e.span };
+                        return self.lower_expr(&c);
+                    }
+                }
+                // match 式 { パターン if ガード => true, _ => false } に下ろす
+                let s = self.lower_expr(scrut);
+                self.scopes.push(vec![]);
+                let p = self.lower_pat(pat);
+                let g = guard.as_ref().map(|g| if is_let_chain(g) { self.lower_let_chain(g) } else { self.lower_expr(g) });
+                let t = self.add(ExprKind::Lit(ast::Lit::Bool(true)), e.span);
+                self.scopes.pop();
+                let f = self.add(ExprKind::Lit(ast::Lit::Bool(false)), e.span);
+                let w = self.add_pat(PatKind::Wild, pat.span);
+                self.body.matches_wild.push(w);
+                let arms = vec![Arm { pat: p, guard: g, body: t, span: e.span }, Arm { pat: w, guard: None, body: f, span: e.span }];
+                ExprKind::Match(s, arms)
             }
             A::Match { scrut, arms } => {
                 let s = self.lower_expr(scrut);

@@ -112,6 +112,26 @@ fn main() {
 }
 ```
 
+### 6.3.1 matches
+
+組込みの `matches(式, パターン)`・`matches(式, パターン if ガード)` は、値がパターンに一致する（ガードがあればガードも真になる）かを `bool` で返す（v1.130）。`match 式 { パターン if ガード => true, _ => false }` と同じ意味である。
+
+```tsurugi
+enum Token { Num(i64), Op(char), Space }
+fn main() {
+    let ts = [Token.Num(3), Token.Op('+'), Token.Space, Token.Num(-1)]
+    let ops = ts.iter().filter(|t| matches(t, Token.Op('+' | '-'))).count()
+    let pos = ts.iter().filter(|t| matches(t, Token.Num(n) if *n > 0)).count()
+    assert(ops == 1 && pos == 1)
+    assert(matches('q', 'a'..='z') && !matches(Some(0), Some(1..=9)))
+}
+```
+
+1. 第1引数は式、第2引数はパターンで、`|` の選択・範囲・参照による既定の束縛（§6.5）も使える。ガードは `match` のガードと同じく、パターンの変数を共有参照として見て、let チェーンも書ける（§6.3 条項 3）。最後の引数の後ろの `,` と、引数の間の改行は許す。
+2. パターンの変数は、ガードの中でだけ使える。値で束縛する変数があれば、`match` と同じく照合する値は移る（`ref` で束縛すれば移らない）。
+3. パターンが反駁不能なら（`matches(x, _)`）、結果は常に `true` で、警告 W0004 を出す。
+4. `matches` は予約語ではない。`matches` という名前の関数・変数が見えている場所では、`matches(a, b)` は普通の呼出しになる。メソッド（`s.matches(p)`。§13.5）にも影響しない。第2引数をパターンとして読めないとき（`matches(x, 1 + 2)`）も、普通の呼出しとして読む。
+
 ## 6.4 網羅性検査
 
 **条項 6.4（L-T-03）**：`match` の腕のパターン（ガードのないもの）は、対象の型のすべての値を網羅しなければならない。

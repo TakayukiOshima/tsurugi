@@ -1925,6 +1925,36 @@ impl<'a> Parser<'a> {
         Ok(Expr { kind, span: lo.to(self.prev_span()) })
     }
 
+    /// `(式, パターン [if ガード] [,])`
+    fn matches_args(&mut self) -> PResult<(Expr, Pat, Option<Expr>)> {
+        self.expect(K::LParen)?;
+        let save = self.no_struct;
+        self.no_struct = false;
+        let r = (|| {
+            while self.eat(K::Newline) {}
+            let scrut = self.expr()?;
+            while self.eat(K::Newline) {}
+            self.expect(K::Comma)?;
+            while self.eat(K::Newline) {}
+            let pat = self.pat()?;
+            let guard = if self.eat(K::KwIf) {
+                let save = std::mem::replace(&mut self.in_cond, true);
+                let g = self.range_expr();
+                self.in_cond = save;
+                Some(g?)
+            } else {
+                None
+            };
+            while self.eat(K::Newline) {}
+            self.eat(K::Comma);
+            while self.eat(K::Newline) {}
+            self.expect(K::RParen)?;
+            Ok((scrut, pat, guard))
+        })();
+        self.no_struct = save;
+        r
+    }
+
     fn call_args(&mut self) -> PResult<Vec<Expr>> {
         self.expect(K::LParen)?;
         let save = self.no_struct;
@@ -2076,6 +2106,35 @@ impl<'a> Parser<'a> {
                         _ => {
                             self.expected("field or method name");
                             return Err(());
+                        }
+                    }
+                }
+                K::LParen if matches!(&e.kind, ExprKind::Name(id) if id.name == "matches") => {
+                    // `matches(式, パターン if ガード)`：パターンとして読めればその形にし、普通の引数としても読んでおく
+                    let start = self.pos;
+                    let nerr = self.errors.len();
+                    let call = self.call_args().ok();
+                    let after_call = self.pos;
+                    self.errors.truncate(nerr);
+                    self.pos = start;
+                    match self.matches_args() {
+                        Ok((scrut, pat, guard)) => {
+                            self.errors.truncate(nerr);
+                            e = Expr { kind: ExprKind::Matches { scrut: Box::new(scrut), pat, guard: guard.map(Box::new), call }, span: lo.to(self.prev_span()) };
+                        }
+                        Err(()) => {
+                            self.errors.truncate(nerr);
+                            self.pos = start;
+                            match call {
+                                Some(args) => {
+                                    self.pos = after_call;
+                                    e = Expr { kind: ExprKind::Call(Box::new(e), args), span: lo.to(self.prev_span()) };
+                                }
+                                None => {
+                                    // パターンの形として誤りを報告する
+                                    self.matches_args()?;
+                                }
+                            }
                         }
                     }
                 }

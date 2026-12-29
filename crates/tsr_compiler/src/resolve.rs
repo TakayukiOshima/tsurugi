@@ -435,6 +435,12 @@ impl Tcx {
                 self.walk_block_items(cur, fname, body, pkg);
             }
             A::Let { scrut, .. } => go(self, scrut),
+            A::Matches { scrut, guard, .. } => {
+                go(self, scrut);
+                if let Some(g) = guard {
+                    go(self, g);
+                }
+            }
             A::Match { scrut, arms } => {
                 go(self, scrut);
                 for a in arms {

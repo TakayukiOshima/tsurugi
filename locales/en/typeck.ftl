@@ -113,8 +113,9 @@ typeck-core-no-panic-handler = a `std = "core"` executable needs a panic handler
 typeck-alloc-os-use = `{ $name }` ({ $module }) uses the operating system and is not available in a `std = "alloc"` package (§12.2)
 typeck-let-else-not-diverging = the `else` block of `let ... else` must not finish normally
     .note = end the block with `return`, `break`, `continue` or a call that never returns such as `panic(...)`
-typeck-irrefutable-let = irrefutable pattern in `if let`, `while let` or `let ... else`
+typeck-irrefutable-let = irrefutable pattern in `if let`, `while let`, `let ... else` or `matches`
     .note = this pattern always matches, so the `else` branch is never taken; use a plain `let` (or `loop`) instead
+    .matches = this pattern always matches, so `matches(...)` is always `true`
 typeck-deref-mut-missing = cannot modify the value behind `{ $ty }`: it implements `Deref` but not `DerefMut`
     .note = through `Deref` alone the contents can only be read (for example `Rc` gives shared ownership); use a type that implements `DerefMut` such as `Box`, or a method that returns `&mut`
 typeck-binding-not-allowed = associated type binding `{ $name } = …` is only allowed in a trait bound
