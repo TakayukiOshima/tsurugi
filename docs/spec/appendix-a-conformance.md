@@ -172,6 +172,7 @@
 | §11.5 | C FFI・`@repr(C)` | conformance/unsafe/ffi_ok、run/repr_c_enum |
 | §13.2.1 | Option と Result のメソッド | run/option_result_combinators、run/result_expect_err_panic、generics/option_copied_requires_copy、generics/option_flatten_requires_nested、ownership/option_get_or_insert_borrows |
 | §13.3 | 書式文字列と書式指定 | run/format_spec、conformance/format/positional_named_ok、unknown_type、minus_flag、unterminated、arg_index_out_of_range、arg_unused、arg_count、hex_needs_integer、exp_needs_float、width_arg_usize、named_unknown、ui/fmt_invalid |
+| §13.3 | assert_ne（等しければパニック、Debug の left / right）、assert_eq・assert_ne の書式のメッセージ（失敗したときだけ評価、名前で参照した変数）、引数の数の誤り E2030、3 バックエンド | run/assert_ne、run/assert_ne_fail、run/assert_eq_message_fail、errors/assert_ne_arity |
 | §13.3.1 | 組込み関数 write と std.fmt.Write（Formatter・String・利用者の型、入れ子の穴の指定、名前付きの引数） | run/fmt_write、format/write_ok |
 | §13.3.1 | write の誤り（&mut でない書込み先、Write を実装しない型、結果の無視、書込み先と引数の借用の衝突） | format/write_not_mut_ref、format/write_not_write、format/write_result_unused、format/write_borrow_conflict |
 | §13.3.1 条項 6・7 | `std.io.Write` への `write`・`writeln`（`Stdout`・`Stderr`・`Vec[u8]`・`BufWriter`・`&mut dyn Write`・総称の `W: Write`、`?` での伝播、結果の型）、`writeln(dst)`、`Formatter`・`String` への `writeln`、どちらの Write も実装しなければ E2020 | run/write_io_writeln、types/write_io_result_ok、types/write_neither_trait |

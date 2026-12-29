@@ -747,7 +747,7 @@ impl<'t> Lowerer<'t> {
     fn capture_fmt_names(&mut self, b: Builtin, args: &mut Vec<ExprId>, named: &[String]) {
         let pos = match b {
             Builtin::Assert | Builtin::Write | Builtin::Writeln => 1,
-            Builtin::AssertEq => 2,
+            Builtin::AssertEq | Builtin::AssertNe => 2,
             Builtin::SizeOf | Builtin::TypeName | Builtin::Asm => return,
             _ => 0,
         };

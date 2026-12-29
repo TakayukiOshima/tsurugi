@@ -1,0 +1,5 @@
+// §13.3：assert_ne は等しければパニックし、両方の値を Debug で示す
+fn main() {
+    let s = "q"
+    assert_ne(s, "q", "same value {s}")
+}

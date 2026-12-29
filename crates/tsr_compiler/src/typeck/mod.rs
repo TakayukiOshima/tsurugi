@@ -4254,7 +4254,7 @@ impl<'a> FnCtxt<'a> {
             Builtin::Write | Builtin::Writeln => (1, self.fmt_result_ty()),
             Builtin::Panic | Builtin::Unreachable | Builtin::Todo => (0, Ty::never()),
             Builtin::Assert => (1, Ty::unit()),
-            Builtin::AssertEq => (2, Ty::unit()),
+            Builtin::AssertEq | Builtin::AssertNe => (2, Ty::unit()),
             Builtin::SizeOf | Builtin::TypeName => (0, Ty::usize()),
             Builtin::Asm => (0, Ty::int(IntTy::U64)),
         };
@@ -4310,9 +4310,10 @@ impl<'a> FnCtxt<'a> {
             }
         }
         let mut arg_fns = vec![];
-        if kind == Builtin::AssertEq {
+        if matches!(kind, Builtin::AssertEq | Builtin::AssertNe) {
             if args.len() < 2 {
-                self.err(Diagnostic::error("E2030", "typeck-arg-count").arg("name", "assert_eq").arg("expected", 2).arg("found", args.len()).span(span));
+                let name = if kind == Builtin::AssertEq { "assert_eq" } else { "assert_ne" };
+                self.err(Diagnostic::error("E2030", "typeck-arg-count").arg("name", name).arg("expected", 2).arg("found", args.len()).span(span));
                 return ret;
             }
             let a = self.check_expr(args[0]);
@@ -4485,7 +4486,7 @@ impl<'a> FnCtxt<'a> {
                 *p = FmtPiece::Arg(FmtHole { index, func, plain: spec.is_plain(), fill: spec.fill, flags, width, precision });
             }
             pieces.retain(|p| !matches!(p, FmtPiece::Lit(l) if l.is_empty()));
-        } else if kind != Builtin::Assert && kind != Builtin::AssertEq && kind != Builtin::Unreachable && kind != Builtin::Todo && kind != Builtin::Println && kind != Builtin::Eprintln && kind != Builtin::Writeln {
+        } else if kind != Builtin::Assert && kind != Builtin::AssertEq && kind != Builtin::AssertNe && kind != Builtin::Unreachable && kind != Builtin::Todo && kind != Builtin::Println && kind != Builtin::Eprintln && kind != Builtin::Writeln {
             self.err(Diagnostic::error("E2060", "typeck-fmt-not-literal").span(span));
         }
         if kind == Builtin::Writeln && !args.is_empty() {
