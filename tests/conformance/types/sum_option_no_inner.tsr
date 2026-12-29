@@ -1,0 +1,6 @@
+// expect: error E2020
+// §13.7 条項 9a：中身の型が Sum を実装しなければ（String）Option の合計も作れない
+fn main() {
+    let v = Vec.from_slice(&[Some(String.from("a"))])
+    let _s: Option[String] = v.into_iter().sum()
+}

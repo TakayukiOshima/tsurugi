@@ -1,0 +1,24 @@
+// §13.7 条項 9a：Option・Result の Sum・Product（None・Err で止める）
+use std.cell.Cell
+fn parse_all(xs: &[]&str) -> Result[i64, std.str.ParseIntError] {
+    xs.iter().map(|s| s.parse[i64]()).sum()
+}
+fn main() {
+    let a: Option[i32] = [Some(1), Some(2), Some(3)].iter().copied().sum()
+    let b: Option[i32] = [Some(1), None, Some(3)].iter().copied().sum()
+    let e: Option[i32] = Vec[Option[i32]].new().into_iter().sum()
+    let p: Option[u64] = (1..=5u64).map(|x| Some(x)).product()
+    println("{:?} {:?} {:?} {:?}", a, b, e, p)
+    println("{:?} {:?}", parse_all(&["1", "20", "300"]), parse_all(&["1", "x", "y"]).is_err())
+    let r: Result[f64, String] = [Ok(1.5), Ok(2.5)].into_iter().sum()
+    let q: Result[i32, String] = [Ok(2), Err(String.from("bad")), Err(String.from("later"))].into_iter().product()
+    println("{:?} {:?}", r, q)
+    // None・Err で止まり、それ以降の要素は取り出さない
+    let seen = Cell.new(0)
+    let s: Option[i32] = (1..10).map(|x| { seen.set(seen.get() + 1); if x == 3 { None } else { Some(x) } }).sum()
+    println("{:?} {}", s, seen.get())
+    // 参照の合計（Sum[&i32] for i32）も中身に使える
+    let v = [1, 2, 3]
+    let t: Option[i32] = v.iter().map(|x| if *x > 0 { Some(x) } else { None }).sum()
+    println("{:?}", t)
+}
