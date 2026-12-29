@@ -1,0 +1,24 @@
+// §1.5.4：# で囲む生文字列 r#"…"# と生バイト文字列 br"…"・br#"…"#（パターン・書式文字列・生識別子との区別）
+fn kind(s: &str) -> i32 {
+    match s {
+        r#"say "hi""# => 1
+        r"C:\dir" => 2
+        _ => 0
+    }
+}
+fn main() {
+    let json = r#"{"name": "tsurugi", "tags": ["a", "b"]}"#
+    println("{}", json)
+    println("{} {}", r"C:\path\n", r#"a"b"#.len())
+    let nested = r##"contains "# inside"##
+    println("{}", nested)
+    let multi = r#"line1
+  "line2"
+"#
+    print("{}", multi)
+    println("{:?} {:?}", br"\x00", br#"q"q"#)
+    println("{} {} {}", kind(r#"say "hi""#), kind("C:\\dir"), kind("x"))
+    let r#match = 5
+    println("{} {}", r#match, r#""#.is_empty())
+    println(r#"{} "fmt" {}"#, 1, 2)
+}
