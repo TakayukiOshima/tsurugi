@@ -1,0 +1,31 @@
+error[E1007]: 型 `ParseIntError` がこのスコープに見つかりません
+ --> impl_unresolved_no_overlap.tsr:3:19
+  |
+3 | impl From[std.num.ParseIntError] for E {
+  |                   ^^^^^^^^^^^^^ このスコープにありません
+  |
+
+error[E1007]: 型 `ParseIntError` がこのスコープに見つかりません
+ --> impl_unresolved_no_overlap.tsr:4:25
+  |
+4 |     fn from(_e: std.num.ParseIntError) -> E { E {} }
+  |                         ^^^^^^^^^^^^^ このスコープにありません
+  |
+
+error[E1007]: 型 `NoSuch` がこのスコープに見つかりません
+ --> impl_unresolved_no_overlap.tsr:8:12
+  |
+8 | impl T for NoSuch {}
+  |            ^^^^^^ このスコープにありません
+  |
+
+error[E2052]: トレイト `T` の実装が型 `S` について重複しています
+  --> impl_unresolved_no_overlap.tsr:10:1
+   |
+ 9 | impl T for S {}
+   | --------------- 最初の実装はここです
+10 | impl T for S {}
+   | ^^^^^^^^^^^^^^^ 
+   |
+
+4 件のエラーのためコンパイルを中止しました
