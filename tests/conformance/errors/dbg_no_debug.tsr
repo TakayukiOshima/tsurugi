@@ -1,0 +1,6 @@
+// expect: error E2020
+// §13.3：dbg の値は Debug を実装していなければならない
+struct P { x: i32 }
+fn main() {
+    let p = dbg(P { x: 1 })
+}

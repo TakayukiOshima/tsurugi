@@ -502,4 +502,4 @@ fn main() {
 
 ## 5.14 組込みの関数呼出し
 
-`print`・`println`・`eprint`・`eprintln`・`format`・`write`・`panic`・`assert`・`assert_eq`・`assert_ne`・`unreachable`・`todo` は通常の関数のように呼ぶが、書式文字列をコンパイル時に検査する点で特別である（§13.3）。`matches(式, パターン if ガード)` は、第2引数にパターンを書く組込みである（§6.3.1）。
+`print`・`println`・`eprint`・`eprintln`・`format`・`write`・`panic`・`assert`・`assert_eq`・`assert_ne`・`dbg`・`unreachable`・`todo` は通常の関数のように呼ぶが、書式文字列をコンパイル時に検査する点で特別である（§13.3）。`matches(式, パターン if ガード)` は、第2引数にパターンを書く組込みである（§6.3.1）。

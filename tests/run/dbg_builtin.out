@@ -1,0 +1,21 @@
+[dbg_builtin.tsr:7:13] a * 2 = 4
+[dbg_builtin.tsr:11:13] v = [
+    1,
+    2,
+]
+[dbg_builtin.tsr:12:5]
+[dbg_builtin.tsr:13:18] a = 2
+[dbg_builtin.tsr:13:18] "s{x}" = "s{x}"
+[dbg_builtin.tsr:14:13] P { x: 1, name: String.from("n") } = P {
+    x: 1,
+    name: "n",
+}
+[dbg_builtin.tsr:15:13] &s = P {
+    x: 1,
+    name: "n",
+}
+[dbg_builtin.tsr:4:40] t = Some(
+    3,
+)
+5 2 2 s{x} 1 Some(3)
+[exit 0]
