@@ -782,7 +782,7 @@ impl<'a> Parser<'a> {
         Type { kind: TypeKind::Path(Path { segments, span: sp }), span: sp }
     }
     fn ident_pat(name: &str, mutable: bool, sp: Span) -> Pat {
-        Pat { kind: PatKind::Ident { name: Ident { name: name.into(), span: sp }, mutable }, span: sp }
+        Pat { kind: PatKind::Ident { name: Ident { name: name.into(), span: sp }, mutable, by_ref: None }, span: sp }
     }
     fn name_expr(name: &str, sp: Span) -> Expr {
         Expr { kind: ExprKind::Name(Ident { name: name.into(), span: sp }), span: sp }
@@ -1471,6 +1471,19 @@ impl<'a> Parser<'a> {
         self.primary()
     }
 
+    /// `ref` に名前か `mut 名前` が続くか（`ref` は束縛のパターンの先頭でだけキーワード）
+    fn at_ref_binding(&self) -> bool {
+        self.at(K::Ident)
+            && self.text_of(self.tok()) == "ref"
+            && (matches!(self.peek_n(1), K::Ident | K::RawIdent) || self.peek_n(1) == K::KwMut && matches!(self.peek_n(2), K::Ident | K::RawIdent))
+    }
+
+    /// `ref`（と `mut`）を読み、可変の参照なら true
+    fn ref_prefix(&mut self) -> bool {
+        self.bump();
+        self.eat(K::KwMut)
+    }
+
     fn pat_no_or(&mut self) -> PResult<Pat> {
         let lo = self.span();
         let kind = match self.peek() {
@@ -1487,9 +1500,20 @@ impl<'a> Parser<'a> {
                 let name = self.ident()?;
                 if self.eat(K::At) {
                     let sub = self.pat_no_or()?;
-                    PatKind::Bind { name, mutable: true, sub: Box::new(sub) }
+                    PatKind::Bind { name, mutable: true, by_ref: None, sub: Box::new(sub) }
                 } else {
-                    PatKind::Ident { name, mutable: true }
+                    PatKind::Ident { name, mutable: true, by_ref: None }
+                }
+            }
+            // `ref x`・`ref mut x`・`ref x @ p`（文脈依存のキーワード。§6.5）
+            K::Ident if self.at_ref_binding() => {
+                let by_ref = Some(self.ref_prefix());
+                let name = self.ident()?;
+                if self.eat(K::At) {
+                    let sub = self.pat_no_or()?;
+                    PatKind::Bind { name, mutable: false, by_ref, sub: Box::new(sub) }
+                } else {
+                    PatKind::Ident { name, mutable: false, by_ref }
                 }
             }
             K::LBracket => {
@@ -1584,12 +1608,13 @@ impl<'a> Parser<'a> {
                             while self.eat(K::Newline) {}
                             break;
                         }
-                        let mutable = self.eat(K::KwMut);
+                        let by_ref = if self.at_ref_binding() { Some(self.ref_prefix()) } else { None };
+                        let mutable = by_ref.is_none() && self.eat(K::KwMut);
                         let name = self.ident()?;
-                        let p = if !mutable && self.eat(K::Colon) {
+                        let p = if !mutable && by_ref.is_none() && self.eat(K::Colon) {
                             self.pat()?
                         } else {
-                            Pat { kind: PatKind::Ident { name: name.clone(), mutable }, span: name.span }
+                            Pat { kind: PatKind::Ident { name: name.clone(), mutable, by_ref }, span: name.span }
                         };
                         fields.push((name, p));
                         while self.eat(K::Newline) {}
@@ -1603,9 +1628,9 @@ impl<'a> Parser<'a> {
                 } else if path.segments.len() == 1 && path.segments[0].args.is_none() && path.segments[0].ident.name != "Self" {
                     if self.eat(K::At) {
                         let sub = self.pat_no_or()?;
-                        PatKind::Bind { name: path.segments[0].ident.clone(), mutable: false, sub: Box::new(sub) }
+                        PatKind::Bind { name: path.segments[0].ident.clone(), mutable: false, by_ref: None, sub: Box::new(sub) }
                     } else {
-                        PatKind::Ident { name: path.segments[0].ident.clone(), mutable: false }
+                        PatKind::Ident { name: path.segments[0].ident.clone(), mutable: false, by_ref: None }
                     }
                 } else {
                     PatKind::Path(path)

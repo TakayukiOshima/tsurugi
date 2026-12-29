@@ -1,0 +1,18 @@
+// expect: ok
+// §6.5 条項 1a：ref x は &T、ref mut x は &mut T に束縛し、束縛した変数自体は可変にならない
+struct S { a: String, b: i32 }
+fn first(ref v: Vec[i32]) -> i32 { v[0] }
+fn main() {
+    let mut s = S { a: String.from("x"), b: 1 }
+    let S { ref a, ref mut b } = s
+    let ra: &String = a
+    let rb: &mut i32 = b
+    *rb += 1
+    println("{} {}", ra, s.b)
+    let pair = (String.from("p"), 2)
+    match pair {
+        (ref t, n @ 0..=9) => println("{} {}", t, n)
+        (ref t @ _, _) => println("{}", t)
+    }
+    println("{} {}", pair.0, first(Vec.from_slice(&[7, 8])))
+}

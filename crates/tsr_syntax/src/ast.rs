@@ -361,7 +361,8 @@ pub struct Pat {
 pub enum PatKind {
     Wild,
     /// 識別子1語。束縛か、単位バリアント・定数の参照かは名前解決で決める
-    Ident { name: Ident, mutable: bool },
+    /// by_ref：`ref x` は Some(false)、`ref mut x` は Some(true)（§6.5）
+    Ident { name: Ident, mutable: bool, by_ref: Option<bool> },
     Lit(Box<Expr>),
     Range { lo: Box<Expr>, hi: Box<Expr>, inclusive: bool },
     Tuple(Vec<Pat>),
@@ -374,7 +375,7 @@ pub enum PatKind {
     /// 配列・スライスのパターン `[a, b, rest @ ..]`（要素に `..` を1つまで含む）
     Slice(Vec<Pat>),
     /// 束縛して、さらにパターンで照合する `name @ pat`
-    Bind { name: Ident, mutable: bool, sub: Box<Pat> },
+    Bind { name: Ident, mutable: bool, by_ref: Option<bool>, sub: Box<Pat> },
 }
 
 // ---------------- expressions ----------------

@@ -89,7 +89,12 @@ impl<'t> Lowerer<'t> {
         (self.body.pats.len() - 1) as PatId
     }
     fn new_local(&mut self, name: &str, mutable: bool, span: Span) -> LocalId {
-        self.body.locals.push(LocalDecl { name: name.to_string(), mutable, span });
+        self.new_local_ref(name, mutable, None, span)
+    }
+    /// `ref`・`ref mut` の束縛も表せる局所変数
+    fn new_local_ref(&mut self, name: &str, mutable: bool, by_ref: Option<bool>, span: Span) -> LocalId {
+        let by_ref = by_ref.map(|m| if m { Mutbl::Mut } else { Mutbl::Not });
+        self.body.locals.push(LocalDecl { name: name.to_string(), mutable, by_ref, span });
         let id = (self.body.locals.len() - 1) as LocalId;
         self.scopes.last_mut().unwrap().push((name.to_string(), id));
         id
@@ -481,9 +486,9 @@ impl<'t> Lowerer<'t> {
                 self.err(Diagnostic::error("E0015", "syntax-rest-pattern-here").span(p.span));
                 PatKind::Error
             }
-            ast::PatKind::Ident { name, mutable } => {
+            ast::PatKind::Ident { name, mutable, by_ref } => {
                 // 単位バリアント・単位構造体・定数なら参照パターン
-                if !mutable {
+                if !mutable && by_ref.is_none() {
                     if let Some(Res::Def(d)) = self.tcx.lookup_scope(self.scope.module, &name.name, Ns::Value) {
                         let k = self.tcx.def(d).kind;
                         let unit = match k {
@@ -497,7 +502,7 @@ impl<'t> Lowerer<'t> {
                         }
                     }
                 }
-                let local = self.new_local(&name.name, *mutable, name.span);
+                let local = self.new_local_ref(&name.name, *mutable, *by_ref, name.span);
                 PatKind::Binding { local, sub: None }
             }
             ast::PatKind::Lit(e) => match lit_of(e) {
@@ -552,13 +557,13 @@ impl<'t> Lowerer<'t> {
                 let i = self.lower_pat(inner);
                 PatKind::Ref(*mutable, i)
             }
-            ast::PatKind::Bind { name, mutable, sub } => {
+            ast::PatKind::Bind { name, mutable, by_ref, sub } => {
                 if let ast::PatKind::Rest = sub.kind {
                     // `name @ ..` は配列・スライスのパターンの要素としてだけ書ける
                     self.err(Diagnostic::error("E0015", "syntax-rest-pattern-here").span(p.span));
                     return self.add_pat(PatKind::Error, p.span);
                 }
-                let local = self.new_local(&name.name, *mutable, name.span);
+                let local = self.new_local_ref(&name.name, *mutable, *by_ref, name.span);
                 let s = self.lower_pat(sub);
                 PatKind::Binding { local, sub: Some(s) }
             }
@@ -569,8 +574,8 @@ impl<'t> Lowerer<'t> {
                 for e in elems {
                     let rest_here = match &e.kind {
                         ast::PatKind::Rest => Some(None),
-                        ast::PatKind::Bind { name, mutable, sub } if matches!(sub.kind, ast::PatKind::Rest) => {
-                            let local = self.new_local(&name.name, *mutable, name.span);
+                        ast::PatKind::Bind { name, mutable, by_ref, sub } if matches!(sub.kind, ast::PatKind::Rest) => {
+                            let local = self.new_local_ref(&name.name, *mutable, *by_ref, name.span);
                             Some(Some(self.add_pat(PatKind::Binding { local, sub: None }, e.span)))
                         }
                         _ => None,
