@@ -98,6 +98,7 @@
 | §5.11.3 | 関数ポインタへの変換・寿命・環境の drop | run/closures_fn_ptr、closures_drop、conformance/types/closure_to_fn_ptr、borrowck-reject/closure_escapes_scope、closure_in_loop_dangling、closure_result_borrows_capture、closure_returns_env |
 | §5.6 | 文字の範囲の反復（`'a'..'f'`・`'a'..='z'`・`'a'..`、サロゲートを飛ばす、逆順、size_hint、U+10FFFF を越えるとパニック）、char と整数の混じった範囲、浮動小数点の範囲 | run/char_range、run/char_range_from_overflow_panic、types/char_range_ok、types/char_range_mixed_int、types/float_range_not_iterator |
 | §6.2・§6.5 | パターンの種類・参照に対する束縛 | conformance/patterns/nested_or、string_literals、exhaustive_ranges |
+| §6.2 条項 3a | 片側を省いた範囲のパターン（`1..`・`..=-1`・`..10`、`u8`・`char`・`i64` の最小値、`Some(40..)`・タプル・スライスの中、`matches`、`_` なしの網羅、3 バックエンド）、省いた端を含めた網羅性（E2007）、`a..=`（E0019） | run/range_pattern_half_open、patterns/range_half_open_ok、patterns/range_half_open_nonexhaustive、syntax/range_pattern_no_end |
 | §6.5 条項 1a | `ref`・`ref mut` の束縛（match・if let・let・構造体の省略形・`@`・スライスの残り・引数、照合の後も対象を使える、3 バックエンド）、不変の場所の `ref mut` は E3011、`&` の先は E3012、借用中の移動は E3006 | run/ref_patterns、patterns/ref_binding_ok、ownership/ref_mut_immutable、ownership/ref_move_while_borrowed |
 | §6.4 | 網羅性検査 | conformance/patterns/non_exhaustive、through_reference、ui/non_exhaustive |
 | §6.1 | `let` の反駁不能性、反駁不能な if let の警告 | conformance/patterns/refutable_let、irrefutable_if_let_warns |

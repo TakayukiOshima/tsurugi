@@ -364,7 +364,8 @@ pub enum PatKind {
     /// by_ref：`ref x` は Some(false)、`ref mut x` は Some(true)（§6.5）
     Ident { name: Ident, mutable: bool, by_ref: Option<bool> },
     Lit(Box<Expr>),
-    Range { lo: Box<Expr>, hi: Box<Expr>, inclusive: bool },
+    /// 範囲のパターン。片側を省ける（`1..`・`..=9`・`..9`）
+    Range { lo: Option<Box<Expr>>, hi: Option<Box<Expr>>, inclusive: bool },
     Tuple(Vec<Pat>),
     Path(Path),
     TupleStruct { path: Path, elems: Vec<Pat>, rest: bool },

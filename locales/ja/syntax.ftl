@@ -8,6 +8,7 @@ syntax-bad-char = 文字リテラルの形式が正しくありません
 syntax-expected = { $expected } が必要ですが、{ $found } があります
 syntax-expected-trait = `for` の前にはトレイト名が必要です
 syntax-chained-range = 範囲演算子は連続して使えません
+syntax-range-pattern-no-end = `..=` の範囲のパターンには上端が必要です。「lo 以上」は `lo..` と書きます
 syntax-maybe-bound = `?{ $name }` は書けません。`?` で緩められる境界は `?Sized` だけです
 syntax-chained-comparison = 比較演算子は連続して使えません（`{ $a }` の後に `{ $b }`）
     .first = 1つ目の比較はここです

@@ -11,6 +11,11 @@ Only `Sized` can be relaxed with `?`. `T: ?Sized` adds no bound (type parameters
 unsized types such as `str`); other `?Trait` bounds have no meaning (§8.2).
     fn show[T: ?Sized + Display](x: &T) { ... }
 
+## E0019
+An inclusive range pattern `lo..=` has no upper bound. To match every value from `lo` upward, omit
+the bound with `..` (`1..`); `..=` always needs an upper bound (`..=9`, `1..=9`) (§6.2).
+    match n { ..=0 => "small", 1.. => "big" }
+
 ## E1001
 The path in a `use` declaration was not found. Modules follow the file layout
 (src/net/http.tsr is `package.net.http`); the standard library starts with `std.`.

@@ -548,12 +548,12 @@ impl<'t> Lowerer<'t> {
                     PatKind::Error
                 }
             },
-            ast::PatKind::Range { lo, hi, inclusive } => match (lit_of(lo), lit_of(hi)) {
-                (Some(a), Some(b)) => PatKind::Range { lo: a, hi: b, inclusive: *inclusive },
-                _ => {
+            ast::PatKind::Range { lo, hi, inclusive } => match (lo.as_ref().map(|e| lit_of(e)), hi.as_ref().map(|e| lit_of(e))) {
+                (Some(None), _) | (_, Some(None)) | (None, None) => {
                     self.err(Diagnostic::error("E0016", "syntax-bad-pattern-literal").span(p.span));
                     PatKind::Error
                 }
+                (a, b) => PatKind::Range { lo: a.flatten(), hi: b.flatten(), inclusive: *inclusive },
             },
             ast::PatKind::Tuple(elems) => {
                 let mut rest = None;

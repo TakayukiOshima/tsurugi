@@ -1,0 +1,21 @@
+// expect: ok
+// §6.2 条項 3a：省いた端は型の最小値・最大値として網羅性を判定する
+fn f(n: i8) -> u8 {
+    match n {
+        ..-100 => 0,
+        -100..=100 => 1,
+        101.. => 2,
+    }
+}
+fn g(c: char) -> bool {
+    match c {
+        ..='m' => true,
+        'n'.. => false,
+    }
+}
+fn main() {
+    assert(f(i8.MIN) == 0 && f(0) == 1 && f(i8.MAX) == 2)
+    assert(g('a') && !g('z'))
+    let (a, ..) = (1, 2, 3)
+    assert(a == 1)
+}

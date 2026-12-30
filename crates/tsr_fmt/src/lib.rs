@@ -243,6 +243,8 @@ fn needs_space(p: K, k: K, pp: Option<K>) -> bool {
         (_, Dot) | (Dot, _) => false,
         // パターンの残り `R { a, .. }`・`E.V { .. }` の `{`・`}` との間には空白を入れる
         (DotDot, RBrace) | (LBrace, DotDot) => true,
+        // 片側を省いた範囲のパターン `1.. =>`・`0 | ..=9`：`=>`・`=`・`|`・`if` とは離す（`1..=>` は `..=` と読まれる）
+        (DotDot, FatArrow | Eq | Pipe | KwIf) | (FatArrow | Eq | Pipe, DotDot | DotDotEq) => true,
         (_, DotDot) | (DotDot, _) | (_, DotDotEq) | (DotDotEq, _) => false,
         (_, Question) => false,
         (At, _) => false,
@@ -283,6 +285,12 @@ mod tests {
         assert!(a.contains("    if x > 2 { println(\"a\") }"));
         let t = format_source("fn f(s: &[]u8, g: fn(i32) -> i32) -> [4]u8 { [0u8; 4] }\n", &Config::default()).unwrap();
         assert_eq!(t, "fn f(s: &[]u8, g: fn(i32) -> i32) -> [4]u8 { [0u8; 4] }\n");
+    }
+
+    #[test]
+    fn half_open_range_pattern() {
+        let src = "fn f(n: i32) -> i32 {\n    match n {\n        ..=-1 | 100.. => 0,\n        1.. if n > 5 => 1,\n        _ => 2,\n    }\n}\n";
+        assert_eq!(format_source(src, &Config::default()).unwrap(), src);
     }
 
     #[test]

@@ -4604,10 +4604,10 @@ impl<'a> FnCtxt<'a> {
                 expected.clone()
             }
             PatKind::Range { lo, hi, .. } => {
-                let a = self.lit_ty_for_pat(&lo.0, &expected);
-                let b = self.lit_ty_for_pat(&hi.0, &expected);
-                self.demand_eq(pat.span, &expected, &a);
-                self.demand_eq(pat.span, &expected, &b);
+                for l in [lo, hi].into_iter().flatten() {
+                    let a = self.lit_ty_for_pat(&l.0, &expected);
+                    self.demand_eq(pat.span, &expected, &a);
+                }
                 let s = self.shallow(&expected);
                 if !s.is_integral() && !matches!(s.kind(), TyKind::Char | TyKind::Error) {
                     self.err(Diagnostic::error("E2043", "typeck-range-pattern-type").arg("ty", self.ty_str(&s)).span(pat.span));
