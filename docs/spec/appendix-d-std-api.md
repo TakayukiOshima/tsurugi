@@ -1143,14 +1143,14 @@ pub trait FromIterator[A]
 - `fn from_iter[I: IntoIterator[Item = A]](items: I) -> Self`
 
 ```tsurugi
-pub trait Sum[A]
+pub trait Sum[A = Self]
 ```
 反復子の要素の合計を作る（`Iterator.sum` が使う）
 
 - `fn sum[I: Iterator[Item = A]](it: I) -> Self`
 
 ```tsurugi
-pub trait Product[A]
+pub trait Product[A = Self]
 ```
 反復子の要素の積を作る（`Iterator.product` が使う）
 
