@@ -1,0 +1,46 @@
+// §6.2 条項 3a：片側を省いた範囲のパターン
+fn sign(n: i32) -> &'static str {
+    match n {
+        ..=-1 => "neg",
+        0 => "zero",
+        1.. => "pos",
+    }
+}
+fn bucket(b: u8) -> u32 {
+    match b {
+        ..10 => 0,
+        10..100 => 1,
+        100.. => 2,
+    }
+}
+fn kind(c: char) -> &'static str {
+    match c {
+        ..'0' => "below digits",
+        '0'..='9' => "digit",
+        'a'.. => "letter-ish",
+        _ => "other",
+    }
+}
+fn first(v: &[]i64) -> &'static str {
+    match v {
+        [] => "empty",
+        [..0, ..] => "neg first",
+        [_, ..] => "nonneg first",
+    }
+}
+fn main() {
+    println("{} {} {}", sign(-5), sign(0), sign(i32.MAX))
+    println("{} {} {} {}", bucket(0), bucket(9), bucket(50), bucket(255))
+    println("{} {} {} {}", kind(' '), kind('7'), kind('z'), kind('A'))
+    let o = Some(42)
+    if let Some(40..) = o { println("big") }
+    println("{}", matches(o, Some(..=41)))
+    let t = (3, -2)
+    match t {
+        (0.., ..0) => println("q4"),
+        _ => println("other"),
+    }
+    println("{} {}", first(&[-1, 2]), first(&[1]))
+    let x: i64 = -9223372036854775807 - 1
+    match x { ..-1000 => println("very neg"), _ => println("no") }
+}

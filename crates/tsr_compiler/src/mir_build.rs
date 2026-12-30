@@ -1928,15 +1928,20 @@ impl<'a> Builder<'a> {
                 self.branch_if(Operand::Copy(Place::local(r)), fail, span);
             }
             PatKind::Range { lo, hi, inclusive } => {
-                let a = self.lit_operand(&lo.0, &ty, lo.1);
-                let b = self.lit_operand(&hi.0, &ty, hi.1);
-                let r1 = self.temp(Ty::bool(), span);
-                self.assign(Place::local(r1), Rvalue::BinOp(BinOp::Ge, Operand::Copy(place.clone()), a), span);
-                self.branch_if(Operand::Copy(Place::local(r1)), fail, span);
-                let r2 = self.temp(Ty::bool(), span);
-                let op = if *inclusive { BinOp::Le } else { BinOp::Lt };
-                self.assign(Place::local(r2), Rvalue::BinOp(op, Operand::Copy(place), b), span);
-                self.branch_if(Operand::Copy(Place::local(r2)), fail, span);
+                // 省いた端は比べない
+                if let Some(lo) = lo {
+                    let a = self.lit_operand(&lo.0, &ty, lo.1);
+                    let r1 = self.temp(Ty::bool(), span);
+                    self.assign(Place::local(r1), Rvalue::BinOp(BinOp::Ge, Operand::Copy(place.clone()), a), span);
+                    self.branch_if(Operand::Copy(Place::local(r1)), fail, span);
+                }
+                if let Some(hi) = hi {
+                    let b = self.lit_operand(&hi.0, &ty, hi.1);
+                    let r2 = self.temp(Ty::bool(), span);
+                    let op = if *inclusive { BinOp::Le } else { BinOp::Lt };
+                    self.assign(Place::local(r2), Rvalue::BinOp(op, Operand::Copy(place), b), span);
+                    self.branch_if(Operand::Copy(Place::local(r2)), fail, span);
+                }
             }
             PatKind::Tuple(elems, rest) => {
                 let tys = match ty.kind() {

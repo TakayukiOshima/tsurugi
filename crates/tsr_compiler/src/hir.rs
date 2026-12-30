@@ -192,7 +192,8 @@ pub enum PatKind {
     Wild,
     Binding { local: LocalId, sub: Option<PatId> },
     Lit(Lit, bool /* negative */),
-    Range { lo: (Lit, bool), hi: (Lit, bool), inclusive: bool },
+    /// 範囲のパターン。None は省いた端（型の最小値・最大値まで）
+    Range { lo: Option<(Lit, bool)>, hi: Option<(Lit, bool)>, inclusive: bool },
     Tuple(Vec<PatId>, Option<usize> /* .. の位置 */),
     /// 構造体・バリアント：(フィールド番号ではなく名前, パターン)
     Struct { res: Res, fields: Vec<(Ident, PatId)>, rest: bool },

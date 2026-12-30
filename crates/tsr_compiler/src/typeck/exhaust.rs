@@ -106,10 +106,19 @@ impl<'a> Cx<'a> {
                 },
             },
             PatKind::Range { lo, hi, inclusive } => {
-                let (Some(a), Some(b)) = (lit_value(&lo.0, lo.1), lit_value(&hi.0, hi.1)) else {
+                // 省いた端は型の最小値・最大値
+                let full = int_range(&ty);
+                let a = match lo {
+                    Some(l) => lit_value(&l.0, l.1),
+                    None => full.map(|f| f.0),
+                };
+                let b = match hi {
+                    Some(h) => lit_value(&h.0, h.1).map(|b| if *inclusive { b } else { b - 1 }),
+                    None => full.map(|f| f.1),
+                };
+                let (Some(a), Some(b)) = (a, b) else {
                     return vec![DPat { ctor: Ctor::Opaque, fields: vec![], ty }];
                 };
-                let b = if *inclusive { b } else { b - 1 };
                 vec![DPat { ctor: Ctor::Range(a, b), fields: vec![], ty }]
             }
             PatKind::Tuple(elems, _) => {

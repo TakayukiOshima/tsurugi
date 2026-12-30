@@ -1462,6 +1462,11 @@ impl<'a> Parser<'a> {
         Ok(first)
     }
 
+    /// n 個先のトークンが範囲のパターンの端（リテラルか負号）になりうるか
+    fn range_pat_bound_follows(&self, n: usize) -> bool {
+        matches!(self.peek_n(n), K::Int | K::Float | K::Char | K::Byte | K::Minus)
+    }
+
     fn lit_pat_expr(&mut self) -> PResult<Expr> {
         let lo = self.span();
         if self.eat(K::Minus) {
@@ -1490,6 +1495,17 @@ impl<'a> Parser<'a> {
             K::Underscore => {
                 self.bump();
                 PatKind::Wild
+            }
+            // `..=9`・`..9`：下端を省いた範囲のパターン（`..` の後に値がなければ残りのパターン）
+            K::DotDotEq => {
+                self.bump();
+                let hi = self.lit_pat_expr()?;
+                PatKind::Range { lo: None, hi: Some(Box::new(hi)), inclusive: true }
+            }
+            K::DotDot if self.range_pat_bound_follows(1) => {
+                self.bump();
+                let hi = self.lit_pat_expr()?;
+                PatKind::Range { lo: None, hi: Some(Box::new(hi)), inclusive: false }
             }
             K::DotDot => {
                 self.bump();
@@ -1569,8 +1585,13 @@ impl<'a> Parser<'a> {
                 let e = self.lit_pat_expr()?;
                 if self.at(K::DotDot) || self.at(K::DotDotEq) {
                     let inclusive = self.bump().kind == K::DotDotEq;
-                    let hi = self.lit_pat_expr()?;
-                    PatKind::Range { lo: Box::new(e), hi: Box::new(hi), inclusive }
+                    // `1..`：上端を省いた範囲（`..=` では上端を省けない：E0019）
+                    if inclusive && !self.range_pat_bound_follows(0) {
+                        let sp = self.prev_span();
+                        self.errors.push(Diagnostic::error("E0019", "syntax-range-pattern-no-end").span(sp));
+                    }
+                    let hi = if !self.range_pat_bound_follows(0) { None } else { Some(Box::new(self.lit_pat_expr()?)) };
+                    PatKind::Range { lo: Some(Box::new(e)), hi, inclusive }
                 } else {
                     PatKind::Lit(Box::new(e))
                 }
