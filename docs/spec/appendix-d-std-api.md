@@ -1422,9 +1422,17 @@ pub struct Peekable[I: Iterator]
 
 - `fn extend_one(&mut self, item: T)`
 
+**`impl['a, T: 'a + std.marker.Copy] Extend[&'a T] for Vec[T]`**
+
+- `fn extend_one(&mut self, item: &'a T)`
+
 **`impl Extend[char] for String`**
 
 - `fn extend_one(&mut self, item: char)`
+
+**`impl['a] Extend[&'a char] for String`**
+
+- `fn extend_one(&mut self, item: &'a char)`
 
 **`impl['a] Extend[&'a str] for String`**
 
@@ -3392,7 +3400,7 @@ pub struct Vec[T]
 - `pub fn last_mut(&mut self) -> Option[&mut T]`
 - `pub fn append(&mut self, other: &mut Vec[T])` — other の要素をすべて末尾へ移す（other は空になる）
 - `@track_caller pub fn split_off(&mut self, at: usize) -> Vec[T]` — 添字 at 以降の要素を新しい Vec として切り離す
-- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)` — 反復子の要素をすべて末尾に追加する（`items: IntoIterator[Item = T]`。`Vec`・範囲・反復子など）
+- `pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where Vec[T]: std.iter.Extend[A]` — 反復子の要素をすべて末尾に追加する（`items: IntoIterator[Item = T]`。`Vec`・範囲・反復子など）。 `T: Copy` なら `&T` の反復子も渡せる（`v.extend(w.iter())`。§13.6）
 - `@track_caller pub fn drain['a, R: std.ops.RangeBounds[usize]](&'a mut self, r: R) -> Drain['a, T]` — 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素を取り除き、それを先頭から値で返す反復子にする。 反復子を最後まで使わなくても、手放した時点で範囲の要素はすべて取り除かれ（残りは drop する）、後ろの要素が前へ詰まる。 範囲が長さを超えるとパニック
 - `pub fn drain_front(&mut self, n: usize)` — 先頭の n 個の要素を取り除く
 
@@ -4082,7 +4090,7 @@ pub struct HashMap[K: Hash + Eq, V]
 - `pub fn clear(&mut self)` — すべての要素を取り除く
 - `pub fn extract_if['a, F: FnMut(&K, &mut V) -> bool](&'a mut self, f: F) -> ExtractIf['a, K, V, F]` — f が true を返す要素を取り除いて (キー, 値) で返す反復子。反復子が進んだ分だけ調べて取り除き、 途中で手放すと、まだ調べていない要素は残る（順序は定めない）
 - `pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
-- `pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I)` — 反復子の要素をすべて挿入する
+- `pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where HashMap[K, V]: std.iter.Extend[A]` — 反復子の要素をすべて挿入する 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`m.extend(other.iter())`。§13.6）
 
 **`impl[K: Hash + Eq, V] std.default.Default for HashMap[K, V]`**
 
@@ -4325,7 +4333,7 @@ pub struct HashSet[T: Hash + Eq]
 - `pub fn iter(&self) -> SetIter[T]`
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す値を取り除く
 - `pub fn extract_if['a, F: FnMut(&T) -> bool](&'a mut self, f: F) -> SetExtractIf['a, T, F]` — f が true を返す要素を取り除いて返す反復子。反復子が進んだ分だけ調べて取り除き、 途中で手放すと、まだ調べていない要素は残る（順序は定めない）
-- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where HashSet[T]: std.iter.Extend[A]` — 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`s.extend(v.iter())`。§13.6）
 - `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> HashSet[T]` — Vec などの反復できる値から作る
 - `pub fn union['a](&'a self, other: &'a HashSet[T]) -> Union['a, T]` — self か other の少なくとも一方にある値（和集合）
 - `pub fn intersection['a](&'a self, other: &'a HashSet[T]) -> Intersection['a, T]` — self と other の両方にある値（積集合）
@@ -4474,7 +4482,7 @@ pub struct VecDeque[T]
 - `pub fn make_contiguous(&mut self) -> &mut []T` — 要素を領域の先頭から連続して並べ直し、その全体を1つの可変スライスとして返す。 折り返していれば O(n)（容量と同じ大きさの領域を新しく確保して移す）、折り返していなければ O(1)
 - `pub fn iter(&self) -> DequeIter[T]`
 - `pub fn iter_mut['a](&'a mut self) -> DequeIterMut['a, T]`
-- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where VecDeque[T]: std.iter.Extend[A]` — 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`s.extend(v.iter())`。§13.6）
 - `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> VecDeque[T]`
 - `pub fn into_vec(mut self) -> Vec[T]` — 先頭から順に並べた Vec にする
 
@@ -4687,7 +4695,7 @@ pub struct BTreeMap[K: Ord, V]
 - `pub fn split_off(&mut self, k: &K) -> BTreeMap[K, V]` — キーが k 以上の要素を新しい BTreeMap に移して返し、自分には k より小さい要素を残す
 - `pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
 - `pub fn append(&mut self, other: &mut BTreeMap[K, V])` — other の要素をすべて移す（同じキーは other の値になる）。other は空になる
-- `pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I)`
+- `pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where BTreeMap[K, V]: std.iter.Extend[A]` — 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`m.extend(other.iter())`。§13.6）
 - `pub fn from_iter[I: std.iter.IntoIterator[Item = (K, V)]](items: I) -> BTreeMap[K, V]`
 
 **`impl[K: Ord, V] std.default.Default for BTreeMap[K, V]`**
@@ -4954,7 +4962,7 @@ pub struct BTreeSet[T: Ord]
 - `pub fn is_subset(&self, other: &BTreeSet[T]) -> bool`
 - `pub fn is_superset(&self, other: &BTreeSet[T]) -> bool`
 - `pub fn is_disjoint(&self, other: &BTreeSet[T]) -> bool`
-- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where BTreeSet[T]: std.iter.Extend[A]` — 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`s.extend(v.iter())`。§13.6）
 - `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BTreeSet[T]`
 
 **`impl[T: Ord + std.clone.Clone] BTreeSet[T]`**
@@ -5082,7 +5090,7 @@ pub struct BinaryHeap[T: Ord]
 - `pub fn append(&mut self, other: &mut BinaryHeap[T])` — other の要素をすべて移す。other は空になる
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, f: F)` — f が false を返す要素を取り除く
 - `pub fn drain(&mut self) -> std.vec.IntoIter[T]` — すべての要素を取り出す（順序は定めない）。ヒープは空になる
-- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where BinaryHeap[T]: std.iter.Extend[A]` — 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`s.extend(v.iter())`。§13.6）
 - `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BinaryHeap[T]`
 
 **`impl[T: Ord] std.default.Default for BinaryHeap[T]`**
@@ -5254,7 +5262,7 @@ pub struct LinkedList[T]
 - `fn unlink(&mut self, p: *mut ListNode[T]) -> T` — 節 p（このリストのもの）を外して値を返す
 - `@track_caller pub fn remove(&mut self, i: usize) -> T` — i 番目の要素を取り除いて返す。i が長さ以上ならパニック
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す要素を、順に取り除く
-- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where LinkedList[T]: std.iter.Extend[A]` — 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`s.extend(v.iter())`。§13.6）
 
 **`impl[T: Eq] LinkedList[T]`**
 
@@ -5370,6 +5378,62 @@ LinkedList を値で消費する反復子
 - `type Item = &'a mut T`
 - `type IntoIter = ListIterMut['a, T]`
 - `fn into_iter(self) -> ListIterMut['a, T]`
+
+**`impl[K: Hash + Eq, V] std.iter.Extend[(K, V)] for HashMap[K, V]`**
+
+- `fn extend_one(&mut self, item: (K, V))`
+
+**`impl['a, K: Hash + Eq + Copy + 'a, V: Copy + 'a] std.iter.Extend[(&'a K, &'a V)] for HashMap[K, V]`**
+
+- `fn extend_one(&mut self, item: (&'a K, &'a V))`
+
+**`impl[T: Hash + Eq] std.iter.Extend[T] for HashSet[T]`**
+
+- `fn extend_one(&mut self, item: T)`
+
+**`impl['a, T: Hash + Eq + Copy + 'a] std.iter.Extend[&'a T] for HashSet[T]`**
+
+- `fn extend_one(&mut self, item: &'a T)`
+
+**`impl[T] std.iter.Extend[T] for VecDeque[T]`**
+
+- `fn extend_one(&mut self, item: T)`
+
+**`impl['a, T: Copy + 'a] std.iter.Extend[&'a T] for VecDeque[T]`**
+
+- `fn extend_one(&mut self, item: &'a T)`
+
+**`impl[K: Ord, V] std.iter.Extend[(K, V)] for BTreeMap[K, V]`**
+
+- `fn extend_one(&mut self, item: (K, V))`
+
+**`impl['a, K: Ord + Copy + 'a, V: Copy + 'a] std.iter.Extend[(&'a K, &'a V)] for BTreeMap[K, V]`**
+
+- `fn extend_one(&mut self, item: (&'a K, &'a V))`
+
+**`impl[T: Ord] std.iter.Extend[T] for BTreeSet[T]`**
+
+- `fn extend_one(&mut self, item: T)`
+
+**`impl['a, T: Ord + Copy + 'a] std.iter.Extend[&'a T] for BTreeSet[T]`**
+
+- `fn extend_one(&mut self, item: &'a T)`
+
+**`impl[T: Ord] std.iter.Extend[T] for BinaryHeap[T]`**
+
+- `fn extend_one(&mut self, item: T)`
+
+**`impl['a, T: Ord + Copy + 'a] std.iter.Extend[&'a T] for BinaryHeap[T]`**
+
+- `fn extend_one(&mut self, item: &'a T)`
+
+**`impl[T] std.iter.Extend[T] for LinkedList[T]`**
+
+- `fn extend_one(&mut self, item: T)`
+
+**`impl['a, T: Copy + 'a] std.iter.Extend[&'a T] for LinkedList[T]`**
+
+- `fn extend_one(&mut self, item: &'a T)`
 
 ## `std.error`
 

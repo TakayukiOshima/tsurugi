@@ -199,9 +199,10 @@ impl[T] Vec[T] {
         self.len = at
         r
     }
-    /// 反復子の要素をすべて末尾に追加する（`items: IntoIterator[Item = T]`。`Vec`・範囲・反復子など）
-    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
-        for x in items { self.push(x) }
+    /// 反復子の要素をすべて末尾に追加する（`items: IntoIterator[Item = T]`。`Vec`・範囲・反復子など）。
+    /// `T: Copy` なら `&T` の反復子も渡せる（`v.extend(w.iter())`。§13.6）
+    pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where Vec[T]: std.iter.Extend[A] {
+        for x in items { std.iter.Extend.extend_one(self, x) }
     }
     /// 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素を取り除き、それを先頭から値で返す反復子にする。
     /// 反復子を最後まで使わなくても、手放した時点で範囲の要素はすべて取り除かれ（残りは drop する）、後ろの要素が前へ詰まる。
