@@ -1,0 +1,7 @@
+// expect: error E2065
+// §13.6 条項 1a：Copy でない要素の参照は extend できない（複製するには .cloned() を使う）
+fn main() {
+    let w = [String.from("a")].to_vec()
+    let mut v: Vec[String] = Vec.new()
+    v.extend(w.iter())
+}

@@ -293,10 +293,9 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
         }
     }
     /// 反復子の要素をすべて挿入する
-    pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I) {
-        for (k, v) in items {
-            let _ = self.insert(k, v)
-        }
+    /// 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`m.extend(other.iter())`。§13.6）
+    pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where HashMap[K, V]: std.iter.Extend[A] {
+        for x in items { std.iter.Extend.extend_one(self, x) }
     }
 }
 
@@ -845,10 +844,9 @@ impl[T: Hash + Eq] HashSet[T] {
     pub fn extract_if['a, F: FnMut(&T) -> bool](&'a mut self, f: F) -> SetExtractIf['a, T, F] {
         SetExtractIf { map: &mut self.map, i: 0, pred: f }
     }
-    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
-        for x in items {
-            let _ = self.insert(x)
-        }
+    /// 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`s.extend(v.iter())`。§13.6）
+    pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where HashSet[T]: std.iter.Extend[A] {
+        for x in items { std.iter.Extend.extend_one(self, x) }
     }
     /// Vec などの反復できる値から作る
     pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> HashSet[T] {
@@ -1393,10 +1391,9 @@ impl[T] VecDeque[T] {
         let (a, b) = self.as_mut_slices()
         DequeIterMut { first: a.iter_mut(), second: b.iter_mut() }
     }
-    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
-        for x in items {
-            self.push_back(x)
-        }
+    /// 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`s.extend(v.iter())`。§13.6）
+    pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where VecDeque[T]: std.iter.Extend[A] {
+        for x in items { std.iter.Extend.extend_one(self, x) }
     }
     pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> VecDeque[T] {
         let mut d = VecDeque.new()
@@ -2193,10 +2190,9 @@ impl[K: Ord, V] BTreeMap[K, V] {
             }
         }
     }
-    pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I) {
-        for (k, v) in items {
-            let _ = self.insert(k, v)
-        }
+    /// 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`m.extend(other.iter())`。§13.6）
+    pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where BTreeMap[K, V]: std.iter.Extend[A] {
+        for x in items { std.iter.Extend.extend_one(self, x) }
     }
     pub fn from_iter[I: std.iter.IntoIterator[Item = (K, V)]](items: I) -> BTreeMap[K, V] {
         let mut m = BTreeMap.new()
@@ -2873,10 +2869,9 @@ impl[T: Ord] BTreeSet[T] {
         }
         true
     }
-    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
-        for x in items {
-            let _ = self.insert(x)
-        }
+    /// 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`s.extend(v.iter())`。§13.6）
+    pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where BTreeSet[T]: std.iter.Extend[A] {
+        for x in items { std.iter.Extend.extend_one(self, x) }
     }
     pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BTreeSet[T] {
         let mut s = BTreeSet.new()
@@ -3129,10 +3124,9 @@ impl[T: Ord] BinaryHeap[T] {
     pub fn drain(&mut self) -> std.vec.IntoIter[T] {
         std.mem.replace(&mut self.data, Vec.new()).into_iter()
     }
-    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
-        for x in items {
-            self.push(x)
-        }
+    /// 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`s.extend(v.iter())`。§13.6）
+    pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where BinaryHeap[T]: std.iter.Extend[A] {
+        for x in items { std.iter.Extend.extend_one(self, x) }
     }
     pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BinaryHeap[T] {
         let mut h = BinaryHeap.new()
@@ -3472,8 +3466,9 @@ impl[T] LinkedList[T] {
             p = next
         }
     }
-    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
-        for x in items { self.push_back(x) }
+    /// 反復子の要素をすべて加える。要素が Copy なら参照の反復子も渡せる（`s.extend(v.iter())`。§13.6）
+    pub fn extend[A, I: std.iter.IntoIterator[Item = A]](&mut self, items: I) where LinkedList[T]: std.iter.Extend[A] {
+        for x in items { std.iter.Extend.extend_one(self, x) }
     }
 }
 
@@ -3667,4 +3662,55 @@ impl['a, T] std.iter.IntoIterator for &'a mut LinkedList[T] {
     type Item = &'a mut T
     type IntoIter = ListIterMut['a, T]
     fn into_iter(self) -> ListIterMut['a, T] { self.iter_mut() }
+}
+
+// ---------------- Extend（§13.6：値の要素と、Copy の要素への参照） ----------------
+
+impl[K: Hash + Eq, V] std.iter.Extend[(K, V)] for HashMap[K, V] {
+    fn extend_one(&mut self, item: (K, V)) { let _ = self.insert(item.0, item.1) }
+}
+impl['a, K: Hash + Eq + Copy + 'a, V: Copy + 'a] std.iter.Extend[(&'a K, &'a V)] for HashMap[K, V] {
+    fn extend_one(&mut self, item: (&'a K, &'a V)) { let _ = self.insert(*item.0, *item.1) }
+}
+
+impl[T: Hash + Eq] std.iter.Extend[T] for HashSet[T] {
+    fn extend_one(&mut self, item: T) { let _ = self.insert(item) }
+}
+impl['a, T: Hash + Eq + Copy + 'a] std.iter.Extend[&'a T] for HashSet[T] {
+    fn extend_one(&mut self, item: &'a T) { let _ = self.insert(*item) }
+}
+
+impl[T] std.iter.Extend[T] for VecDeque[T] {
+    fn extend_one(&mut self, item: T) { self.push_back(item) }
+}
+impl['a, T: Copy + 'a] std.iter.Extend[&'a T] for VecDeque[T] {
+    fn extend_one(&mut self, item: &'a T) { self.push_back(*item) }
+}
+
+impl[K: Ord, V] std.iter.Extend[(K, V)] for BTreeMap[K, V] {
+    fn extend_one(&mut self, item: (K, V)) { let _ = self.insert(item.0, item.1) }
+}
+impl['a, K: Ord + Copy + 'a, V: Copy + 'a] std.iter.Extend[(&'a K, &'a V)] for BTreeMap[K, V] {
+    fn extend_one(&mut self, item: (&'a K, &'a V)) { let _ = self.insert(*item.0, *item.1) }
+}
+
+impl[T: Ord] std.iter.Extend[T] for BTreeSet[T] {
+    fn extend_one(&mut self, item: T) { let _ = self.insert(item) }
+}
+impl['a, T: Ord + Copy + 'a] std.iter.Extend[&'a T] for BTreeSet[T] {
+    fn extend_one(&mut self, item: &'a T) { let _ = self.insert(*item) }
+}
+
+impl[T: Ord] std.iter.Extend[T] for BinaryHeap[T] {
+    fn extend_one(&mut self, item: T) { self.push(item) }
+}
+impl['a, T: Ord + Copy + 'a] std.iter.Extend[&'a T] for BinaryHeap[T] {
+    fn extend_one(&mut self, item: &'a T) { self.push(*item) }
+}
+
+impl[T] std.iter.Extend[T] for LinkedList[T] {
+    fn extend_one(&mut self, item: T) { self.push_back(item) }
+}
+impl['a, T: Copy + 'a] std.iter.Extend[&'a T] for LinkedList[T] {
+    fn extend_one(&mut self, item: &'a T) { self.push_back(*item) }
 }

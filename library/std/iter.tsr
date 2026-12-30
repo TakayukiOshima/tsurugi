@@ -1214,8 +1214,17 @@ impl[T] Extend[T] for Vec[T] {
     fn extend_one(&mut self, item: T) { self.push(item) }
 }
 
+/// `&T` の要素を複製して加える（T: Copy。§13.6）
+impl['a, T: 'a + std.marker.Copy] Extend[&'a T] for Vec[T] {
+    fn extend_one(&mut self, item: &'a T) { self.push(*item) }
+}
+
 impl Extend[char] for String {
     fn extend_one(&mut self, item: char) { self.push(item) }
+}
+
+impl['a] Extend[&'a char] for String {
+    fn extend_one(&mut self, item: &'a char) { self.push(*item) }
 }
 
 impl['a] Extend[&'a str] for String {
