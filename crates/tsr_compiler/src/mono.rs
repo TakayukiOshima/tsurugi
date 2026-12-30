@@ -17,6 +17,8 @@ pub enum InstKind {
     /// 呼出し元の位置を受け取る関数（@track_caller）を関数ポインタにしたときの入口：
     /// 同じ引数を受け取り、関数自身の定義の位置を渡して呼ぶ（substs は呼ぶ関数の型引数）
     LocShim(DefId),
+    /// クロージャの Clone.clone：捕捉した値をそれぞれ複製して、同じ型のクロージャを作る（ty はクロージャ型）
+    CloneShim(Ty),
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +72,14 @@ impl Tcx {
             }
         }
         if let Some(tr) = self.trait_of_method(d) {
+            // クロージャの clone は処理系が作る本体
+            if self.lang("Clone") == Some(tr) {
+                if let Some(GenericArg::Ty(t)) = substs.first() {
+                    if matches!(t.kind(), TyKind::Closure(..)) {
+                        return Instance { kind: InstKind::CloneShim(t.clone()), substs: empty_substs() };
+                    }
+                }
+            }
             let n_trait = self.generics_of(tr).count();
             let trait_substs: Substs = substs[..n_trait.min(substs.len())].to_vec().into();
             let trait_substs: Substs = trait_substs
@@ -113,6 +123,52 @@ impl Tcx {
             return Instance::item(d, substs);
         }
         Instance::item(d, substs)
+    }
+
+    /// CloneShim の本体：`fn clone(self: &C) -> C`。Copy の捕捉はそのまま複製し、それ以外は Clone.clone を呼ぶ
+    fn clone_shim_body(&self, t: &Ty) -> Body {
+        let span = tsr_diag::Span::DUMMY;
+        let decl = |ty: Ty| LocalDecl { ty, mutable: true, name: None, span, is_user: false };
+        let mut locals = vec![decl(t.clone()), decl(Ty::mk_ref(Region::Erased, Mutbl::Not, t.clone()))];
+        let clone_m = self.lang_item("Clone");
+        let clone_fn = self.traits[&clone_m].methods.iter().find(|(n, _)| n == "clone").unwrap().1;
+        // Clone.clone が呼出し元の位置を受け取るなら、shim も受け取って中の clone へ渡す
+        let loc_param = self.fn_sigs.get(&clone_fn).map_or(false, |s| s.loc_param);
+        let caller_loc = if loc_param {
+            locals.push(decl(Ty::str_ref()));
+            Some(2 as Local)
+        } else {
+            None
+        };
+        let mut blocks: Vec<BlockData> = vec![];
+        let mut stmts = vec![];
+        let mut ops = vec![];
+        for (i, ut) in t.closure_upvars().unwrap_or_default().into_iter().enumerate() {
+            let fp = Place::local(1).deref().field(i as u32, ut.clone());
+            if self.is_copy(&crate::typeck::traits::ParamEnv::default(), &ut) {
+                ops.push(Operand::Copy(fp));
+                continue;
+            }
+            let r = locals.len() as Local;
+            locals.push(decl(Ty::mk_ref(Region::Erased, Mutbl::Not, ut.clone())));
+            let v = locals.len() as Local;
+            locals.push(decl(ut.clone()));
+            stmts.push(Statement { kind: StmtKind::Assign(Place::local(r), Rvalue::Ref(BorrowKind::Shared, fp)), span });
+            let fs: Substs = vec![GenericArg::Ty(ut.clone())].into();
+            let func = Operand::Const(Constant { kind: ConstKind::FnDef(clone_fn, fs.clone()), ty: Ty::new(TyKind::FnDef(clone_fn, fs)) });
+            let next = (blocks.len() + 1) as BB;
+            blocks.push(BlockData {
+                stmts: std::mem::take(&mut stmts),
+                term: Some(Terminator { kind: TermKind::Call { func, args: vec![Operand::Move(Place::local(r))], dest: Place::local(v), target: Some(next) }, span }),
+                is_unsafe: false,
+            });
+            ops.push(Operand::Move(Place::local(v)));
+        }
+        stmts.push(Statement { kind: StmtKind::Assign(Place::local(0), Rvalue::Aggregate(AggKind::Tuple, ops)), span });
+        blocks.push(BlockData { stmts, term: Some(Terminator { kind: TermKind::Return, span }), is_unsafe: false });
+        let mut b = Body { owner: clone_fn, locals, blocks, arg_count: if loc_param { 2 } else { 1 }, span, kind: BodyKind::Fn, elaborated: true, caller_loc };
+        self.add_missing_locs(&mut b);
+        b
     }
 
     /// 関数項目を関数ポインタにするときの実体。呼出し元の位置を受け取る関数なら、位置を補う入口（LocShim）
@@ -187,6 +243,15 @@ impl Tcx {
                 return Some(b);
             }
             InstKind::LocShim(d) => return Some(Rc::new(self.loc_shim_body(*d, &inst.substs))),
+            InstKind::CloneShim(t) => {
+                if let Some(b) = self.mono_bodies.borrow().get(inst) {
+                    return Some(b.clone());
+                }
+                let raw = Rc::new(self.clone_shim_body(t));
+                let b = self.mono_body(&raw, &empty_substs());
+                self.mono_bodies.borrow_mut().insert(inst.clone(), b.clone());
+                return Some(b);
+            }
             _ => None,
         }?;
         if let Some(b) = self.mono_bodies.borrow().get(inst) {
@@ -484,6 +549,14 @@ impl Tcx {
                     h2 = h2.wrapping_mul(0x100000001b3);
                 }
                 format!("_Tfnshim$h{:x}", h2)
+            }
+            InstKind::CloneShim(t) => {
+                let mut h2 = h;
+                for b in format!("clone/{:?}", t).bytes() {
+                    h2 ^= b as u64;
+                    h2 = h2.wrapping_mul(0x100000001b3);
+                }
+                format!("_Tcloneshim$h{:x}", h2)
             }
             InstKind::LocShim(d) => {
                 let mut h2 = h ^ (d.0 as u64);

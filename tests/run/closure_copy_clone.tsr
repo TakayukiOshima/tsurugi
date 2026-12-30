@@ -1,0 +1,27 @@
+// §5.11.2 条項 7：クロージャは環境の値に応じて Copy・Clone を実装する
+fn apply[F: Fn(i32) -> i32](f: F) -> i32 { f(1) }
+fn twice[F: Fn() -> String + Clone](f: F) -> (String, String) { let g = f.clone(); (f(), g()) }
+fn main() {
+    let f = |x: i32| x + 1
+    println("{} {}", apply(f), apply(f))
+    let k = 3
+    let m = move |x: i32| x * k
+    let a: Vec[i32] = [1, 2].iter().map(|x| m(*x)).collect()
+    println("{:?} {}", a, m(5))
+    let s = String.from("hi")
+    let c = move || s.clone() + "!"
+    let (p, q) = twice(c)
+    println("{} {}", p, q)
+    let it = [1, 2, 3].to_vec()
+    let ev = it.iter().filter(|x| **x % 2 == 1)
+    let j = ev.clone()
+    println("{} {:?}", ev.count(), j.collect[Vec[_]]())
+    let r = &it
+    let byref = || r.len()
+    let g2 = byref
+    println("{} {}", byref(), g2())
+    let mut n = 0
+    let mut inc = || n += 1
+    inc()
+    println("{}", n)
+}

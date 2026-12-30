@@ -672,6 +672,7 @@ impl[A: Iterator, B: Iterator] Iterator for Zip[A, B] {
     }
 }
 
+@derive(Clone)
 pub struct Map[I, F] {
     it: I
     f: F
@@ -687,6 +688,7 @@ impl[I: Iterator, B, F: FnMut(I.Item) -> B] Iterator for Map[I, F] {
     }
 }
 
+@derive(Clone)
 pub struct Filter[I, P] {
     it: I
     p: P
@@ -904,6 +906,7 @@ impl[A, E, T: Product[A]] Product[Result[A, E]] for Result[T, E] {
     }
 }
 
+@derive(Clone)
 /// `Iterator.filter_map` の反復子
 pub struct FilterMap[I, F] {
     it: I
@@ -1066,6 +1069,7 @@ impl[I: DoubleEndedIterator[Item = U], U: IntoIterator] DoubleEndedIterator for 
     }
 }
 
+@derive(Clone)
 /// `Iterator.take_while` の反復子。一度 false になったら、それ以降は元の反復子を進めない
 pub struct TakeWhile[I, P] {
     it: I
@@ -1091,6 +1095,7 @@ impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for TakeWhile[I, P] {
     }
 }
 
+@derive(Clone)
 /// `Iterator.skip_while` の反復子
 pub struct SkipWhile[I, P] {
     it: I
@@ -1221,6 +1226,7 @@ impl Extend[String] for String {
     fn extend_one(&mut self, item: String) { self.push_str(item.as_str()) }
 }
 
+@derive(Clone)
 /// `scan` の反復子
 pub struct Scan[I, St, F] {
     it: I
@@ -1238,6 +1244,7 @@ impl[I: Iterator, St, B, F: FnMut(&mut St, I.Item) -> Option[B]] Iterator for Sc
     }
 }
 
+@derive(Clone)
 /// `inspect` の反復子
 pub struct Inspect[I, F] {
     it: I
@@ -1268,6 +1275,7 @@ impl[I: DoubleEndedIterator, F: FnMut(&I.Item)] DoubleEndedIterator for Inspect[
     }
 }
 
+@derive(Clone)
 /// `map_while` の反復子
 pub struct MapWhile[I, F] {
     it: I
@@ -1525,6 +1533,7 @@ impl[A: DoubleEndedIterator + ExactSizeIterator, B: DoubleEndedIterator + ExactS
 /// 何も返さない反復子
 pub fn empty[T]() -> Empty[T] { Empty { none: None } }
 
+@derive(Clone)
 pub struct Empty[T] {
     none: Option[T]
 }
@@ -1543,6 +1552,7 @@ impl[T] ExactSizeIterator for Empty[T] {
 /// x を 1 回だけ返す反復子
 pub fn once[T](x: T) -> Once[T] { Once { v: Some(x) } }
 
+@derive(Clone)
 pub struct Once[T] {
     v: Option[T]
 }
@@ -1561,6 +1571,7 @@ impl[T] ExactSizeIterator for Once[T] {
 /// f() の値を 1 回だけ返す反復子（f は最初に next を呼んだときに呼ぶ）
 pub fn once_with[T, F: FnOnce() -> T](f: F) -> OnceWith[F] { OnceWith { f: Some(f) } }
 
+@derive(Clone)
 pub struct OnceWith[F] {
     f: Option[F]
 }
@@ -1578,6 +1589,7 @@ impl[T, F: FnOnce() -> T] Iterator for OnceWith[F] {
 /// x の複製を限りなく返す反復子（`take(n)` などで止める）
 pub fn repeat[T: Clone](x: T) -> Repeat[T] { Repeat { x: x } }
 
+@derive(Clone)
 pub struct Repeat[T] {
     x: T
 }
@@ -1593,6 +1605,7 @@ impl[T: Clone] DoubleEndedIterator for Repeat[T] {
 /// x を n 回返す反復子。最後の 1 回は複製せずに x そのものを返す
 pub fn repeat_n[T: Clone](x: T, n: usize) -> RepeatN[T] { RepeatN { x: if n == 0 { None } else { Some(x) }, n: n } }
 
+@derive(Clone)
 pub struct RepeatN[T] {
     x: Option[T]
     n: usize
@@ -1623,6 +1636,7 @@ impl[T: Clone] ExactSizeIterator for RepeatN[T] {
 /// f() の値を限りなく返す反復子
 pub fn repeat_with[T, F: FnMut() -> T](f: F) -> RepeatWith[F] { RepeatWith { f: f } }
 
+@derive(Clone)
 pub struct RepeatWith[F] {
     f: F
 }
@@ -1635,6 +1649,7 @@ impl[T, F: FnMut() -> T] Iterator for RepeatWith[F] {
 /// f() が返す値を、f() が None を返すまで返す反復子（状態はクロージャが捕捉した変数に持つ）
 pub fn from_fn[T, F: FnMut() -> Option[T]](f: F) -> FromFn[F] { FromFn { f: f } }
 
+@derive(Clone)
 pub struct FromFn[F] {
     f: F
 }
@@ -1646,6 +1661,7 @@ impl[T, F: FnMut() -> Option[T]] Iterator for FromFn[F] {
 /// first から始めて、直前の値 x に対する f(&x) を次の値として返す反復子。値が None になったら終わる
 pub fn successors[T, F: FnMut(&T) -> Option[T]](first: Option[T], f: F) -> Successors[T, F] { Successors { next: first, f: f } }
 
+@derive(Clone)
 pub struct Successors[T, F] {
     next: Option[T]
     f: F
