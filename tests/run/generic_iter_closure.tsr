@@ -1,0 +1,38 @@
+// §8.4：Item を指定しない Iterator・IntoIterator の境界を持つジェネリックな関数で、
+// 要素の型（関連型 I.Item）をクロージャの引数として受け取る
+use std.fmt.Display
+use std.fmt.Debug
+
+fn strs[I: IntoIterator](it: I) -> Vec[String] where I.Item: Display {
+    it.into_iter().map(|x| x.to_string()).collect()
+}
+fn join[I: IntoIterator](it: I, sep: &str) -> String where I.Item: Display {
+    let mut out = String.new()
+    it.into_iter().enumerate().for_each(|(i, x)| {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(&x.to_string())
+    })
+    out
+}
+fn count_if[J: Iterator, P: FnMut(&J.Item) -> bool](j: J, p: P) -> usize { j.filter(p).count() }
+fn ident[J: Iterator](j: J) -> Vec[J.Item] { j.map(|x| x).collect() }
+fn pairs[I: IntoIterator](it: I) -> Vec[(usize, I.Item)] { it.into_iter().enumerate().map(|(i, x)| (i, x)).collect() }
+fn largest[I: IntoIterator](it: I) -> Option[I.Item] where I.Item: Ord + Copy {
+    it.into_iter().fold(None, |m, x| match m { None => Some(x), Some(y) => Some(if x > y { x } else { y }) })
+}
+fn debug_all[I: IntoIterator](it: I) -> Vec[String] where I.Item: Debug {
+    it.into_iter().filter(|_| true).map(|x| format("{:?}", x)).collect()
+}
+
+fn main() {
+    let v = vec3(3, 1, 2)
+    println("{:?}", strs(v.clone()))
+    println("{:?}", strs(&v))
+    println("{}", join(["a", "b", "c"], ", "))
+    println("{}", count_if(v.iter(), |x| **x > 1))
+    println("{:?}", ident("xyz".chars()))
+    println("{:?}", pairs(vec3(7, 8, 9)))
+    println("{:?} {:?}", largest(v.clone()), largest(Vec[i32].new()))
+    println("{:?}", debug_all([Some(1), None]))
+}
+fn vec3(a: i32, b: i32, c: i32) -> Vec[i32] { let mut v = Vec.new(); v.push(a); v.push(b); v.push(c); v }

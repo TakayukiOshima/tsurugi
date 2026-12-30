@@ -123,6 +123,7 @@
 | §8.1.1 | where 節 | run/where_bounds、conformance/generics/where_clause_forms、where_bound_missing、where_impl_unsatisfied |
 | §8.1.2 | 関連型を束縛する境界 | run/where_bounds、conformance/generics/assoc_binding_mismatch、assoc_binding_in_body、assoc_binding_outside_bound、assoc_binding_unknown、assoc_binding_duplicate、ui/assoc_binding_mismatch |
 | §8.4 | 関連型の境界（射影を反復子として使う、Copy・Debug の境界、実装が満たさないときの誤り） | conformance/generics/assoc_bound_ok, conformance/generics/assoc_bound_copy, conformance/generics/assoc_bound_unmet, conformance/generics/assoc_bound_proj |
+| §8.4 条項 5 | 正規化できない射影（`J.Item`・`C.IntoIter.Item`）を引数・戻り値に持つクロージャ（map・for_each・filter・fold・enumerate、`where C.Item: Display`・`Debug`・`Ord`、Vec・&Vec・配列・Chars、3 バックエンド）、クロージャの引数の型の不一致（E2020）、境界のないメソッド（E2036） | run/generic_iter_closure、types/generic_iter_closure_mismatch |
 | §4.2、§13.2.1、§13.5、§13.7 | 標準ライブラリの追加（as_deref、size_hint・rposition、整数の from_str_radix・ビット操作・バイト列・ユークリッド除算・対数・平方根、split_inclusive・get） | run/std_additions |
 | §4.2 | 符号付き整数の `signum`（6 つの型、MIN・MAX・0、`map` の中、3 バックエンド）、符号なし整数にはない（E2036） | run/int_signum、types/unsigned_no_signum |
 | §8.4.1 | トレイトの関連定数（既定値、実装の値、型引数・Self からの参照、ジェネリックな実装） | run/trait_assoc_const, conformance/generics/trait_const_ok |

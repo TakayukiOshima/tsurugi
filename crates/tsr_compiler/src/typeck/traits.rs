@@ -421,12 +421,15 @@ impl Tcx {
                     Some(GenericArg::Ty(t)) => self.normalize(&mut probe, env, t),
                     _ => return SelectResult::NoImpl,
                 };
-                // 推論変数を含むため正規化できない関連型が残っていれば、後でもう一度試す
+                // 推論変数を含むため正規化できない関連型が残っていれば、後でもう一度試す。
+                // 推論変数を含まない関連型（`J.Item`・`I.IntoIter.Item`）はそれ以上正規化できない型としてそのまま照合する
                 let mut unresolved = false;
                 for t in [&want_args, &want_ret] {
                     probe.resolve(t).walk(&mut |x| {
-                        if matches!(x.kind(), TyKind::Projection(..)) {
-                            unresolved = true;
+                        if let TyKind::Projection(_, ps, _) = x.kind() {
+                            if ps.iter().any(|a| matches!(a, GenericArg::Ty(pt) if pt.has_infer())) {
+                                unresolved = true;
+                            }
                         }
                     });
                 }
@@ -635,11 +638,12 @@ impl Tcx {
             TyKind::Closure(d, e, s) => {
                 let sig = self.closure_sigs.borrow().get(&(*d, *e)).cloned()?;
                 if inf.reveal {
-                    let inputs = sig.inputs.iter().map(|x| self.reveal_opaques(&erase_regions(&subst(x, s)))).collect();
-                    return Some((inputs, self.reveal_opaques(&erase_regions(&subst(&sig.output, s))), sig.kind));
+                    let inputs = sig.inputs.iter().map(|x| self.normalize(inf, env, &self.reveal_opaques(&erase_regions(&subst(x, s))))).collect();
+                    return Some((inputs, self.normalize(inf, env, &self.reveal_opaques(&erase_regions(&subst(&sig.output, s)))), sig.kind));
                 }
-                let inputs = sig.inputs.iter().map(|x| erase_regions(&subst(x, s))).collect();
-                Some((inputs, erase_regions(&subst(&sig.output, s)), sig.kind))
+                // 定義元の型引数を置き換えると関連型（`J.Item`）が正規化できるようになることがある
+                let inputs = sig.inputs.iter().map(|x| self.normalize(inf, env, &erase_regions(&subst(x, s)))).collect();
+                Some((inputs, self.normalize(inf, env, &erase_regions(&subst(&sig.output, s))), sig.kind))
             }
             TyKind::FnPtr(sig) => Some((sig.inputs.clone(), sig.output.clone(), ClosureKind::Fn)),
             TyKind::FnDef(d, s) if matches!(self.def(*d).kind, DefKind::Fn | DefKind::AssocFn) => {

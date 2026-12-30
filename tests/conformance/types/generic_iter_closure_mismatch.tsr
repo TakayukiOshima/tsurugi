@@ -1,0 +1,4 @@
+// expect: error E2020
+// §8.4 条項 5：クロージャの引数の型 i32 は要素の型 J.Item と一致しない
+fn g[J: Iterator](j: J) -> usize { j.map(|x: i32| x).count() }
+fn main() {}
