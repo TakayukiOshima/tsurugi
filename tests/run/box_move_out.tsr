@@ -22,7 +22,7 @@ fn main() {
     println("{} {}", s, take(Box.new(String.from("y"))))
     let bs = Box.new(S { a: String.from("p"), b: String.from("q"), n: 1 })
     println("{}", bs.eat())
-    // フィールドをムーブすると、残りのフィールドは取り出した時点の文の終わりで解放される
+    // フィールドを個別にムーブすると、残りのフィールドはスコープの終わりに解放される（§7.2a 条項 5）
     let bd = Box.new((D { name: String.from("first") }, D { name: String.from("second") }))
     let f = bd.0
     println("got {}", f.name)

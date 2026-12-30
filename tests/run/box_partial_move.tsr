@@ -1,0 +1,38 @@
+// §7.2a 条項 4：Box の中身のフィールドを個別にムーブする
+struct D(&'static str)
+impl Drop for D { fn drop(&mut self) { println("drop {}", self.0) } }
+struct N { v: i32, name: D, next: Option[Box[N]] }
+
+struct L { head: Option[Box[N]] }
+impl L {
+    fn push(&mut self, v: i32, name: &'static str) { let old = self.head.take(); self.head = Some(Box.new(N { v, name: D(name), next: old })) }
+    fn pop(&mut self) -> Option[i32] { self.head.take().map(|n| { self.head = n.next; n.v }) }
+}
+
+fn split(n: Box[N]) -> (i32, Option[Box[N]]) {
+    let nx = n.next
+    (n.v, nx)
+}
+
+fn take_name(b: Box[N]) -> D {
+    let mut m = b
+    m.v += 1
+    println("v = {}", m.v)
+    m.name
+}
+
+fn main() {
+    let mut l = L { head: None }
+    l.push(1, "a")
+    l.push(2, "b")
+    println("{:?}", l.pop())
+    let (v, rest) = split(Box.new(N { v: 7, name: D("c"), next: None }))
+    println("{} {}", v, rest.is_none())
+    let d = take_name(Box.new(N { v: 1, name: D("e"), next: None }))
+    println("got {}", d.0)
+    let p = Box.new(N { v: 3, name: D("f"), next: Some(Box.new(N { v: 4, name: D("g"), next: None })) })
+    let N { v, next, .. } = *p
+    println("{} {}", v, next.map(|b| b.v).unwrap_or(0))
+    println("{:?}", l.pop())
+    println("end")
+}

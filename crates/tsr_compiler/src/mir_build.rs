@@ -48,6 +48,9 @@ pub struct Builder<'a> {
     ret_ty: Ty,
     arg_count: usize,
     caller_loc: Option<Local>,
+    /// 中身を取り出して持つ Box の変数（変数 → 中身の型）。Box として丸ごと使われず、中身のフィールドを
+    /// 個別にムーブしうる変数は、束縛するときに中身を取り出して普通の局所変数にする（§7.2a 条項 4）
+    unboxed: HashMap<LocalId, Ty>,
 }
 
 impl Tcx {
@@ -259,7 +262,9 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
         ret_ty: ret_ty.clone(),
         arg_count: inputs.len(),
         caller_loc: None,
+        unboxed: HashMap::new(),
     };
+    b.unboxed = b.find_unboxed();
     let span = hir.expr(root).span;
     b.new_local(ret_ty.clone(), true, None, span, false);
     for t in &inputs {
@@ -300,6 +305,11 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
     for (i, p) in params.iter().enumerate() {
         let arg = (i + first_arg) as Local;
         match &hir.pat(*p).kind {
+            PatKind::Binding { local, sub: None } if b.unboxed.contains_key(local) => {
+                // 中身を取り出して持つ Box の引数
+                b.schedule_drop(arg);
+                b.bind_pat(*p, Place::local(arg));
+            }
             PatKind::Binding { local, sub: None } if tr.binding_modes.get(p) != Some(&BindingMode::ByRef(Mutbl::Not)) && tr.binding_modes.get(p) != Some(&BindingMode::ByRef(Mutbl::Mut)) => {
                 let ld = &hir.locals[*local as usize];
                 b.locals[arg as usize].mutable = ld.mutable;
@@ -388,7 +398,129 @@ impl<'a> Builder<'a> {
         self.hir.expr(e).span
     }
     fn ety(&self, e: ExprId) -> Ty {
+        if let Some(t) = self.unboxed_local(e) {
+            return t;
+        }
         self.tr.expr_ty(e).clone()
+    }
+    /// 中身を取り出して持つ Box の変数の式なら、中身の型
+    fn unboxed_local(&self, e: ExprId) -> Option<Ty> {
+        match &self.hir.expr(e).kind {
+            ExprKind::Local(l) if !self.unboxed.is_empty() => self.unboxed.get(l).cloned(),
+            _ => None,
+        }
+    }
+    /// 式の調整。中身を取り出して持つ Box の変数では、最初の Box の参照外しを除く
+    fn adjustments_of(&self, e: ExprId) -> Vec<Adjust> {
+        let a = self.tr.adjustments.get(&e).cloned().unwrap_or_default();
+        if self.unboxed_local(e).is_some() && !a.is_empty() {
+            return a[1..].to_vec();
+        }
+        a
+    }
+    /// `*b`（b は中身を取り出して持つ Box の変数）か
+    fn is_unboxed_deref(&self, e: ExprId) -> bool {
+        matches!(&self.hir.expr(e).kind, ExprKind::Unary(AUnOp::Deref, x) if self.unboxed_local(*x).is_some())
+    }
+
+    /// 中身を取り出して持つ Box の変数を探す（§7.2a 条項 4）。対象は値で束縛した `Box[T]`（T は大きさが決まる）の
+    /// 変数のうち、使う場所がすべて中身へのアクセス（`b.f`・`b.m()`・`*b`）で、クロージャに捕捉されず、
+    /// ガードのある腕で束縛されず、中身の Copy でないフィールドを使うもの
+    fn find_unboxed(&self) -> HashMap<LocalId, Ty> {
+        let mut out = HashMap::new();
+        let Some(boxd) = self.tcx.lang("Box") else { return out };
+        let hir = self.hir;
+        let n = hir.locals.len();
+        let mut cand: Vec<Option<Ty>> = (0..n)
+            .map(|l| match self.tr.local_tys.get(l).map(|t| t.kind()) {
+                Some(TyKind::Adt(d, s)) if *d == boxd => match s.first() {
+                    Some(GenericArg::Ty(t)) if !matches!(t.kind(), TyKind::Dyn(..) | TyKind::Str | TyKind::Slice(_)) && !t.has_params() => Some(t.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        if cand.iter().all(|c| c.is_none()) {
+            return out;
+        }
+        let mut used_field = vec![false; n];
+        let box_adj = |e: ExprId| -> bool {
+            matches!(self.tr.adjustments.get(&e).and_then(|a| a.first()), Some(Adjust::Deref(Some((_, s, _)))) if self.is_box_deref(s))
+        };
+        // `*b` の b
+        let mut deref_ok: std::collections::HashSet<ExprId> = Default::default();
+        for (i, x) in hir.exprs.iter().enumerate() {
+            if let ExprKind::Unary(AUnOp::Deref, y) = &x.kind {
+                if self.tr.deref_overloads.get(&(i as ExprId)).is_some_and(|(_, s)| self.is_box_deref(s)) && self.tr.adjustments.get(y).map_or(true, |a| a.is_empty()) {
+                    deref_ok.insert(*y);
+                }
+            }
+        }
+        let root_local = |mut e: ExprId| -> Option<LocalId> {
+            loop {
+                match &hir.expr(e).kind {
+                    ExprKind::Field(b, _) | ExprKind::TupleField(b, _) => e = *b,
+                    ExprKind::Unary(AUnOp::Deref, b) if deref_ok.contains(b) => e = *b,
+                    ExprKind::Local(l) => return Some(*l),
+                    _ => return None,
+                }
+            }
+        };
+        for (i, x) in hir.exprs.iter().enumerate() {
+            let e = i as ExprId;
+            match &x.kind {
+                ExprKind::Local(l) => {
+                    let l = *l as usize;
+                    if l < n && cand[l].is_some() && !box_adj(e) && !deref_ok.contains(&e) {
+                        cand[l] = None;
+                    }
+                }
+                ExprKind::Field(..) | ExprKind::TupleField(..) => {
+                    if let Some(l) = root_local(e) {
+                        if (l as usize) < n && !self.is_copy(&self.tr.expr_ty(e).clone()) {
+                            used_field[l as usize] = true;
+                        }
+                    }
+                }
+                ExprKind::Closure { .. } => {
+                    if let Some(ci) = self.tr.closures.get(&e) {
+                        for c in &ci.captures {
+                            if (c.local as usize) < n {
+                                cand[c.local as usize] = None;
+                            }
+                        }
+                    }
+                }
+                ExprKind::Match(_, arms) => {
+                    for a in arms {
+                        if a.guard.is_some() {
+                            let mut v = vec![];
+                            pat_locals(hir, a.pat, &mut v);
+                            for l in v {
+                                cand[l as usize] = None;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 参照で束縛するパターンの変数は Box の型ではないので候補にならない。値で束縛する変数だけ残す
+        for (pi, pt) in hir.pats.iter().enumerate() {
+            if let PatKind::Binding { local, .. } = &pt.kind {
+                if matches!(self.tr.binding_modes.get(&(pi as PatId)), Some(BindingMode::ByRef(_))) {
+                    cand[*local as usize] = None;
+                }
+            }
+        }
+        for (l, c) in cand.into_iter().enumerate() {
+            if let Some(t) = c {
+                if used_field[l] {
+                    out.insert(l as LocalId, t);
+                }
+            }
+        }
+        out
     }
     fn is_copy(&self, t: &Ty) -> bool {
         self.tcx.is_copy(&self.env, t)
@@ -472,7 +604,7 @@ impl<'a> Builder<'a> {
             return *x;
         }
         let ld = &self.hir.locals[l as usize];
-        let ty = self.tr.local_tys[l as usize].clone();
+        let ty = self.unboxed.get(&l).cloned().unwrap_or_else(|| self.tr.local_tys[l as usize].clone());
         let m = self.new_local(ty, ld.mutable, Some(ld.name.clone()), ld.span, true);
         self.var_map.insert(l, m);
         m
@@ -541,7 +673,7 @@ impl<'a> Builder<'a> {
     fn expr_into(&mut self, dest: Place, e: ExprId) {
         let span = self.span(e);
         // 制御フローを持つ式は直接書き込む
-        if self.tr.adjustments.get(&e).map(|a| a.iter().all(|x| matches!(x, Adjust::NeverToAny))).unwrap_or(true) {
+        if self.adjustments_of(e).iter().all(|x| matches!(x, Adjust::NeverToAny)) {
             if self.lower_control(dest.clone(), e) {
                 return;
             }
@@ -573,7 +705,10 @@ impl<'a> Builder<'a> {
     /// `*b`（b: Box[T]）、Box を自動で参照外しするフィールド・メソッドの受け手（`b.f`・`b.m()` で self を値で取る）、
     /// およびそれらのフィールド
     fn box_move_path(&self, e: ExprId) -> bool {
-        let adj = self.tr.adjustments.get(&e).cloned().unwrap_or_default();
+        if self.is_unboxed_deref(e) {
+            return false;
+        }
+        let adj = self.adjustments_of(e);
         if !adj.is_empty() {
             return adj.iter().all(|a| matches!(a, Adjust::Deref(Some((_, s, _))) if self.is_box_deref(s)));
         }
@@ -601,7 +736,7 @@ impl<'a> Builder<'a> {
     /// box_move_path の式を、Box ごとムーブして中身を取り出した場所として作る（§7.2a）
     fn box_move_place(&mut self, e: ExprId) -> Place {
         let span = self.span(e);
-        let adj = self.tr.adjustments.get(&e).cloned().unwrap_or_default();
+        let adj = self.adjustments_of(e);
         if !adj.is_empty() {
             let ty0 = self.ety(e);
             let mut place = if self.box_move_path_unadjusted(e) {
@@ -620,6 +755,9 @@ impl<'a> Builder<'a> {
         self.box_move_place_unadjusted(e)
     }
     fn box_move_path_unadjusted(&self, e: ExprId) -> bool {
+        if self.is_unboxed_deref(e) {
+            return false;
+        }
         match &self.hir.expr(e).kind {
             ExprKind::Unary(AUnOp::Deref, _) => self.tr.deref_overloads.get(&e).is_some_and(|(_, s)| self.is_box_deref(s)),
             ExprKind::Field(b, _) | ExprKind::TupleField(b, _) => self.box_move_path(*b),
@@ -653,7 +791,7 @@ impl<'a> Builder<'a> {
     }
 
     fn lower_adjusted(&mut self, e: ExprId, mutable: bool) -> Val {
-        let adj = self.tr.adjustments.get(&e).cloned().unwrap_or_default();
+        let adj = self.adjustments_of(e);
         let span = self.span(e);
         let base_mut = mutable || adj.iter().any(|a| matches!(a, Adjust::Borrow(Mutbl::Mut)));
         let mut v = self.lower_unadjusted(e, base_mut);
@@ -801,6 +939,11 @@ impl<'a> Builder<'a> {
                 Val::Place(bp.field(idx as u32, ty))
             }
             ExprKind::Index(base, idx) => self.lower_index(e, *base, *idx, mutable),
+            ExprKind::Unary(AUnOp::Deref, x) if self.is_unboxed_deref(e) => {
+                // 中身を取り出して持つ Box の変数の `*b` は、その変数自身
+                let ExprKind::Local(l) = self.hir.expr(*x).kind else { unreachable!() };
+                Val::Place(self.var_place(l))
+            }
             ExprKind::Unary(AUnOp::Deref, x) => {
                 if let Some((m, substs)) = self.tr.deref_overloads.get(&e).cloned() {
                     if mutable {
@@ -1494,6 +1637,20 @@ impl<'a> Builder<'a> {
                     self.extend_temps(*i);
                 }
                 match (simple, init) {
+                    (Some(l), Some(i)) if self.unboxed.contains_key(&l) => {
+                        // 中身を取り出して持つ Box の変数：Box を作ってから中身を取り出す（§7.2a 条項 4）
+                        let inner = self.unboxed[&l].clone();
+                        let m = self.local_of(l);
+                        self.push(StmtKind::StorageLive(m), *span);
+                        self.push_scope();
+                        let bt = self.tr.local_tys[l as usize].clone();
+                        let t = self.temp(bt, *span);
+                        self.expr_into(Place::local(t), *i);
+                        let f = self.fn_const(self.lang_fn("box_into_inner"), vec![GenericArg::Ty(inner)].into());
+                        self.call(f, vec![Operand::Move(Place::local(t))], Place::local(m), false, *span);
+                        self.pop_scope(*span);
+                        self.schedule_drop(m);
+                    }
                     (Some(l), Some(i)) => {
                         let m = self.local_of(l);
                         self.push(StmtKind::StorageLive(m), *span);
@@ -1549,7 +1706,7 @@ impl<'a> Builder<'a> {
 
     /// 調整のない、局所変数から始まるフィールド・参照外しの連なり（`r`・`r.a.b`・`t.0`・`*p`・`(*p).f`）か
     fn is_plain_place_expr(&self, e: ExprId) -> bool {
-        if self.tr.adjustments.get(&e).map(|a| !a.is_empty()).unwrap_or(false) {
+        if !self.adjustments_of(e).is_empty() {
             return false;
         }
         match &self.hir.expr(e).kind {
@@ -1576,7 +1733,7 @@ impl<'a> Builder<'a> {
                     ExprKind::Path { res: Res::Def(d), .. } => self.tcx.def(*d).kind == DefKind::Static,
                     _ => false,
                 };
-                let adjusted = self.tr.adjustments.get(&x).map(|a| !a.is_empty()).unwrap_or(false);
+                let adjusted = !self.adjustments_of(x).is_empty();
                 if is_place || adjusted {
                     return;
                 }
@@ -1731,6 +1888,13 @@ impl<'a> Builder<'a> {
                 }
                 let m = self.local_of(*local);
                 self.push(StmtKind::StorageLive(m), span);
+                if let Some(inner) = self.unboxed.get(local).cloned() {
+                    // Box の中身を取り出して束縛する
+                    let f = self.fn_const(self.lang_fn("box_into_inner"), vec![GenericArg::Ty(inner)].into());
+                    self.call(f, vec![Operand::Move(place.clone())], Place::local(m), false, span);
+                    self.schedule_drop(m);
+                    return;
+                }
                 let mode = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
                 let rv = match mode {
                     BindingMode::ByValue => Rvalue::Use(if self.is_copy(&ty) { Operand::Copy(place.clone()) } else { Operand::Move(place.clone()) }),
@@ -2723,4 +2887,36 @@ pub fn closure_fn_substs(tcx: &Tcx, owner: DefId, upvars: Vec<Ty>) -> Substs {
     let mut v: Vec<GenericArg> = erase_regions_substs(&tcx.identity_substs(owner)).iter().cloned().collect();
     v.push(GenericArg::Ty(Ty::new(TyKind::Tuple(upvars))));
     v.into()
+}
+
+/// パターンが束縛する局所変数
+fn pat_locals(hir: &hir::Body, p: PatId, out: &mut Vec<LocalId>) {
+    match &hir.pat(p).kind {
+        PatKind::Binding { local, sub } => {
+            out.push(*local);
+            if let Some(s) = sub {
+                pat_locals(hir, *s, out);
+            }
+        }
+        PatKind::Tuple(ps, _) | PatKind::TupleStruct { elems: ps, .. } | PatKind::Or(ps) => {
+            for x in ps {
+                pat_locals(hir, *x, out);
+            }
+        }
+        PatKind::Struct { fields, .. } => {
+            for (_, x) in fields {
+                pat_locals(hir, *x, out);
+            }
+        }
+        PatKind::Ref(_, x) => pat_locals(hir, *x, out),
+        PatKind::Slice { prefix, rest, suffix } => {
+            for x in prefix.iter().chain(suffix.iter()) {
+                pat_locals(hir, *x, out);
+            }
+            if let Some(Some(r)) = rest {
+                pat_locals(hir, *r, out);
+            }
+        }
+        _ => {}
+    }
 }

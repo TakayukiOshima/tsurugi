@@ -1,0 +1,8 @@
+// expect: error E3001
+// §7.2a 条項 5：ムーブしたフィールドは使えない（残りのフィールドは使える）
+struct N { s: String, t: String }
+fn main() {
+    let n = Box.new(N { s: String.from("a"), t: String.from("b") })
+    let a = n.s
+    println("{} {} {}", a, n.t, n.s.len())
+}

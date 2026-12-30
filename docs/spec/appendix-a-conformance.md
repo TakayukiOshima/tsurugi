@@ -108,6 +108,7 @@
 | §7.2 | ムーブ・コピー | conformance/ownership/clone_fixes_move、copy_types、ui/use_after_move、borrowck-reject/use_after_move、move_in_loop、partial_move、move_out_of_ref、move_while_borrowed |
 | §7.3 | drop の順序・drop フラグ・部分ムーブ後の drop・一時値の延長 | run/ownership_drop、closures_drop、temp_lifetime、conformance/ownership/partial_move_then_borrow、ui/temporary_dropped、borrowck-reject/temporary_dropped |
 | §7.2a | Box の中身のムーブ（`*b`・引数・戻り値・値で取るメソッドの受け手・フィールド・`**b`・match・if let・let の分解、借りるだけなら Box は残る、Copy の中身、クロージャの捕捉、残りのフィールドの drop、3 バックエンド）、ムーブ後の使用は E3001、借用中は E3006、`&Box` からは E3013 | run/box_move_out、ownership/box_move_out_ok、ownership/box_move_out_twice、ownership/box_move_out_through_ref |
+| §7.2a 条項 5 | Box の変数の中身のフィールドの個別のムーブ（連結リストの pop、引数・let・クロージャの引数、残りのフィールドの読み書きと drop の順序、`*b = v` で入れ直す、条件付きのムーブ、3 バックエンド・valgrind）、同じフィールドを2度ムーブ・ムーブしたフィールドを使う・丸ごと使う（E3001） | run/box_partial_move、ownership/box_partial_move_twice、ownership/box_partial_move_then_whole、ownership/box_move_out_twice |
 | §7.4 | 借用規則 | ui/borrow_conflict、borrowck-reject/mut_while_shared、two_mut_borrows、use_while_mut_borrowed、assign_while_borrowed、assign_through_shared、mut_borrow_of_immutable |
 | §7.4 条項 2 | drop の必要な値（String・フィールド）への借用中の代入は E3018 だけ（古い値の drop の E3003 を重ねない） | ui/assign_while_borrowed_drop |
 | §7.5 | NLL・二段階借用・反復子の無効化 | conformance/ownership/nll_ok、two_phase、borrowck-reject/iterator_invalidation、for_shared_ref_invalidation、for_mut_ref_invalidation、into_iter_held_across_push、iter_mut_aliasing |

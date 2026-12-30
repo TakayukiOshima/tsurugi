@@ -1,0 +1,10 @@
+// expect: error E3001
+// §7.2a 条項 5a：Box を丸ごと渡す変数では、フィールドをムーブすると Box 全体がムーブされる
+struct N { s: String, t: String }
+fn f(_n: Box[N]) {}
+fn main() {
+    let n = Box.new(N { s: String.from("a"), t: String.from("b") })
+    let a = n.s
+    f(n)
+    println("{}", a)
+}
