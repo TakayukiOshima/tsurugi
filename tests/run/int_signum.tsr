@@ -1,0 +1,9 @@
+// §4.2：符号付き整数の signum は -1・0・1 を返す
+fn main() {
+    println("{} {} {}", (-7).signum(), 0.signum(), 42.signum())
+    println("{} {} {}", i8.MIN.signum(), i64.MAX.signum(), (-1isize).signum())
+    println("{} {}", i128.MIN.signum(), 5i16.signum())
+    let v = [3, -2, 0, -9].to_vec()
+    let s: Vec[i32] = v.iter().map(|x| x.signum()).collect()
+    println("{:?} {}", s, (-2.5f64).signum())
+}

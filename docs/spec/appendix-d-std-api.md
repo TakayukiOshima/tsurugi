@@ -7027,6 +7027,7 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn midpoint(self, rhs: i32) -> i32` — 平均（あふれない。0 に向けて丸める）
 - `pub fn unsigned_abs(self) -> u32` — 絶対値（符号なしの型で返すので MIN でもあふれない）
 - `pub fn is_positive(self) -> bool`
+- `pub fn signum(self) -> i32` — 符号：負なら -1、0 なら 0、正なら 1（§4.2）
 - `pub fn is_negative(self) -> bool`
 - `pub fn abs(self) -> i32`
 
