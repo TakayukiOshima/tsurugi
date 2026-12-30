@@ -1,0 +1,12 @@
+// expect: error E3003
+// §13.5：Chars.as_str の結果は元の文字列を借りる
+fn main() {
+    let r: &str
+    {
+        let s = String.from("ab")
+        let mut it = s.chars()
+        it.next()
+        r = it.as_str()
+    }
+    println("{}", r)
+}

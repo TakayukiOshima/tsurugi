@@ -2827,6 +2827,10 @@ pub struct Bytes['a]
 pub struct Chars['a]
 ```
 
+**`impl['a] Chars['a]`**
+
+- `pub fn as_str(&self) -> &'a str` — まだ返していない文字の部分の文字列（元の文字列を借りる。§13.5）
+
 **`impl['a] std.iter.Iterator for Chars['a]`**
 
 - `type Item = char`
@@ -2966,6 +2970,11 @@ pub struct Lines['a]
 pub struct CharIndices['a]
 ```
 `char_indices` の反復子
+
+**`impl['a] CharIndices['a]`**
+
+- `pub fn as_str(&self) -> &'a str` — まだ返していない文字の部分の文字列（§13.5）
+- `pub fn offset(&self) -> usize` — 前から次に返す文字のバイト位置（前から使い切っていれば元の文字列の長さ）
 
 **`impl['a] std.iter.Iterator for CharIndices['a]`**
 

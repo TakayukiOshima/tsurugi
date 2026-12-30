@@ -1,0 +1,32 @@
+// §13.5：Chars.as_str・CharIndices.as_str・offset はまだ返していない部分を示す
+fn skip_word(s: &str) -> &str {
+    let mut it = s.chars()
+    loop {
+        let rest = it.as_str()
+        match it.next() {
+            Some(' ') => return it.as_str()
+            Some(_) => {}
+            None => return rest
+        }
+    }
+}
+fn main() {
+    let s = "héllo wörld"
+    let mut c = s.chars()
+    println("[{}]", c.as_str())
+    c.next()
+    c.next()
+    println("[{}]", c.as_str())
+    c.next_back()
+    println("[{}]", c.as_str())
+    println("[{}] [{}]", skip_word(s), skip_word("one"))
+    let mut ci = s.char_indices()
+    ci.next()
+    ci.next()
+    println("{} [{}]", ci.offset(), ci.as_str())
+    for _ in ci.by_ref() {}
+    println("{} [{}]", ci.offset(), ci.as_str())
+    let owned = String.from("abc")
+    let rest: &str = { let mut it = owned.chars(); it.next(); it.as_str() }
+    println("[{}] {}", rest, "".chars().as_str().is_empty())
+}
