@@ -94,6 +94,7 @@
 | §5.9 | 型強制を明示する as（トレイトオブジェクト・スライス・関数ポインタ・上位トレイト・&mut → &、型強制できない組合せ） | run/as_coercion、types/as_coercion_ok、types/as_coercion_bad、types/as_coercion_not_impl |
 | §5.11.1 | クロージャの捕捉と借用 | run/closures、closures_methods、conformance/ownership/closure_captures、closure_capture_shared_ref_copy、borrowck-reject/closure_capture_then_mutate、closure_mut_capture_then_read、closure_capture_then_move、move_closure_use_after、closure_mut_capture_immutable、closure_not_mut、two_mut_closures |
 | §5.11.2 | Fn・FnMut・FnOnce | conformance/generics/closure_kind_mismatch、closure_fnonce_as_fnmut、call_fnmut_through_ref、call_fnonce_through_ref、borrowck-reject/fnonce_called_twice |
+| §5.11.2 条項 7 | クロージャの Copy・Clone（Copy の捕捉だけなら値で何度も渡せる、String を捕捉するクロージャの clone、参照で捕捉するクロージャの複製、Map・Filter の clone、3 バックエンド・valgrind）、String を捕捉すると Copy でない E3001、可変参照で捕捉すると Copy・Clone でない | run/closure_copy_clone、ownership/closure_not_copy、ownership/closure_mut_not_copy |
 | §5.11.3 | 関数ポインタへの変換・寿命・環境の drop | run/closures_fn_ptr、closures_drop、conformance/types/closure_to_fn_ptr、borrowck-reject/closure_escapes_scope、closure_in_loop_dangling、closure_result_borrows_capture、closure_returns_env |
 | §5.6 | 文字の範囲の反復（`'a'..'f'`・`'a'..='z'`・`'a'..`、サロゲートを飛ばす、逆順、size_hint、U+10FFFF を越えるとパニック）、char と整数の混じった範囲、浮動小数点の範囲 | run/char_range、run/char_range_from_overflow_panic、types/char_range_ok、types/char_range_mixed_int、types/float_range_not_iterator |
 | §6.2・§6.5 | パターンの種類・参照に対する束縛 | conformance/patterns/nested_or、string_literals、exhaustive_ranges |

@@ -461,6 +461,19 @@ move || count + 1
 4. これらのトレイトは利用者が実装することはできない（E2057）。
 5. 型が `F`（境界 `Fn` 系）の値 `f` は `f(args)` で呼べる。`FnMut` の値を共有参照経由で呼ぶことはできず（E2055）、`FnOnce` の値を参照経由で呼ぶことはできない（E2056）。構造体のフィールドにあるクロージャは `(self.f)(x)` と書いて呼ぶ（`self.f(x)` はメソッド呼出しになる）。
 6. 要求されるトレイトより強い使い方をするクロージャを渡すと E2020 となり、どの捕捉が原因かを注記する（例：`Fn` を要求する引数に、変数を変更するクロージャを渡した）。
+7. クロージャ型は、環境の値（参照で捕捉したものは参照、`move` で捕捉したものはその値）がすべて `Copy` なら `Copy`、すべて `Clone` なら `Clone` を実装する（v1.136）。`Copy` のクロージャは値で渡しても元のまま使え（`apply(f); apply(f)`）、`Clone` のクロージャの `clone` は環境の値をそれぞれ複製する。可変参照で捕捉する（変数を書き換える）クロージャは、どちらも実装しない。このため、クロージャを持つ反復子の部品（`Map`・`Filter` など）も、クロージャと元の反復子が `Clone` なら `clone` できる。
+
+```tsurugi
+fn apply[F: Fn(i32) -> i32](f: F) -> i32 { f(1) }
+fn both[F: Fn() -> String + Clone](f: F) -> String { let g = f.clone(); f() + &g() }
+fn main() {
+    let k = 3
+    let f = move |x: i32| x * k        // 捕捉は i32 だけなので Copy
+    assert(apply(f) + apply(f) == 6)
+    let s = String.from("a")
+    assert(both(move || s.clone()) == "aa")   // String を捕捉するので Clone（Copy ではない）
+}
+```
 
 ```tsurugi
 fn apply_twice[F: FnMut(i32)](mut f: F) {

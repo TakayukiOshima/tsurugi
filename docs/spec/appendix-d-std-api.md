@@ -1226,6 +1226,7 @@ pub struct Zip[A, B]
 - `fn next(&mut self) -> Option[(A.Item, B.Item)]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Map[I, F]
 ```
 
@@ -1236,6 +1237,7 @@ pub struct Map[I, F]
 - `fn next(&mut self) -> Option[B]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Filter[I, P]
 ```
 
@@ -1324,6 +1326,7 @@ pub struct Chain[A, B]
 - `fn product[I: Iterator[Item = Result[A, E]]](it: I) -> Result[T, E]`
 
 ```tsurugi
+@derive(Clone)
 pub struct FilterMap[I, F]
 ```
 `Iterator.filter_map` の反復子
@@ -1367,6 +1370,7 @@ pub struct Flatten[I, U: IntoIterator]
 - `fn next_back(&mut self) -> Option[U.Item]`
 
 ```tsurugi
+@derive(Clone)
 pub struct TakeWhile[I, P]
 ```
 `Iterator.take_while` の反復子。一度 false になったら、それ以降は元の反復子を進めない
@@ -1378,6 +1382,7 @@ pub struct TakeWhile[I, P]
 - `fn next(&mut self) -> Option[I.Item]`
 
 ```tsurugi
+@derive(Clone)
 pub struct SkipWhile[I, P]
 ```
 `Iterator.skip_while` の反復子
@@ -1430,6 +1435,7 @@ pub struct Peekable[I: Iterator]
 - `fn extend_one(&mut self, item: String)`
 
 ```tsurugi
+@derive(Clone)
 pub struct Scan[I, St, F]
 ```
 `scan` の反復子
@@ -1441,6 +1447,7 @@ pub struct Scan[I, St, F]
 - `fn next(&mut self) -> Option[B]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Inspect[I, F]
 ```
 `inspect` の反復子
@@ -1456,6 +1463,7 @@ pub struct Inspect[I, F]
 - `fn next_back(&mut self) -> Option[I.Item]`
 
 ```tsurugi
+@derive(Clone)
 pub struct MapWhile[I, F]
 ```
 `map_while` の反復子
@@ -1603,6 +1611,7 @@ pub fn empty[T]() -> Empty[T]
 何も返さない反復子
 
 ```tsurugi
+@derive(Clone)
 pub struct Empty[T]
 ```
 
@@ -1626,6 +1635,7 @@ pub fn once[T](x: T) -> Once[T]
 x を 1 回だけ返す反復子
 
 ```tsurugi
+@derive(Clone)
 pub struct Once[T]
 ```
 
@@ -1649,6 +1659,7 @@ pub fn once_with[T, F: FnOnce() -> T](f: F) -> OnceWith[F]
 f() の値を 1 回だけ返す反復子（f は最初に next を呼んだときに呼ぶ）
 
 ```tsurugi
+@derive(Clone)
 pub struct OnceWith[F]
 ```
 
@@ -1664,6 +1675,7 @@ pub fn repeat[T: Clone](x: T) -> Repeat[T]
 x の複製を限りなく返す反復子（`take(n)` などで止める）
 
 ```tsurugi
+@derive(Clone)
 pub struct Repeat[T]
 ```
 
@@ -1683,6 +1695,7 @@ pub fn repeat_n[T: Clone](x: T, n: usize) -> RepeatN[T]
 x を n 回返す反復子。最後の 1 回は複製せずに x そのものを返す
 
 ```tsurugi
+@derive(Clone)
 pub struct RepeatN[T]
 ```
 
@@ -1706,6 +1719,7 @@ pub fn repeat_with[T, F: FnMut() -> T](f: F) -> RepeatWith[F]
 f() の値を限りなく返す反復子
 
 ```tsurugi
+@derive(Clone)
 pub struct RepeatWith[F]
 ```
 
@@ -1721,6 +1735,7 @@ pub fn from_fn[T, F: FnMut() -> Option[T]](f: F) -> FromFn[F]
 f() が返す値を、f() が None を返すまで返す反復子（状態はクロージャが捕捉した変数に持つ）
 
 ```tsurugi
+@derive(Clone)
 pub struct FromFn[F]
 ```
 
@@ -1735,6 +1750,7 @@ pub fn successors[T, F: FnMut(&T) -> Option[T]](first: Option[T], f: F) -> Succe
 first から始めて、直前の値 x に対する f(&x) を次の値として返す反復子。値が None になったら終わる
 
 ```tsurugi
+@derive(Clone)
 pub struct Successors[T, F]
 ```
 

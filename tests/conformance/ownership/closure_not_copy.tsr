@@ -1,0 +1,8 @@
+// expect: error E3001
+// §5.11.2 条項 7：String を値で捕捉するクロージャは Copy でない
+fn call[F: FnOnce() -> usize](f: F) -> usize { f() }
+fn main() {
+    let s = String.from("a")
+    let c = move || s.len()
+    println("{} {}", call(c), call(c))
+}

@@ -155,7 +155,22 @@ impl Tcx {
             TyKind::Infer(InferTy::Int(_) | InferTy::Float(_)) => true,
             TyKind::Infer(_) => return None,
             TyKind::Error => true,
-            TyKind::Closure(..) => false,
+            // クロージャは捕捉した値（参照で捕捉したものは参照）がすべて Copy なら Copy（§5.11）
+            TyKind::Closure(_, _, cs) => match cs.last() {
+                Some(GenericArg::Ty(u)) => match inf.shallow(u).kind() {
+                    TyKind::Tuple(v) => {
+                        for x in v {
+                            if !self.builtin_copy(inf, env, x, depth + 1)? {
+                                return Some(false);
+                            }
+                        }
+                        true
+                    }
+                    TyKind::Infer(_) => return None,
+                    _ => true,
+                },
+                _ => true,
+            },
             TyKind::Param(..) | TyKind::Projection(..) => {
                 let Some(copy) = self.lang("Copy") else { return Some(false) };
                 env.preds.iter().any(|p| p.def == copy && p.self_ty() == t) || self.opaque_env(&t).map_or(false, |oe| oe.preds.iter().any(|p| p.def == copy))
@@ -355,6 +370,29 @@ impl Tcx {
                 Some(false) => SelectResult::NoImpl,
                 None => SelectResult::Ambiguous,
             };
+        }
+        // Clone：クロージャは捕捉した値がすべて Clone なら Clone（clone は捕捉した値をそれぞれ複製する。§5.11）
+        if self.is_lang(tr.def, "Clone") {
+            if let TyKind::Closure(_, _, cs) = self_ty.kind() {
+                let ups = match cs.last() {
+                    Some(GenericArg::Ty(u)) => match inf.shallow(u).kind() {
+                        TyKind::Tuple(v) => v.clone(),
+                        TyKind::Infer(_) => return SelectResult::Ambiguous,
+                        _ => vec![],
+                    },
+                    _ => vec![],
+                };
+                let mut amb = false;
+                for x in ups {
+                    let sub = TraitRef { def: tr.def, substs: vec![GenericArg::Ty(x)].into() };
+                    match self.select_inner(inf, env, &sub, depth + 1, use_env) {
+                        SelectResult::Ok(_) => {}
+                        SelectResult::NoImpl => return SelectResult::NoImpl,
+                        SelectResult::Ambiguous => amb = true,
+                    }
+                }
+                return if amb { SelectResult::Ambiguous } else { SelectResult::Ok(Selection::Builtin) };
+            }
         }
         // Send・Share：明示的な（unsafe）実装がなければ構造的に判定する（§7.12）
         if (self.is_lang(tr.def, "Send") || self.is_lang(tr.def, "Share"))

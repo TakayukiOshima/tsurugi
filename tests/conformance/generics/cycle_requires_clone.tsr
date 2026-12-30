@@ -1,5 +1,7 @@
 // expect: error E2020
-// §13.7 Iterator.cycle は反復子が Clone のときだけ使える（クロージャを持つ map などは複製できない）
+// §13.7 Iterator.cycle は反復子が Clone のときだけ使える（変数を書き換えるクロージャを持つ map は複製できない。§5.11.2 条項 7）
 fn main() {
-    let total: i32 = (1..3).map(|x| x * 2).cycle().take(5).sum()
+    let mut seen = 0
+    let total: i32 = (1..3).map(|x| { seen += 1; x * 2 }).cycle().take(5).sum()
+    println("{} {}", total, seen)
 }

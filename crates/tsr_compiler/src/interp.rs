@@ -549,6 +549,7 @@ impl<'a> Interp<'a> {
             InstKind::Closure(d, _) => format!("{}::{{closure}}", self.tcx.def_path(*d)),
             InstKind::DropGlue(t) => format!("drop<{}>", self.tcx.ty_str(t)),
             InstKind::FnShim(c, d) => format!("<{} as {}>::call", self.tcx.ty_str(c), self.tcx.ty_str(d)),
+            InstKind::CloneShim(t) => format!("<{} as Clone>::clone", self.tcx.ty_str(t)),
             InstKind::LocShim(d) => format!("{}::{{reify shim}}", self.tcx.def_path(*d)),
         }
     }

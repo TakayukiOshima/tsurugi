@@ -1,0 +1,10 @@
+// expect: error E3001
+// §5.11.2 条項 7：変数を書き換える（可変参照で捕捉する）クロージャは Copy でない
+fn call[F: FnMut()](mut f: F) { f() }
+fn main() {
+    let mut n = 0
+    let c = || n += 1
+    call(c)
+    call(c)
+    println("{}", n)
+}
