@@ -1460,8 +1460,15 @@ impl<'a> FnCtxt<'a> {
                 let lt = self.check_expr(*l);
                 let lts = self.shallow(&lt);
                 if lts.is_numeric() || matches!(lts.kind(), TyKind::Bool) {
-                    let rt = if matches!(op, BinOp::Shl | BinOp::Shr) { self.check_expr(*r) } else { self.check_has_type(*r, &lt) };
-                    let _ = rt;
+                    // 右辺が数値・bool への参照なら参照を外す（`a += &2`、`*s += x` で x: &i32。§5.7）
+                    let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+                    let rt0 = if shift { self.check_expr(*r) } else { self.check_expr_with(*r, Expect::Has(lt.clone())) };
+                    let rt = self.auto_deref_prim(*r, &rt0);
+                    if rt.is_never() {
+                        self.add_adjust(*r, Adjust::NeverToAny);
+                    } else if !shift {
+                        self.demand_eq(self.span(*r), &lt, &rt);
+                    }
                     self.check_builtin_arith(e, *op, &lts, span);
                 } else {
                     // 複合代入の演算子のトレイト（§8.7）：OpAssign があればそれを &mut で呼ぶ。
