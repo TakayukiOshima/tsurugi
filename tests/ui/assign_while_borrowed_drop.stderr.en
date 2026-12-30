@@ -1,0 +1,19 @@
+error[E3018]: cannot assign to `s` because it is borrowed
+ --> assign_while_borrowed_drop.tsr:6:5
+  |
+5 |     let r = &s
+  |             -- immutable borrow occurs here, and is still used later
+6 |     s = String.from("b")
+  |     ^^^^^^^^^^^^^^^^^^^^ assignment to borrowed `s` occurs here
+  |
+
+error[E3018]: cannot assign to `p.a` because it is borrowed
+ --> assign_while_borrowed_drop.tsr:9:5
+  |
+8 |     let q = &p.a
+  |             ---- immutable borrow occurs here, and is still used later
+9 |     p.a = String.from("y")
+  |     ^^^^^^^^^^^^^^^^^^^^^^ assignment to borrowed `p.a` occurs here
+  |
+
+aborting due to 2 previous error(s)

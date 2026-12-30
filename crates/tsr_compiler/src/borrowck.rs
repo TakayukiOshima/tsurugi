@@ -514,6 +514,8 @@ pub struct Checker<'a> {
     universal_names: Vec<String>,
     infer_ret: Option<u32>,
     reported: HashSet<(Span, &'static str)>,
+    /// いま調べている drop が、代入の前の古い値の drop か
+    replace_drop: bool,
     in_progress: HashSet<DefId>,
     /// 呼出し先の `T: 'static` 制約で 'static より長く生きることを求めた領域変数
     static_bound: HashSet<u32>,
@@ -1849,6 +1851,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         universal_names: vec!["'static".into()],
         infer_ret: None,
         reported: HashSet::new(),
+        replace_drop: false,
         in_progress: HashSet::new(),
         static_bound: HashSet::new(),
         dyn_static: HashSet::new(),
@@ -2935,6 +2938,11 @@ impl<'a> Checker<'a> {
                     .primary_label("borrowck-move-while-borrowed.label")
                     .label(l.span, "borrowck-mut-while-shared.borrowed-here"),
                 // 一時値（名前のない値）が借用されたまま解放される
+                Access::Dead if self.replace_drop => Diagnostic::error("E3018", "borrowck-assign-while-borrowed")
+                    .arg("name", &name)
+                    .span(span)
+                    .primary_label("borrowck-assign-while-borrowed.label")
+                    .label(l.span, "borrowck-mut-while-shared.borrowed-here"),
                 Access::Dead if self.local_name(l.place.local).is_none() => Diagnostic::error("E3003", "borrowck-temporary-dropped")
                     .span(l.span)
                     .primary_label("borrowck-temporary-dropped.label")
@@ -2954,6 +2962,7 @@ impl<'a> Checker<'a> {
                 }
             };
             let key = match kind {
+                Access::Dead if self.replace_drop => "E3018",
                 Access::Dead => "E3003",
                 Access::Move => "E3006",
                 Access::Write => "E3018",
@@ -2969,6 +2978,19 @@ impl<'a> Checker<'a> {
             self.err(d, key);
             return;
         }
+    }
+
+    /// drop の直後の文が同じ場所への代入なら、代入で置き換える前の古い値の drop
+    fn is_replace_drop(&self, place: &Place, target: BB) -> bool {
+        let blk = &self.body.blocks[target as usize];
+        for st in &blk.stmts {
+            match &st.kind {
+                StmtKind::Assign(dest, _) => return dest == place,
+                StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Nop => continue,
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn check_stmt_access(&mut self, s: &BitSet, st: &Statement, loc: Loc) {
@@ -3026,9 +3048,12 @@ impl<'a> Checker<'a> {
                 }
                 self.access(s, dest, Access::Write, loc, span);
             }
-            TermKind::Drop { place, .. } => {
+            TermKind::Drop { place, target } => {
                 if self.tcx.may_need_drop(&place_ty(self.body, self.tcx, place)) {
+                    // 代入の前の古い値の drop（`s = 新しい値`）：借用との衝突は、代入の誤り（E3018）として1つだけ報告する
+                    self.replace_drop = self.is_replace_drop(place, *target);
                     self.access(s, place, Access::Dead, loc, span);
+                    self.replace_drop = false;
                 }
             }
             TermKind::SwitchInt { discr, .. } => op(self, discr),
