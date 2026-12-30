@@ -602,6 +602,7 @@ fn main() {
 3. `NonZero[T]`（別名 `NonZeroU8`〜`NonZeroU128`・`NonZeroUsize`・`NonZeroI8`〜`NonZeroI128`・`NonZeroIsize`）は 0 でない整数である。`new(v)` は v が 0 なら `None`、`unsafe fn new_unchecked(v)` は検査しない（0 を渡すのは未定義動作）。`get()`・`leading_zeros`・`trailing_zeros`・`count_ones`・`checked_mul`・`saturating_mul`・`checked_pow`、符号なしは `checked_add`・`saturating_add`・`is_power_of_two`・`ilog2`・`ilog10`、符号付きは `is_negative`・`is_positive`・`checked_abs`・`checked_neg`・`unsigned_abs` を持つ。`Copy`・`Eq`・`Ord`・`Hash`・`Display`・`Debug`、`From[NonZero[T]] for T`、`|`（0 でない値とのビット和）、`FromStr`（0 なら `ParseIntError.Zero`）を実装する。中のフィールドは非公開で、直接は作れない（E1020）。
 4. `Option[NonZero[T]]` は 0 を `None` に使い、`T` と同じ大きさになる（§15.1.4。128 ビットの型を除く）。
 5. 整数型には `saturating_mul`・`saturating_neg` と、符号付きの `checked_abs`・`wrapping_abs`・`saturating_abs` もある。
+6. 数値の変換の誤りの型 `ParseIntError`・`ParseFloatError`（定義は `std.str`）と `TryFromIntError`（定義は `std.convert`）は `std.num` からも使える（`use std.num.ParseIntError`。v1.143）。どちらの名前も同じ型を指す。
 
 ## 13.9 OS とのやり取り
 

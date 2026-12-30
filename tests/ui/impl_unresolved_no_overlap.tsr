@@ -1,7 +1,7 @@
 // 型を解決できない impl では、重なり（E2052）を余分に報告しない。本当に重なる impl は報告する（§8.5）
 struct E {}
-impl From[std.num.ParseIntError] for E {
-    fn from(_e: std.num.ParseIntError) -> E { E {} }
+impl From[std.num.NoSuchError] for E {
+    fn from(_e: std.num.NoSuchError) -> E { E {} }
 }
 trait T {}
 struct S {}

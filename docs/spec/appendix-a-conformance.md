@@ -222,6 +222,7 @@
 | §5.4 条項 2 | 複合代入の右辺の参照を外す（`+=`・`*=`・`-=`・`/=`（浮動小数）・`&=`（bool）・`<<=`・`|=`、`scan` の `*s += x`、`for x in &v`、`iter_mut` の `*x += &10`、3 バックエンド）、型が違えば E2001 | run/op_assign_ref、types/op_assign_ref_mismatch |
 | §13.8a | 整数のアトミック型（各幅・符号付き・折り返し・fetch_max/min/nand/update）・AtomicBool・AtomicPtr、スレッド間での共有、不正なオーダーのパニック、compare_exchange の引数、値の型 | run/atomics、run/atomic_release_load_panic、concurrency/atomics_send_share_ok、types/compare_exchange_one_ordering、types/atomic_i32_wrong_value |
 | §13.8b・§15.1.4 | Wrapping・Saturating（折り返し・張り付き・シフト・合計）、NonZero（new・解析・ParseIntError.Zero・非公開のフィールド）と Option[NonZero] の大きさ・drop | run/num_types、types/wrapping_mixed_width、items/nonzero_private_field |
+| §13.8b 条項 6 | `std.num` の `ParseIntError`・`ParseFloatError`・`TryFromIntError`（`?` の戻り値の型、`try_from`、`std.str` の名前と同じ型、3 バックエンド） | run/num_error_reexports |
 | §14 | 診断の文面（日英） | ui/*.stderr.en・*.stderr.ja、tsr_diag の訳の欠落検出 |
 
 ## A.3 借用検査の反例集

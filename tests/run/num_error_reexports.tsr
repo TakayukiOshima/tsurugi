@@ -1,0 +1,20 @@
+// §13.8b：数値の変換の誤りの型は std.num からも使える
+use std.num.{ParseIntError, ParseFloatError, TryFromIntError}
+
+fn parse_sum(a: &str, b: &str) -> Result[i32, ParseIntError] {
+    Ok(a.parse[i32]()? + b.parse[i32]()?)
+}
+fn narrow(x: i64) -> Result[u8, TryFromIntError] { u8.try_from(x) }
+fn main() {
+    println("{:?}", parse_sum("2", "40"))
+    match parse_sum("2", "x") {
+        Ok(_) => println("?")
+        Err(e) => println("error: {}", e)
+    }
+    let f: Result[f64, ParseFloatError] = "1.5e".parse()
+    println("{}", f.is_err())
+    println("{:?} {}", narrow(7), narrow(300).is_err())
+    let e1: std.num.ParseIntError = "".parse[u8]().unwrap_err()
+    let e2: std.str.ParseIntError = e1.clone()
+    println("{}", e1 == e2)
+}

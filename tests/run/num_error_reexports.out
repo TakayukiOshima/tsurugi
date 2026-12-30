@@ -1,0 +1,6 @@
+Ok(42)
+error: invalid digit found in string
+true
+Ok(7) true
+true
+[exit 0]

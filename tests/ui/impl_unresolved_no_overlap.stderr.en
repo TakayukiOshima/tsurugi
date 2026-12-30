@@ -1,15 +1,15 @@
-error[E1007]: cannot find type `ParseIntError` in this scope
+error[E1007]: cannot find type `NoSuchError` in this scope
  --> impl_unresolved_no_overlap.tsr:3:19
   |
-3 | impl From[std.num.ParseIntError] for E {
-  |                   ^^^^^^^^^^^^^ not found in this scope
+3 | impl From[std.num.NoSuchError] for E {
+  |                   ^^^^^^^^^^^ not found in this scope
   |
 
-error[E1007]: cannot find type `ParseIntError` in this scope
+error[E1007]: cannot find type `NoSuchError` in this scope
  --> impl_unresolved_no_overlap.tsr:4:25
   |
-4 |     fn from(_e: std.num.ParseIntError) -> E { E {} }
-  |                         ^^^^^^^^^^^^^ not found in this scope
+4 |     fn from(_e: std.num.NoSuchError) -> E { E {} }
+  |                         ^^^^^^^^^^^ not found in this scope
   |
 
 error[E1007]: cannot find type `NoSuch` in this scope
