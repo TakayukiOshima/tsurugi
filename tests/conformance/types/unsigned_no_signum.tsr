@@ -1,0 +1,5 @@
+// expect: error E2036
+// §4.2：signum は符号付き整数だけが持つ
+fn main() {
+    let x = 3u32.signum()
+}
