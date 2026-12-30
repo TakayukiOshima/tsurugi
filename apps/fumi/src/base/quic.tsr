@@ -200,7 +200,7 @@ pub fn parse_ipv6(s: &str) -> Option[[16]u8] {
             if g.is_empty() || g.len() > 4 { return None }
             let mut v = 0u32
             for ch in g.bytes() {
-                let d = if *ch >= 48u8 && *ch <= 57u8 { (*ch - 48u8) as u32 } else if *ch >= 97u8 && *ch <= 102u8 { (*ch - 87u8) as u32 } else if *ch >= 65u8 && *ch <= 70u8 { (*ch - 55u8) as u32 } else { return None }
+                let d = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8) as u32 } else if ch >= 97u8 && ch <= 102u8 { (ch - 87u8) as u32 } else if ch >= 65u8 && ch <= 70u8 { (ch - 55u8) as u32 } else { return None }
                 v = v * 16 + d
             }
             if *out == 0u8 { head.push(v as u16) } else { tail.push(v as u16) }

@@ -35,7 +35,8 @@ impl str {
     pub fn escape_default['a](&'a self) -> EscapeDefault['a] { EscapeDefault { it: self.chars(), cur: None } }
     /// 各文字を `char.escape_unicode` の形にした文字の反復子（§13.5a）
     pub fn escape_unicode['a](&'a self) -> EscapeUnicode['a] { EscapeUnicode { it: self.chars(), cur: None } }
-    pub fn bytes(&self) -> std.slice.Iter[u8] { self.as_bytes().iter() }
+    /// 各バイトを `u8` の値で返す反復子（§13.5）
+    pub fn bytes['a](&'a self) -> Bytes['a] { let b = self.as_bytes(); Bytes { b: b, i: 0, end: b.len() } }
 
     /// パターン p（`&str`・`char`・`FnMut(char) -> bool` など）で始まるか
     pub fn starts_with[P: Pattern](&self, mut p: P) -> bool { p.prefix_len(self).is_some() }
@@ -401,6 +402,41 @@ impl std.cmp.Ord for str {
         }
         std.cmp.Ord.cmp(&a.len(), &b.len())
     }
+}
+
+/// `str.bytes` の反復子：各バイトを `u8` の値で返す（前後どちらからも取り出せ、残りの数がわかる）
+@derive(Clone)
+pub struct Bytes['a] {
+    b: &'a []u8
+    /// まだ返していないバイトは i..end
+    i: usize
+    end: usize
+}
+impl['a] std.iter.Iterator for Bytes['a] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = self.end - self.i; (n, Some(n)) }
+    type Item = u8
+    fn next(&mut self) -> Option[u8] {
+        if self.i < self.end {
+            let i = self.i
+            self.i += 1
+            Some(self.b[i])
+        } else {
+            None
+        }
+    }
+}
+impl['a] std.iter.DoubleEndedIterator for Bytes['a] {
+    fn next_back(&mut self) -> Option[u8] {
+        if self.i < self.end {
+            self.end -= 1
+            Some(self.b[self.end])
+        } else {
+            None
+        }
+    }
+}
+impl['a] std.iter.ExactSizeIterator for Bytes['a] {
+    fn len(&self) -> usize { self.end - self.i }
 }
 
 @derive(Clone)

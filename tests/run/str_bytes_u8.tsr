@@ -1,0 +1,20 @@
+// §13.5：str.bytes() は各バイトを u8 の値で返す
+fn checksum(s: &str) -> u32 { s.bytes().map(|b| b as u32).sum() }
+fn main() {
+    let v: Vec[u8] = "hi".bytes().collect()
+    println("{:?}", v)
+    let mut n = 0u64
+    for b in "42x".bytes() {
+        if b >= b'0' && b <= b'9' { n = n * 10 + (b - b'0') as u64 } else { break }
+    }
+    println("{}", n)
+    let s = "héllo"
+    let mut it = s.bytes()
+    println("{} {:?} {:?} {}", it.len(), it.next(), it.next_back(), it.len())
+    let rev: Vec[u8] = "abc".bytes().rev().collect()
+    println("{:?} {}", rev, checksum("AB"))
+    let c = it.clone()
+    println("{} {}", it.count(), c.filter(|b| *b >= 0x80).count())
+    println("{:?} {:?}", "".bytes().next(), "xyz".bytes().nth(2))
+    println("{}", "a,b".bytes().position(|b| b == b',').unwrap())
+}
