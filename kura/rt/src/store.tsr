@@ -209,7 +209,7 @@ pub fn parse_recovery_key(s: &str) -> Option[[16]u8] {
     let mut rk = [0u8; 16]
     let mut n = 0usize
     for cr in s.bytes() {
-        let c = *cr
+        let c = cr
         if c == b'-' || c == b' ' { continue }
         let v = if c >= b'0' && c <= b'9' { c - b'0' } else if c >= b'a' && c <= b'f' { c - b'a' + 10 } else if c >= b'A' && c <= b'F' { c - b'A' + 10 } else { return None }
         if n >= 32 { return None }

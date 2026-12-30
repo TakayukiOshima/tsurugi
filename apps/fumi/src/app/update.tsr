@@ -60,7 +60,7 @@ fn version_parts(v: &str) -> [3]u64 {
     for part in s.split(".") {
         if i >= 3 { break }
         let mut n = 0u64
-        for b in part.bytes() { if *b >= 48u8 && *b <= 57u8 { n = n * 10 + (*b - 48u8) as u64 } else { break } }
+        for b in part.bytes() { if b >= 48u8 && b <= 57u8 { n = n * 10 + (b - 48u8) as u64 } else { break } }
         out[i] = n
         i += 1
     }

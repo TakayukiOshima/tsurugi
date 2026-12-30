@@ -59,9 +59,9 @@ pub fn unbase32(s: &str) -> Option[Vec[u8]] {
     let mut acc = 0u32
     let mut bits = 0u32
     for c in s.bytes() {
-        let d = if *c >= 97u8 && *c <= 122u8 { (*c - 97u8) as u32 }
-            else if *c >= 65u8 && *c <= 90u8 { (*c - 65u8) as u32 }
-            else if *c >= 50u8 && *c <= 55u8 { (*c - 24u8) as u32 }
+        let d = if c >= 97u8 && c <= 122u8 { (c - 97u8) as u32 }
+            else if c >= 65u8 && c <= 90u8 { (c - 65u8) as u32 }
+            else if c >= 50u8 && c <= 55u8 { (c - 24u8) as u32 }
             else { return None }
         acc = (acc << 5) | d
         bits += 5
@@ -104,7 +104,7 @@ pub fn unbase64url(s: &str) -> Option[Vec[u8]] {
     let mut acc = 0u32
     let mut bits = 0u32
     for c in s.bytes() {
-        let x = *c
+        let x = c
         let d = if x >= 65u8 && x <= 90u8 { (x - 65u8) as u32 }
             else if x >= 97u8 && x <= 122u8 { (x - 71u8) as u32 }
             else if x >= 48u8 && x <= 57u8 { (x as u32) + 4u32 }

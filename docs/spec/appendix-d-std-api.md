@@ -2690,7 +2690,7 @@ pub enum GetDisjointMutError
 - `pub fn escape_debug['a](&'a self) -> EscapeDebug['a]` — 各文字を `char.escape_debug` の形にした文字の反復子（結合文字は先頭の 1 文字だけエスケープする。§13.5a）
 - `pub fn escape_default['a](&'a self) -> EscapeDefault['a]` — 各文字を `char.escape_default` の形にした文字の反復子（§13.5a）
 - `pub fn escape_unicode['a](&'a self) -> EscapeUnicode['a]` — 各文字を `char.escape_unicode` の形にした文字の反復子（§13.5a）
-- `pub fn bytes(&self) -> std.slice.Iter[u8]`
+- `pub fn bytes['a](&'a self) -> Bytes['a]` — 各バイトを `u8` の値で返す反復子（§13.5）
 - `pub fn starts_with[P: Pattern](&self, mut p: P) -> bool` — パターン p（`&str`・`char`・`FnMut(char) -> bool` など）で始まるか
 - `pub fn ends_with[P: Pattern](&self, mut p: P) -> bool` — パターン p で終わるか
 - `pub fn find[P: Pattern](&self, mut p: P) -> Option[usize]` — パターン p に最初に一致する位置（バイト）
@@ -2793,6 +2793,26 @@ pub enum GetDisjointMutError
 **`impl std.cmp.Ord for str`**
 
 - `fn cmp(&self, other: &str) -> std.cmp.Ordering`
+
+```tsurugi
+@derive(Clone)
+pub struct Bytes['a]
+```
+`str.bytes` の反復子：各バイトを `u8` の値で返す（前後どちらからも取り出せ、残りの数がわかる）
+
+**`impl['a] std.iter.Iterator for Bytes['a]`**
+
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `type Item = u8`
+- `fn next(&mut self) -> Option[u8]`
+
+**`impl['a] std.iter.DoubleEndedIterator for Bytes['a]`**
+
+- `fn next_back(&mut self) -> Option[u8]`
+
+**`impl['a] std.iter.ExactSizeIterator for Bytes['a]`**
+
+- `fn len(&self) -> usize`
 
 ```tsurugi
 @derive(Clone)
