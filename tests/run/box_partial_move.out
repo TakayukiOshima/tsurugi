@@ -1,0 +1,14 @@
+drop b
+Some(2)
+drop c
+7 true
+v = 2
+got e
+drop g
+3 4
+drop a
+Some(1)
+end
+drop f
+drop e
+[exit 0]

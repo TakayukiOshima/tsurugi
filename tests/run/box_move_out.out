@@ -1,6 +1,5 @@
 x y
 pq
-drop second
 got first
 m n 2
 k S { a: "k", b: "l", n: 3 }
@@ -13,4 +12,5 @@ S { a: "u", b: "", n: 4 }
 closure
 end
 drop first
+drop second
 [exit 0]
