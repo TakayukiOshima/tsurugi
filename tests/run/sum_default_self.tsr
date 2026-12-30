@@ -1,0 +1,24 @@
+// §13.7 条項 9b：Sum・Product の型引数の既定は Self
+use std.iter.{Sum, Product}
+use std.ops.Add
+@derive(Debug, Clone, Copy)
+struct M { v: i64 }
+impl Sum for M {
+    fn sum[I: Iterator[Item = M]](it: I) -> M { let mut s = M { v: 0 }; for x in it { s.v += x.v }; s }
+}
+impl Product for M {
+    fn product[I: Iterator[Item = M]](it: I) -> M { let mut s = M { v: 1 }; for x in it { s.v *= x.v }; s }
+}
+impl['a] Sum[&'a M] for M {
+    fn sum[I: Iterator[Item = &'a M]](it: I) -> M { it.map(|m| *m).sum() }
+}
+fn total[T: Sum + Copy](xs: &[]T) -> T { xs.iter().map(|x| *x).sum() }
+fn main() {
+    let ms = [M { v: 2 }, M { v: 3 }, M { v: 4 }]
+    let s: M = ms.iter().map(|m| *m).sum()
+    let p: M = ms.into_iter().product()
+    let r: M = ms.iter().sum()
+    let t = total(&ms)
+    let n: i32 = total(&[1, 2, 3])
+    println("{:?} {:?} {:?} {:?} {}", s, p, r, t, n)
+}

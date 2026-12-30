@@ -430,8 +430,8 @@ trait ExactSizeIterator: Iterator {
 trait Extend[A] { fn extend_one(&mut self, item: A) }     // partition・unzip の集め先
 trait std.ops.Try { type Output; fn from_output(v: Self.Output) -> Self; fn branch(self) -> Result[Self.Output, Self] }
 trait FromIterator[A] { fn from_iter[I: IntoIterator[Item = A]](items: I) -> Self }
-trait Sum[A] { fn sum[I: Iterator[Item = A]](it: I) -> Self }
-trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
+trait Sum[A = Self] { fn sum[I: Iterator[Item = A]](it: I) -> Self }
+trait Product[A = Self] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 ```
 1. `for` 文は `IntoIterator`（または `Iterator`）を使う（§5.6）。すべての `Iterator` は自分自身を返す `IntoIterator` でもある（`impl[I: Iterator] IntoIterator for I`）ので、`IntoIterator[Item = T]` を取る関数に範囲や反復子をそのまま渡せる。
 2. 反復子の適合子（`map`・`filter` など）は遅延評価で、`next` が呼ばれたときに1要素ずつ計算する。
@@ -445,6 +445,7 @@ trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 8. `chain(other)` は自分の要素を返し終えたら `other`（`IntoIterator[Item = Self.Item]`）の要素を返す適合子 `Chain[A, B]` を返す。要素の型が違えば E2065。
 9. `sum[S: Sum[Self.Item]]()`・`product[P: Product[Self.Item]]()` は要素の合計・積を返す。結果の型は受け取る側の型か `sum[S]()` で決める。`Sum`・`Product` はすべての整数型・浮動小数点型について、値の反復子と参照（`&T`）の反復子の両方で実装する。空なら 0・1。整数のオーバーフローは `+`・`*` と同じく検査する（§4.2）。
 9a. `Option[T]` は `Sum[Option[A]]`・`Product[Option[A]]`（`T: Sum[A]`・`T: Product[A]`）を、`Result[T, E]` は `Sum[Result[A, E]]`・`Product[Result[A, E]]` を実装する（v1.121 で追加）。すべて `Some`・`Ok` なら中身の合計・積を `Some`・`Ok` で包んで返し、`None`・`Err` があれば `None`・最初の `Err` を返す。そこで反復をやめ、それ以降の要素は取り出さない。空なら `Some(0)`・`Ok(0)`（積は 1）。`A` は `T` の `Sum` が受け取る型で、参照（`Option[&i32]` の合計を `Option[i32]` に）でもよい。
+9b. `Sum`・`Product` の型引数 `A` の既定は `Self` である（v1.134）。自分の型の要素を集める実装は `impl Sum for M`、境界は `T: Sum`（`T: Sum[T]` と同じ）と書ける。参照の要素を集める実装は `impl['a] Sum[&'a M] for M` のように型引数を明示する。
 
 10. `filter_map[B, F: FnMut(Self.Item) -> Option[B]]` は f が `Some(y)` を返した要素の y だけを返す。`flat_map[U: IntoIterator, F: FnMut(Self.Item) -> U]` は各要素に f を適用し、返された反復子の要素を順に返す。`flatten()`（`Self.Item: IntoIterator`）は要素の反復子をつなげる。3つとも元の反復子（`flat_map`・`flatten` は内側の反復子も）が `DoubleEndedIterator` なら末尾からも反復でき、前後から交互に取り出すと、まだ返していない要素だけが残る。
 11. `take_while(p)` は p が `true` を返す間だけ要素を返し、最初に `false` になった要素で終わる（その要素は捨てられ、以後は元の反復子を進めない）。`skip_while(p)` は p が `true` を返す先頭の要素を飛ばし、最初に `false` になった要素から後をすべて返す。
