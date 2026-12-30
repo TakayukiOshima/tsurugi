@@ -1,0 +1,8 @@
+// expect: error E2001
+// §5.4 条項 2：複合代入の右辺の参照を外した後の型は左辺と同じでなければならない
+fn main() {
+    let mut a = 1i32
+    let b = 2i64
+    a += &b
+    println("{}", a)
+}
