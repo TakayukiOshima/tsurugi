@@ -1,15 +1,15 @@
-error[E1007]: 型 `ParseIntError` がこのスコープに見つかりません
+error[E1007]: 型 `NoSuchError` がこのスコープに見つかりません
  --> impl_unresolved_no_overlap.tsr:3:19
   |
-3 | impl From[std.num.ParseIntError] for E {
-  |                   ^^^^^^^^^^^^^ このスコープにありません
+3 | impl From[std.num.NoSuchError] for E {
+  |                   ^^^^^^^^^^^ このスコープにありません
   |
 
-error[E1007]: 型 `ParseIntError` がこのスコープに見つかりません
+error[E1007]: 型 `NoSuchError` がこのスコープに見つかりません
  --> impl_unresolved_no_overlap.tsr:4:25
   |
-4 |     fn from(_e: std.num.ParseIntError) -> E { E {} }
-  |                         ^^^^^^^^^^^^^ このスコープにありません
+4 |     fn from(_e: std.num.NoSuchError) -> E { E {} }
+  |                         ^^^^^^^^^^^ このスコープにありません
   |
 
 error[E1007]: 型 `NoSuch` がこのスコープに見つかりません

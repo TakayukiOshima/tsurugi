@@ -9270,7 +9270,12 @@ UDP のソケット。drop で閉じる
 
 ## `std.num`
 
-数値の補助型（§13.8b）。このファイルは scripts/gen_num.py が生成する  - `Wrapping[T]`：演算があふれると折り返す整数（`Wrapping(250u8) + Wrapping(10u8) == Wrapping(4u8)`） - `Saturating[T]`：演算があふれると最大値・最小値に張り付く整数 - `NonZero[T]`（`NonZeroU32` など）：0 でないことが型で保証された整数。 `Option[NonZeroU32]` は 0 を `None` に使うので、`u32` と同じ大きさになる（§15.1.4）
+数値の補助型（§13.8b）。このファイルは scripts/gen_num.py が生成する  - `Wrapping[T]`：演算があふれると折り返す整数（`Wrapping(250u8) + Wrapping(10u8) == Wrapping(4u8)`） - `Saturating[T]`：演算があふれると最大値・最小値に張り付く整数 - `NonZero[T]`（`NonZeroU32` など）：0 でないことが型で保証された整数。 `Option[NonZeroU32]` は 0 を `None` に使うので、`u32` と同じ大きさになる（§15.1.4） - 数値の変換の誤りの型 `ParseIntError`・`ParseFloatError`（定義は `std.str`）・`TryFromIntError`（定義は `std.convert`）もここから使える
+
+```tsurugi
+pub use std.str.{ParseIntError, ParseFloatError}
+pub use std.convert.TryFromIntError
+```
 
 ```tsurugi
 pub struct Wrapping[T](pub T)
