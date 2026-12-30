@@ -1,0 +1,11 @@
+// §7.4：drop の必要な値への借用中の代入は、E3018 だけを報告する（古い値の drop で E3003 を重ねない）
+struct P { a: String }
+fn main() {
+    let mut s = String.from("a")
+    let r = &s
+    s = String.from("b")
+    let mut p = P { a: String.from("x") }
+    let q = &p.a
+    p.a = String.from("y")
+    println("{} {} {}", r, q, s)
+}
