@@ -163,6 +163,18 @@ fn main() {
 }
 ```
 
+5. 正規化できない射影（`J.Item`・`C.IntoIter.Item`）は、それ以上置き換えられない型としてクロージャの引数・戻り値の型にも使える。`J: Iterator`・`C: IntoIterator` の境界だけを持つ関数の中で、`j.map(|x| …)`・`c.into_iter().for_each(|x| …)` のクロージャの引数 `x` の型は `J.Item`・`C.Item` になり、`where C.Item: Display` などの境界のメソッドを呼べる（v1.145）。単相化では、クロージャの引数の型も具体的な型に置き換えてから正規化する。
+
+```tsurugi
+use std.fmt.Display
+fn strs[C: IntoIterator](c: C) -> Vec[String] where C.Item: Display {
+    c.into_iter().map(|x| x.to_string()).collect()
+}
+fn main() {
+    assert(strs(Vec.from([1, 2])) == Vec.from([String.from("1"), String.from("2")]))
+}
+```
+
 ### 8.4.1 関連定数
 
 ```tsurugi
