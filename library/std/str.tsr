@@ -447,6 +447,11 @@ pub struct Chars['a] {
     end: usize
 }
 
+impl['a] Chars['a] {
+    /// まだ返していない文字の部分の文字列（元の文字列を借りる。§13.5）
+    pub fn as_str(&self) -> &'a str { unsafe { std.intrinsics.str_from_utf8_unchecked(&self.b[self.i..self.end]) } }
+}
+
 impl['a] std.iter.Iterator for Chars['a] {
     type Item = char
     /// 1 文字は 1〜4 バイト
@@ -904,6 +909,13 @@ impl['a] std.iter.Iterator for Lines['a] {
 @derive(Clone)
 pub struct CharIndices['a] {
     it: Chars['a]
+}
+
+impl['a] CharIndices['a] {
+    /// まだ返していない文字の部分の文字列（§13.5）
+    pub fn as_str(&self) -> &'a str { self.it.as_str() }
+    /// 前から次に返す文字のバイト位置（前から使い切っていれば元の文字列の長さ）
+    pub fn offset(&self) -> usize { self.it.i }
 }
 
 impl['a] std.iter.Iterator for CharIndices['a] {
