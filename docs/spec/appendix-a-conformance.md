@@ -222,6 +222,7 @@
 | §13.5c | std.char.from_u32・from_digit・decode_utf16（対でないサロゲート）、str.encode_utf16、String.from_utf16(_lossy)・drain（文字の境界でなければパニック）・replace_range・extend_from_within、char.MAX など、env.var_os | run/string_drain_utf16_misc、run/string_drain_not_boundary、generics/string_utf16_apis_ok、types/char_from_u32_is_option、types/decode_utf16_error_field_private |
 | §13.5 | `str.bytes()` が `u8` の値を返す（`collect` で `Vec[u8]`、`for` で数字を読む、`rev`・`next_back`・`len`・`clone`・`nth`・`position`、3 バックエンド） | run/str_bytes_u8 |
 | §13.5 | `Chars.as_str`・`CharIndices.as_str`・`offset`（前後から取り出した後、多バイト文字、使い切った後、空文字列、3 バックエンド）、結果は元の文字列より長く生きられない（E3003） | run/chars_as_str、ownership/chars_as_str_outlives |
+| §13.5d | スライス・Vec・配列の `get`・`get_mut` に添字・6 種類の範囲（範囲外・逆順・`..=usize.MAX` は None、`len..` は空）、if let・メソッド・添字・比較で結果を使う、`get(i)?.1` のフィールド、3 バックエンド・valgrind）、usize でない添字（E2020） | run/slice_get_range、types/slice_get_bad_index |
 | §5.4.1・§13.5 | 128 ビット整数の checked・saturating・wrapping 系の溢れ（上位どうし・中央の項・下位の積の上位・符号）、算術の溢れのパニック、u128・i128 の解析（範囲の端・範囲外・符号・from_str_radix） | run/int128_overflow_checks |
 | §5.4 条項 2 | 複合代入の右辺の参照を外す（`+=`・`*=`・`-=`・`/=`（浮動小数）・`&=`（bool）・`<<=`・`|=`、`scan` の `*s += x`、`for x in &v`、`iter_mut` の `*x += &10`、3 バックエンド）、型が違えば E2001 | run/op_assign_ref、types/op_assign_ref_mismatch |
 | §13.8a | 整数のアトミック型（各幅・符号付き・折り返し・fetch_max/min/nand/update）・AtomicBool・AtomicPtr、スレッド間での共有、不正なオーダーのパニック、compare_exchange の引数、値の型 | run/atomics、run/atomic_release_load_panic、concurrency/atomics_send_share_ok、types/compare_exchange_one_ordering、types/atomic_i32_wrong_value |

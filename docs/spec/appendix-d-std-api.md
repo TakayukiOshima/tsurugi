@@ -2147,7 +2147,7 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 - `pub fn is_empty(&self) -> bool`
 - `pub fn as_ptr(&self) -> *const T`
 - `pub fn as_mut_ptr(&mut self) -> *mut T`
-- `pub fn get(&self, i: usize) -> Option[&T]`
+- `pub fn get[I: SliceIndex[T]](&self, i: I) -> Option[&I.Output]` — 添字 i の要素（i が usize）または範囲 i の部分スライス（i が範囲）。範囲外なら None（§13.5d）
 - `pub fn first(&self) -> Option[&T]`
 - `pub fn last(&self) -> Option[&T]`
 - `pub fn iter(&self) -> Iter[T]`
@@ -2180,7 +2180,7 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 
 **`impl[T] []T`**
 
-- `pub fn get_mut(&mut self, i: usize) -> Option[&mut T]` — 添字 i の要素の可変参照（範囲外なら None）
+- `pub fn get_mut[I: SliceIndex[T]](&mut self, i: I) -> Option[&mut I.Output]` — 添字 i の要素の可変参照（範囲外なら None） get の可変版
 - `pub fn first_mut(&mut self) -> Option[&mut T]`
 - `pub fn last_mut(&mut self) -> Option[&mut T]`
 - `pub fn split_first['a](&'a self) -> Option[(&'a T, &'a []T)]` — 先頭の要素と残り
@@ -2693,6 +2693,57 @@ pub enum GetDisjointMutError
 **`impl std.fmt.Display for GetDisjointMutError`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub trait SliceIndex[T]
+```
+`[]T.get`・`get_mut` の添字になる型（§13.5d）：usize は要素、範囲は部分スライスを返す
+
+- `type Output`
+- `fn get(self, s: &[]T) -> Option[&Self.Output]`
+- `fn get_mut(self, s: &mut []T) -> Option[&mut Self.Output]`
+
+**`impl[T] SliceIndex[T] for usize`**
+
+- `type Output = T`
+- `fn get(self, s: &[]T) -> Option[&T]`
+- `fn get_mut(self, s: &mut []T) -> Option[&mut T]`
+
+**`impl[T] SliceIndex[T] for std.ops.Range[usize]`**
+
+- `type Output = []T`
+- `fn get(self, s: &[]T) -> Option[&[]T]`
+- `fn get_mut(self, s: &mut []T) -> Option[&mut []T]`
+
+**`impl[T] SliceIndex[T] for std.ops.RangeFrom[usize]`**
+
+- `type Output = []T`
+- `fn get(self, s: &[]T) -> Option[&[]T]`
+- `fn get_mut(self, s: &mut []T) -> Option[&mut []T]`
+
+**`impl[T] SliceIndex[T] for std.ops.RangeTo[usize]`**
+
+- `type Output = []T`
+- `fn get(self, s: &[]T) -> Option[&[]T]`
+- `fn get_mut(self, s: &mut []T) -> Option[&mut []T]`
+
+**`impl[T] SliceIndex[T] for std.ops.RangeInclusive[usize]`**
+
+- `type Output = []T`
+- `fn get(self, s: &[]T) -> Option[&[]T]`
+- `fn get_mut(self, s: &mut []T) -> Option[&mut []T]`
+
+**`impl[T] SliceIndex[T] for std.ops.RangeToInclusive[usize]`**
+
+- `type Output = []T`
+- `fn get(self, s: &[]T) -> Option[&[]T]`
+- `fn get_mut(self, s: &mut []T) -> Option[&mut []T]`
+
+**`impl[T] SliceIndex[T] for std.ops.RangeFull`**
+
+- `type Output = []T`
+- `fn get(self, s: &[]T) -> Option[&[]T]`
+- `fn get_mut(self, s: &mut []T) -> Option[&mut []T]`
 
 ## `std.str`
 
@@ -3410,7 +3461,7 @@ pub struct Vec[T]
 - `pub fn pop(&mut self) -> Option[T]`
 - `pub fn as_slice(&self) -> &[]T`
 - `pub fn as_mut_slice(&mut self) -> &mut []T`
-- `pub fn get(&self, i: usize) -> Option[&T]`
+- `pub fn get[I: std.slice.SliceIndex[T]](&self, i: I) -> Option[&I.Output]` — 添字 i の要素（i が usize）または範囲 i の部分スライス（i が範囲）。範囲外なら None（§13.5d）
 - `pub fn first(&self) -> Option[&T]`
 - `pub fn last(&self) -> Option[&T]`
 - `pub fn clear(&mut self)`
@@ -3421,7 +3472,7 @@ pub struct Vec[T]
 - `pub fn truncate(&mut self, n: usize)`
 - `pub fn iter(&self) -> std.slice.Iter[T]`
 - `pub fn iter_mut['a](&'a mut self) -> std.slice.IterMut['a, T]`
-- `pub fn get_mut(&mut self, i: usize) -> Option[&mut T]`
+- `pub fn get_mut[I: std.slice.SliceIndex[T]](&mut self, i: I) -> Option[&mut I.Output]` — get の可変版
 - `pub fn last_mut(&mut self) -> Option[&mut T]`
 - `pub fn append(&mut self, other: &mut Vec[T])` — other の要素をすべて末尾へ移す（other は空になる）
 - `@track_caller pub fn split_off(&mut self, at: usize) -> Vec[T]` — 添字 at 以降の要素を新しい Vec として切り離す

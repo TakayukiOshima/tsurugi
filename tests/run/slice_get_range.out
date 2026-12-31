@@ -1,0 +1,17 @@
+Some(10) None
+Some([20, 30]) Some([40, 50]) Some([10, 20])
+Some([10, 20]) Some([30, 40, 50]) Some([10, 20, 30, 40, 50])
+None None Some([])
+None
+4 20 140
+true
+Some([20, 30, 40])
+None
+Some([2, 3]) Some(3)
+Some([1])
+None
+[10, 0, 0, 40, 51]
+[6, 5, 7]
+Some(30) Some([30, 40])
+Some(5) None
+[exit 0]

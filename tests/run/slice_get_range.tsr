@@ -1,0 +1,37 @@
+// §13.5d：スライス・Vec の get・get_mut に添字（usize）か範囲を渡す（SliceIndex）
+fn window(v: &[]i32, at: usize, n: usize) -> Option[&[]i32] { v.get(at..at + n) }
+// 結果の参照の先のフィールド（`get(0)?.1`）。要素の型は SliceIndex の関連型から決まる
+fn span_of(v: &Vec[(u8, usize, usize)], i: usize) -> Option[usize] { Some(v.get(i)?.2 - v.get(i)?.1) }
+fn main() {
+    let v = Vec.from([10, 20, 30, 40, 50])
+    // 添字は要素、範囲は部分スライス。範囲外・逆順は None
+    println("{:?} {:?}", v.get(0), v.get(5))
+    println("{:?} {:?} {:?}", v.get(1..3), v.get(3..), v.get(..2))
+    println("{:?} {:?} {:?}", v.get(..=1), v.get(2..=4), v.get(..))
+    println("{:?} {:?} {:?}", v.get(4..9), v.get(3..1), v.get(5..))
+    println("{:?}", v.get(0..=usize.MAX))
+    // 結果を使う：if let・メソッド・比較・添字
+    if let Some(t) = v.get(1..) { println("{} {} {}", t.len(), t[0], t.iter().sum[i32]()) }
+    println("{}", v.get(0) == Some(&10))
+    println("{:?}", window(&v, 1, 3))
+    println("{:?}", window(&v, 4, 3))
+    // 配列・スライス
+    let a = [1, 2, 3]
+    println("{:?} {:?}", a.get(1..), a.get(2))
+    let s: &[]i32 = &a
+    println("{:?}", s.get(..1))
+    // get_mut
+    let mut w = v.clone()
+    if let Some(t) = w.get_mut(1..3) { t[0] = 0; t[1] = 0 }
+    if let Some(x) = w.get_mut(4) { *x += 1 }
+    println("{:?}", w.get_mut(9..))
+    println("{:?}", w)
+    let mut arr = [5, 6, 7]
+    if let Some(t) = arr.get_mut(..2) { t.reverse() }
+    println("{:?}", arr)
+    // 型を明示した添字
+    let i: usize = 2
+    println("{:?} {:?}", v.get(i), v.get(i..i + 2))
+    let spans = Vec.from([(1u8, 2usize, 7usize)])
+    println("{:?} {:?}", span_of(&spans, 0), span_of(&spans, 1))
+}

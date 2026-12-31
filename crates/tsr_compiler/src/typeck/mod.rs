@@ -2327,8 +2327,14 @@ impl<'a> FnCtxt<'a> {
             out.push((cur.clone(), adj.clone()));
             match cur.kind() {
                 TyKind::Ref(_, _, inner) => {
+                    let inner = inner.clone();
                     adj.push(Adjust::Deref(None));
-                    cur = self.shallow(inner);
+                    cur = self.shallow(&inner);
+                    // 参照の先がまだ推論変数（関連型の値を待つ。`v.get(0)?.1` の `I.Output`）：保留中の義務を解いてみる
+                    if matches!(cur.kind(), TyKind::Infer(InferTy::Var(_))) {
+                        self.select_where_possible();
+                        cur = self.shallow(&inner);
+                    }
                 }
                 TyKind::Adt(..) => match self.overloaded_deref_target(&cur) {
                     Some((target, m)) => {

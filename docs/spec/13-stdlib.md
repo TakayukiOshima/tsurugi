@@ -333,6 +333,25 @@ fn main() {
 
 > **[v0.1 実装]** `String.drain` は取り除いた部分を別の `String` に写してから詰める（反復子は `String` を借りない）。
 
+
+### 13.5d 添字・範囲による get（SliceIndex）
+
+**条項 13.5d**（v1.149）：
+1. `[]T`・`Vec[T]`（と、スライスとして使える配列）の `get(i)`・`get_mut(i)` は、添字の型 `I: std.slice.SliceIndex[T]` に応じて `Option[&I.Output]`・`Option[&mut I.Output]` を返す。`usize` は要素 `T`、範囲（`a..b`・`a..`・`..b`・`a..=b`・`..=b`・`..`）は部分スライス `[]T` である。
+2. 範囲外（`b > len`）・逆順（`a > b`）・端のあふれ（`..=usize.MAX`）は `None`（パニックしない）。`len..` は空のスライス。
+3. 添字の型は `usize` か `usize` の範囲に限る（`i32` などは E2020）。整数リテラルの添字・範囲は、実装がただ1つに決まることから `usize` になる。結果の参照の先の型は、フィールド・メソッド・添字に使う時点で保留中の義務を解いて決める（`v.get(0)?.1`）。
+
+```tsurugi
+fn main() {
+    let v = Vec.from([10, 20, 30, 40])
+    assert(v.get(1) == Some(&20) && v.get(9).is_none())
+    assert(v.get(1..3) == Some(&v[1..3]) && v.get(2..9).is_none() && v.get(4..) == Some(&v[4..]))
+    let mut w = v.clone()
+    if let Some(t) = w.get_mut(..2) { t[0] = 0 }
+    assert(w[0] == 0)
+}
+```
+
 ## 13.6 コレクション
 
 | 型 | 規範的な性質 |
