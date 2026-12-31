@@ -359,11 +359,11 @@ pub trait Iterator {
     fn by_ref(&mut self) -> &mut Self { self }
     /// 参照の要素をコピーした値にする
     fn copied['a, T: 'a + std.marker.Copy](self) -> Copied['a, Self, T] where Self: Iterator[Item = &'a T] {
-        Copied { it: self, _t: [] }
+        Copied { it: self, _t: std.marker.PhantomData }
     }
     /// 参照の要素を複製した値にする
     fn cloned['a, T: 'a + std.clone.Clone](self) -> Cloned['a, Self, T] where Self: Iterator[Item = &'a T] {
-        Cloned { it: self, _t: [] }
+        Cloned { it: self, _t: std.marker.PhantomData }
     }
     /// 2つの並びが同じ長さで、要素がすべて等しいか
     fn eq[J: IntoIterator[Item = Self.Item]](mut self, other: J) -> bool where Self.Item: std.cmp.Eq, J.IntoIter: Iterator[Item = Self.Item] {
@@ -1356,11 +1356,11 @@ impl[I: Iterator + std.clone.Clone] Iterator for Cycle[I] {
     }
 }
 
-/// `copied` の反復子（_t は要素の型を表すだけの大きさ 0 の欄）
+/// `copied` の反復子（_t は要素の型を表すだけの PhantomData）
 @derive(Clone)
 pub struct Copied['a, I, T] {
     it: I
-    _t: [0]&'a T
+    _t: std.marker.PhantomData[&'a T]
 }
 impl['a, T: 'a + std.marker.Copy, I: Iterator[Item = &'a T]] Iterator for Copied['a, I, T] {
     fn size_hint(&self) -> (usize, Option[usize]) { self.it.size_hint() }
@@ -1381,11 +1381,11 @@ impl['a, T: 'a + std.marker.Copy, I: DoubleEndedIterator[Item = &'a T]] DoubleEn
     }
 }
 
-/// `cloned` の反復子（_t は要素の型を表すだけの大きさ 0 の欄）
+/// `cloned` の反復子（_t は要素の型を表すだけの PhantomData）
 @derive(Clone)
 pub struct Cloned['a, I, T] {
     it: I
-    _t: [0]&'a T
+    _t: std.marker.PhantomData[&'a T]
 }
 impl['a, T: 'a + std.clone.Clone, I: Iterator[Item = &'a T]] Iterator for Cloned['a, I, T] {
     fn size_hint(&self) -> (usize, Option[usize]) { self.it.size_hint() }

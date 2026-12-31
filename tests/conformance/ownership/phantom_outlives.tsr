@@ -1,0 +1,12 @@
+// expect: error E3003
+// §13.8 PhantomData 条項 3：PhantomData[&'a T] を持つ型は借用先より長く生きられない
+use std.marker.PhantomData
+struct W['a, T] { ptr: *const T, _m: PhantomData[&'a T] }
+fn of['a, T](v: &'a Vec[T]) -> W['a, T] { W { ptr: v.as_ptr(), _m: PhantomData } }
+fn main() {
+    let w = {
+        let v = Vec.from([1])
+        of(&v)
+    }
+    let _x = w
+}

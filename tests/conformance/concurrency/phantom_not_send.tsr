@@ -1,0 +1,6 @@
+// expect: error E2020
+// §13.8 PhantomData 条項 2：PhantomData[*mut u8] を持つ型は Send でない
+use std.marker.PhantomData
+struct NotSend { _m: PhantomData[*mut u8] }
+fn is_send[T: Send]() {}
+fn main() { is_send[NotSend]() }

@@ -1,0 +1,53 @@
+// §13.8：std.marker.PhantomData。型だけで区別する ID、生ポインタの借用の印、自動トレイト
+use std.marker.PhantomData
+use std.collections.{HashMap, HashSet}
+
+// 型で区別する ID（T の値は持たない）
+@derive(Debug, Clone, Copy, Eq, Ord, Hash)
+struct Id[T] { raw: u32, _m: PhantomData[T] }
+impl[T] Id[T] { fn new(raw: u32) -> Id[T] { Id { raw, _m: PhantomData } } }
+// @derive は型引数にも同じ境界を付ける（Rust と同じ）ので、印に使う型にも導出しておく
+@derive(Debug, Clone, Copy, Eq, Ord, Hash) struct User {}
+@derive(Debug, Clone, Copy, Eq, Ord, Hash) struct Order {}
+
+// 生ポインタで Vec の中を指す読み取り専用の窓。'a で元の Vec を借りていることを表す
+struct Window['a, T] { ptr: *const T, len: usize, _m: PhantomData[&'a T] }
+impl['a, T] Window['a, T] {
+    fn of(v: &'a Vec[T]) -> Window['a, T] { Window { ptr: v.as_ptr(), len: v.len(), _m: PhantomData } }
+    fn get(&self, i: usize) -> Option[&'a T] {
+        if i < self.len { unsafe { Some(&*self.ptr.add(i)) } } else { None }
+    }
+}
+
+// 状態を型で表す（型状態）
+struct Open {}
+struct Closed {}
+struct Door[S] { name: String, _s: PhantomData[S] }
+impl Door[Closed] { fn open(self) -> Door[Open] { println("open {}", self.name); Door { name: self.name, _s: PhantomData } } }
+impl Door[Open] { fn close(self) -> Door[Closed] { println("close {}", self.name); Door { name: self.name, _s: PhantomData } } }
+
+fn is_send[T: Send]() -> bool { true }
+
+fn main() {
+    let u1: Id[User] = Id.new(1)
+    let u2 = u1
+    let o: Id[Order] = Id.new(1)
+    println("{:?} {} {}", u1, u1 == u2, u1.raw == o.raw)
+    let mut m: HashMap[Id[User], &str] = HashMap.new()
+    m.insert(u1, "alice")
+    println("{:?}", m.get(&Id.new(1)))
+    let mut s = HashSet.new()
+    s.insert(Id[Order].new(3))
+    s.insert(Id.new(3))
+    println("{} {:?}", s.len(), Id[User].new(2).cmp(&u1))
+    let v = Vec.from([10, 20, 30])
+    let w = Window.of(&v)
+    println("{:?} {:?}", w.get(1), w.get(5))
+    let d = Door[Closed] { name: String.from("front"), _s: PhantomData }
+    let d = d.open().close()
+    println("{}", d.name)
+    let p: PhantomData[String] = Default.default()
+    println("{:?} {:?} {}", p, p.clone(), std.mem.size_of[PhantomData[String]]())
+    println("{}", is_send[PhantomData[i32]]())
+    println("{:?}", [1, 2, 3].iter().copied().collect[Vec[i32]]())
+}

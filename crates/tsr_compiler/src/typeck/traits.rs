@@ -313,6 +313,13 @@ impl Tcx {
                 if share && self.is_lang(*d, "UnsafeCell") {
                     return Some(false);
                 }
+                // PhantomData[T]：T を持つものとして扱う（`PhantomData[*mut T]` を持つ型は Send でも Share でもない。§13.1）
+                if self.is_lang(*d, "PhantomData") {
+                    return match s.first() {
+                        Some(GenericArg::Ty(x)) => all(std::slice::from_ref(x), tr),
+                        _ => Some(true),
+                    };
+                }
                 // 再帰する型（連結リストなど）：判定中の型に戻ったら満たすとみなす（余帰納的）
                 let key = (tr, t.clone());
                 if IN_PROGRESS.with(|p| p.borrow().contains(&key)) {
