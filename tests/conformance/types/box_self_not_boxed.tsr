@@ -1,0 +1,8 @@
+// expect: error E2036
+// §3.2.1 条項 2：self: Box[Self] のメソッドは Box に入れていない値には呼べない
+struct N {}
+impl N { fn f(self: Box[Self]) {} }
+fn main() {
+    let n = N {}
+    n.f()
+}

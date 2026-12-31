@@ -42,7 +42,7 @@ pub fn lower_fn_body(tcx: &Tcx, d: DefId) -> Option<Body> {
     let mut l = Lowerer::new(tcx, d);
     let mut params = vec![];
     if let Some(sp) = &f.self_param {
-        let mutable = matches!(sp.kind, ast::SelfKind::Value { mutable: true });
+        let mutable = matches!(sp.kind, ast::SelfKind::Value { mutable: true } | ast::SelfKind::Box { mutable: true });
         let local = l.new_local("self", mutable, sp.span);
         params.push(l.add_pat(PatKind::Binding { local, sub: None }, sp.span));
     }

@@ -328,6 +328,17 @@ impl Tcx {
                 Operand::Copy(p) | Operand::Move(p) => mono_ty(self, &place_ty(b, self, p), substs),
                 Operand::Const(c) => mono_ty(self, &c.ty, substs),
             };
+            // `self: Box[Self]` のメソッド（§3.2.1）：受け手は Box[dyn Tr]。中のポインタ（データ, vtable）から
+            // データへのポインタを取り出して渡す（Box[具体的な型] はデータへのポインタと同じ表現）。
+            // Box の領域は呼ばれた側が受け取るので、呼出し側では解放しない（受け手はムーブ済み）
+            let boxd = self.lang("Box");
+            let (recv, box_recv) = match (&recv, op_ty(b, &recv).kind()) {
+                (Operand::Copy(p), TyKind::Adt(d, bs)) if Some(*d) == boxd => match bs.first() {
+                    Some(GenericArg::Ty(inner)) => (Operand::Copy(p.field(0, Ty::new(TyKind::Ptr(Mutbl::Mut, inner.clone())))), true),
+                    _ => (recv, false),
+                },
+                _ => (recv, false),
+            };
             let mut push_local = |b: &mut Body, ty: Ty| {
                 b.locals.push(LocalDecl { ty, mutable: true, name: None, span, is_user: false });
                 (b.locals.len() - 1) as Local
@@ -340,7 +351,10 @@ impl Tcx {
                 DynOp::Method(_) | DynOp::Drop => {
                     let idx = if let DynOp::Method(i) = op { i } else { crate::dynobj::VT_DROP };
                     let data_ty = Ty::new(TyKind::Ptr(Mutbl::Mut, Ty::int(IntTy::U8)));
-                    let mut inputs = vec![data_ty.clone()];
+                    // Box の受け手は Box[u8]（中のポインタをデータへのポインタにしたもの）として渡す。
+                    // Box[具体的な型] と同じ表現なので、どのバックエンドでも呼ばれる側の引数と一致する
+                    let box_u8 = boxd.filter(|_| box_recv).map(|d| Ty::new(TyKind::Adt(d, vec![GenericArg::Ty(Ty::int(IntTy::U8))].into())));
+                    let mut inputs = vec![box_u8.clone().unwrap_or_else(|| data_ty.clone())];
                     for a in &args[1..] {
                         inputs.push(op_ty(b, a));
                     }
@@ -349,9 +363,17 @@ impl Tcx {
                     let data = push_local(b, data_ty.clone());
                     let fp = push_local(b, fp_ty);
                     let stmts = &mut b.blocks[bi].stmts;
-                    stmts.push(Statement { kind: StmtKind::Assign(Place::local(data), Rvalue::Cast(CastKind::Misc, recv.clone(), data_ty)), span });
+                    stmts.push(Statement { kind: StmtKind::Assign(Place::local(data), Rvalue::Cast(CastKind::Misc, recv.clone(), data_ty.clone())), span });
                     stmts.push(Statement { kind: StmtKind::Assign(Place::local(fp), Rvalue::VtableLoad(recv, idx)), span });
-                    let mut new_args = vec![Operand::Move(Place::local(data))];
+                    let first = match box_u8 {
+                        Some(bt) => {
+                            let bx = push_local(b, bt);
+                            b.blocks[bi].stmts.push(Statement { kind: StmtKind::Assign(Place::local(bx).field(0, data_ty.clone()), Rvalue::Use(Operand::Move(Place::local(data)))), span });
+                            Operand::Move(Place::local(bx))
+                        }
+                        None => Operand::Move(Place::local(data)),
+                    };
+                    let mut new_args = vec![first];
                     new_args.extend(args[1..].iter().cloned());
                     b.blocks[bi].term = Some(Terminator {
                         kind: TermKind::Call { func: Operand::Move(Place::local(fp)), args: new_args, dest: dest.clone(), target: *target },
@@ -450,7 +472,7 @@ impl Tcx {
                     let fpl = b.locals.len() as Local;
                     b.locals.push(LocalDecl { ty: fp_ty, mutable: true, name: None, span, is_user: false });
                     let stmts = &mut b.blocks[bi].stmts;
-                    stmts.push(Statement { kind: StmtKind::Assign(Place::local(data), Rvalue::Cast(CastKind::Misc, recv.clone(), data_ty)), span });
+                    stmts.push(Statement { kind: StmtKind::Assign(Place::local(data), Rvalue::Cast(CastKind::Misc, recv.clone(), data_ty.clone())), span });
                     stmts.push(Statement { kind: StmtKind::Assign(Place::local(fpl), Rvalue::VtableLoad(recv, crate::dynobj::VT_METHODS)), span });
                     new_args.push(Operand::Move(Place::local(data)));
                     Operand::Move(Place::local(fpl))

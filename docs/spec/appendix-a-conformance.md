@@ -70,6 +70,7 @@
 | §4.7 | 長さの式の不一致で宣言の型注釈を指す | ui/len_decl_label、len_no_solution |
 | §3.1・§9.3 | `@must_use` の警告（関数・型・トレイトのメソッド・理由の注記）と未知の属性の警告 | ui/must_use、unknown_attr |
 | §3.5a | static・const の値の関数ポインタ（関数名・クロージャ・配列・構造体・Option） | run/static_fn_ptr、items/static_fn_ptr_ok |
+| §3.2.1 条項 1〜3 | `self: Box[Self]`・`mut self: Box[Self]` のメソッド（具体的な型・`Box[dyn Trait]` からの呼出し、状態遷移、既定メソッド、ジェネリクス、連結リストの反転、drop の順序、大きさ 0 の型、3 バックエンド・valgrind）、`self: Self`・`&Self`・`&mut Self`、使えない self の型（E0020）、Box でない値・参照の先の Box・受け手の形の不一致（E2036・E3013・E2035） | run/box_self_state、run/box_self_methods、syntax/bad_self_type、types/box_self_not_boxed、ownership/box_self_through_ref、items/box_self_impl_mismatch |
 | §5.4.3 | 型の違う値の比較（`String == &str`、`Vec[T] == [N]T`、`Box[T] == T`、`&T == T`）と、そろわない型の E2001 | run/cmp_mixed_types、types/cmp_mixed_no_common |
 | §15.1.4 | null ポインタ最適化（`Option[Box[T]]`・`Rc`・`Arc`・`Box[dyn Tr]`・それらを持つ構造体とタプル、drop） | run/option_box_niche |
 | §13.5 | 文字の性質（Alphabetic・Uppercase・Lowercase・White_Space・数字）と大文字・小文字の変換（`ß` → `SS`、語末のシグマ）、Unicode の空白での `trim`・`split_whitespace` | run/unicode_char |

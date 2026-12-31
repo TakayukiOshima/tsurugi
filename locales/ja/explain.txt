@@ -18,6 +18,11 @@ Tsurugi では `a < b < c` は書けません（C のように `(a < b) < c` と
 （`1..`）。`..=` には必ず上端を書きます（`..=9`・`1..=9`）（§6.2）。
     match n { ..=0 => "small", 1.. => "big" }
 
+## E0020
+`self` に書いた型が使えません。`self` の型として書けるのは `Self`・`&Self`・`&mut Self`・`Box[Self]` だけです（§3.2.1）。
+`Box[Self]` の self を取るメソッドは、`Box` に入れた値（`Box[dyn Trait]` を含む）について呼べ、`Box` ごと受け取ります。
+    fn into_next(self: Box[Self]) -> Box[dyn State]
+
 ## E1001
 `use` で指定したパスが見つかりません。モジュールはファイルの配置で決まります（src/net/http.tsr は `パッケージ名.net.http`）。
 標準ライブラリは `std.` から始めます。綴りを確認してください。

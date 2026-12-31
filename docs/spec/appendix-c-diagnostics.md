@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：183 コード、217 種類のメッセージ。
+収録数：184 コード、218 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -27,6 +27,7 @@
 | E0017 | `let` 式は `if`・`while` の条件の中で、`&&` でつないだ項としてだけ書けます | `let` expressions are only allowed in `if` and `while` conditions, joined with `&&` |  |
 | E0018 | `?{ $name }` は書けません。`?` で緩められる境界は `?Sized` だけです | `?{ $name }` is not allowed: only `?Sized` can relax a bound | ✓ |
 | E0019 | `..=` の範囲のパターンには上端が必要です。「lo 以上」は `lo..` と書きます | an inclusive range pattern `..=` needs an upper bound; write `lo..` for “lo and above” | ✓ |
+| E0020 | `self` の型は `Self`・`&Self`・`&mut Self`・`Box[Self]` のどれかでなければなりません | the type of `self` must be `Self`, `&Self`, `&mut Self` or `Box[Self]` | ✓ |
 
 ## 名前解決・モジュール（E1xxx）
 

@@ -241,6 +241,8 @@ pub enum SelfKind {
     Value,
     Ref,
     RefMut,
+    /// `self: Box[Self]`（§3.2.1）
+    Box,
 }
 
 /// 戻り値の位置の `impl Trait`（§8.13）の境界。Self は恒等代入の `Opaque(関数, 番号, …)`

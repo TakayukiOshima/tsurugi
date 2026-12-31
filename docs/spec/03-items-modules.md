@@ -99,8 +99,35 @@ pub fn clamp(x: i32, lo: i32, hi: i32) -> i32 {
 | `self` / `mut self` | 値で受け取る（所有権を受け取る） |
 | `&self` / `&'a self` | 共有借用で受け取る |
 | `&mut self` | 可変借用で受け取る |
+| `self: Box[Self]` / `mut self: Box[Self]` | `Box` に入れた値を `Box` ごと受け取る（v1.147） |
 
 関連関数は `型.名前(…)`（`Vec[i32].new()`、`Point.origin()`）で呼ぶ。メソッドは `値.名前(…)` で呼ぶ（§5.7）。メソッドを `型.名前(値, …)` の形で呼ぶこともできる。
+
+1. `self` の型は `self: Self`・`self: &Self`・`self: &'a Self`・`self: &mut Self`・`self: Box[Self]` の形でも書ける。前の4つはそれぞれ `self`・`&self`・`&'a self`・`&mut self` と同じである。それ以外の型（`Rc[Self]` など）は E0020。
+2. `self: Box[Self]` のメソッドは、受け手の型が `Box[T]`（自動参照外しの途中に現れる `Box[T]` を含む）のときに `T` のメソッドとして当たり、`Box` を値で渡す（受け手はムーブされる。参照の先の `Box` からはムーブできない：E3013）。`Box` に入れていない `T` の値には呼べない（E2036）。
+3. トレイトのメソッドは `self: Box[Self]` を取っても dyn から呼べる（§8.10.3）。`Box[dyn Trait]` について呼ぶと、vtable の実装を `Box[具体的な型]` を受け取る関数として呼ぶ（中身は移さない）。状態遷移を `Box[dyn State]` で表す書き方に使う。トレイトの実装は、トレイトと同じ受け手の形でなければならない（E2035）。
+
+```tsurugi
+trait State {
+    fn next(self: Box[Self]) -> Box[dyn State]
+    fn name(&self) -> String
+}
+struct Draft {}
+struct Done {}
+impl State for Draft {
+    fn next(self: Box[Self]) -> Box[dyn State] { Box.new(Done {}) }
+    fn name(&self) -> String { String.from("draft") }
+}
+impl State for Done {
+    fn next(self: Box[Self]) -> Box[dyn State] { self }
+    fn name(&self) -> String { String.from("done") }
+}
+fn main() {
+    let s: Box[dyn State] = Box.new(Draft {})
+    let s = s.next()
+    assert(s.name() == "done" && s.next().name() == "done")
+}
+```
 
 ## 3.3 構造体
 

@@ -127,6 +127,8 @@ pub enum SelfKind {
     Value { mutable: bool },
     Ref,
     RefMut,
+    /// `self: Box[Self]`（§3.2.1）
+    Box { mutable: bool },
 }
 
 #[derive(Clone, Debug)]

@@ -1,0 +1,13 @@
+drop a
+square a (9)
+rect (10)
+after loop
+drop b
+square b
+[3, 2, 1]
+drop c
+drop d
+["square c", "square d"]
+9
+end
+[exit 0]
