@@ -5,9 +5,8 @@ impl[T] []T {
     pub fn is_empty(&self) -> bool { self.len() == 0 }
     pub fn as_ptr(&self) -> *const T { std.intrinsics.slice_ptr(self) }
     pub fn as_mut_ptr(&mut self) -> *mut T { std.intrinsics.slice_ptr_mut(self) }
-    pub fn get(&self, i: usize) -> Option[&T] {
-        if i < self.len() { Some(&self[i]) } else { None }
-    }
+    /// 添字 i の要素（i が usize）または範囲 i の部分スライス（i が範囲）。範囲外なら None（§13.5d）
+    pub fn get[I: SliceIndex[T]](&self, i: I) -> Option[&I.Output] { i.get(self) }
     pub fn first(&self) -> Option[&T] { self.get(0) }
     pub fn last(&self) -> Option[&T] {
         if self.is_empty() { None } else { self.get(self.len() - 1) }
@@ -168,9 +167,8 @@ impl[T] []T {
 
 impl[T] []T {
     /// 添字 i の要素の可変参照（範囲外なら None）
-    pub fn get_mut(&mut self, i: usize) -> Option[&mut T] {
-        if i < self.len() { Some(&mut self[i]) } else { None }
-    }
+    /// get の可変版
+    pub fn get_mut[I: SliceIndex[T]](&mut self, i: I) -> Option[&mut I.Output] { i.get_mut(self) }
     pub fn first_mut(&mut self) -> Option[&mut T] { self.get_mut(0) }
     pub fn last_mut(&mut self) -> Option[&mut T] {
         let n = self.len()
@@ -1548,4 +1546,60 @@ impl std.fmt.Display for GetDisjointMutError {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
         f.write_str(match self { GetDisjointMutError.IndexOutOfBounds => "an index is out of bounds", GetDisjointMutError.OverlappingIndices => "there were overlapping indices" })
     }
+}
+
+/// `[]T.get`・`get_mut` の添字になる型（§13.5d）：usize は要素、範囲は部分スライスを返す
+pub trait SliceIndex[T] {
+    type Output
+    fn get(self, s: &[]T) -> Option[&Self.Output]
+    fn get_mut(self, s: &mut []T) -> Option[&mut Self.Output]
+}
+impl[T] SliceIndex[T] for usize {
+    type Output = T
+    fn get(self, s: &[]T) -> Option[&T] { if self < s.len() { Some(&s[self]) } else { None } }
+    fn get_mut(self, s: &mut []T) -> Option[&mut T] { if self < s.len() { Some(&mut s[self]) } else { None } }
+}
+/// 範囲 r を長さ len のスライスの添字の組 (始め, 終わり) にする。範囲外・逆順・あふれなら None
+fn range_bounds[R: std.ops.RangeBounds[usize]](r: &R, len: usize) -> Option[(usize, usize)] {
+    let a = match r.start_bound() {
+        std.ops.Bound.Included(x) => *x
+        std.ops.Bound.Excluded(x) => x.checked_add(1)?
+        std.ops.Bound.Unbounded => 0
+    }
+    let b = match r.end_bound() {
+        std.ops.Bound.Included(x) => x.checked_add(1)?
+        std.ops.Bound.Excluded(x) => *x
+        std.ops.Bound.Unbounded => len
+    }
+    if a > b || b > len { None } else { Some((a, b)) }
+}
+impl[T] SliceIndex[T] for std.ops.Range[usize] {
+    type Output = []T
+    fn get(self, s: &[]T) -> Option[&[]T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&s[a..b]), None => None } }
+    fn get_mut(self, s: &mut []T) -> Option[&mut []T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&mut s[a..b]), None => None } }
+}
+impl[T] SliceIndex[T] for std.ops.RangeFrom[usize] {
+    type Output = []T
+    fn get(self, s: &[]T) -> Option[&[]T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&s[a..b]), None => None } }
+    fn get_mut(self, s: &mut []T) -> Option[&mut []T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&mut s[a..b]), None => None } }
+}
+impl[T] SliceIndex[T] for std.ops.RangeTo[usize] {
+    type Output = []T
+    fn get(self, s: &[]T) -> Option[&[]T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&s[a..b]), None => None } }
+    fn get_mut(self, s: &mut []T) -> Option[&mut []T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&mut s[a..b]), None => None } }
+}
+impl[T] SliceIndex[T] for std.ops.RangeInclusive[usize] {
+    type Output = []T
+    fn get(self, s: &[]T) -> Option[&[]T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&s[a..b]), None => None } }
+    fn get_mut(self, s: &mut []T) -> Option[&mut []T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&mut s[a..b]), None => None } }
+}
+impl[T] SliceIndex[T] for std.ops.RangeToInclusive[usize] {
+    type Output = []T
+    fn get(self, s: &[]T) -> Option[&[]T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&s[a..b]), None => None } }
+    fn get_mut(self, s: &mut []T) -> Option[&mut []T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&mut s[a..b]), None => None } }
+}
+impl[T] SliceIndex[T] for std.ops.RangeFull {
+    type Output = []T
+    fn get(self, s: &[]T) -> Option[&[]T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&s[a..b]), None => None } }
+    fn get_mut(self, s: &mut []T) -> Option[&mut []T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&mut s[a..b]), None => None } }
 }

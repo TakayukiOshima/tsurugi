@@ -112,9 +112,8 @@ impl[T] Vec[T] {
         unsafe { std.intrinsics.slice_from_raw_parts_mut(self.ptr, self.len) }
     }
 
-    pub fn get(&self, i: usize) -> Option[&T] {
-        if i < self.len { Some(&self.as_slice()[i]) } else { None }
-    }
+    /// 添字 i の要素（i が usize）または範囲 i の部分スライス（i が範囲）。範囲外なら None（§13.5d）
+    pub fn get[I: std.slice.SliceIndex[T]](&self, i: I) -> Option[&I.Output] { i.get(self.as_slice()) }
     pub fn first(&self) -> Option[&T] { self.get(0) }
     pub fn last(&self) -> Option[&T] {
         if self.len == 0 { None } else { self.get(self.len - 1) }
@@ -169,9 +168,8 @@ impl[T] Vec[T] {
     pub fn iter_mut['a](&'a mut self) -> std.slice.IterMut['a, T] {
         self.as_mut_slice().iter_mut()
     }
-    pub fn get_mut(&mut self, i: usize) -> Option[&mut T] {
-        if i < self.len { Some(&mut self.as_mut_slice()[i]) } else { None }
-    }
+    /// get の可変版
+    pub fn get_mut[I: std.slice.SliceIndex[T]](&mut self, i: I) -> Option[&mut I.Output] { i.get_mut(self.as_mut_slice()) }
     pub fn last_mut(&mut self) -> Option[&mut T] {
         if self.len == 0 { None } else { let n = self.len - 1; self.get_mut(n) }
     }
