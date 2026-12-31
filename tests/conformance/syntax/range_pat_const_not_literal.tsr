@@ -1,0 +1,9 @@
+// expect: error E0016
+// §6.2 条項 3b：範囲の端点の定数は、値がリテラルに畳み込めなければならない
+fn limit() -> i32 {
+    3
+}
+const C: i32 = limit()
+fn main() {
+    let _ = matches(2, C..=5)
+}

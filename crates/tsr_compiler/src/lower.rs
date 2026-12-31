@@ -515,6 +515,80 @@ impl<'t> Lowerer<'t> {
 
     // ---------------- patterns ----------------
 
+    /// パターンに書いた定数の式（リテラル・符号・const・型の関連定数・整数の四則演算）を値に畳み込む（§6.2）。
+    /// 値は呼んだ定数の型の接尾辞を付けたリテラルにする（型の検査はリテラルと同じ）
+    fn fold_pat_const(&self, e: &ast::Expr, depth: u32) -> Option<(ast::Lit, bool)> {
+        if depth > 32 {
+            return None;
+        }
+        if let Some(l) = lit_of(e) {
+            return Some(l);
+        }
+        match &e.kind {
+            ast::ExprKind::Unary(ast::UnOp::Neg, x) => match self.fold_pat_const(x, depth + 1)? {
+                (l @ (ast::Lit::Int(..) | ast::Lit::Float(..)), n) => Some((l, !n)),
+                _ => None,
+            },
+            ast::ExprKind::Binary(op, a, b) => {
+                let (ast::Lit::Int(av, asuf), an) = self.fold_pat_const(a, depth + 1)? else { return None };
+                let (ast::Lit::Int(bv, bsuf), bn) = self.fold_pat_const(b, depth + 1)? else { return None };
+                let to_i = |v: u128, n: bool| -> Option<i128> {
+                    let x = i128::try_from(v).ok()?;
+                    Some(if n { -x } else { x })
+                };
+                let (x, y) = (to_i(av, an)?, to_i(bv, bn)?);
+                let r = match op {
+                    ast::BinOp::Add => x.checked_add(y)?,
+                    ast::BinOp::Sub => x.checked_sub(y)?,
+                    ast::BinOp::Mul => x.checked_mul(y)?,
+                    ast::BinOp::Div if y != 0 => x.checked_div(y)?,
+                    ast::BinOp::Rem if y != 0 => x.checked_rem(y)?,
+                    ast::BinOp::Shl if (0..128).contains(&y) => x.checked_shl(y as u32)?,
+                    ast::BinOp::Shr if (0..128).contains(&y) => x >> y,
+                    _ => return None,
+                };
+                Some((ast::Lit::Int(r.unsigned_abs(), asuf.or(bsuf)), r < 0))
+            }
+            ast::ExprKind::Name(_) | ast::ExprKind::Field(..) | ast::ExprKind::SelfType => {
+                let cd = self.pat_const_def(e)?;
+                let DefAst::Const(c) = &self.tcx.def(cd).ast else { return None };
+                if !c.has_value || self.tcx.def(cd).kind != DefKind::Const {
+                    return None;
+                }
+                let sub = Lowerer::new(self.tcx, cd);
+                let (l, n) = sub.fold_pat_const(&c.value, depth + 1)?;
+                let l = match (l, self.tcx.const_tys.get(&cd).map(|t| t.kind().clone())) {
+                    (ast::Lit::Int(v, _), Some(TyKind::Int(i))) => ast::Lit::Int(v, Some(i.name().to_string())),
+                    (l, _) => l,
+                };
+                Some((l, n))
+            }
+            _ => None,
+        }
+    }
+
+    /// パターンに書いたパスが指す定数（const、型の固有の関連定数 `i32.MIN`）
+    fn pat_const_def(&self, e: &ast::Expr) -> Option<DefId> {
+        match self.classify(e)? {
+            Target::Value(Res::Def(d), _) if self.tcx.def(d).kind == DefKind::Const => Some(d),
+            Target::TypeRelative(ty, name, None) => {
+                let st = simplify_ty(&ty)?;
+                for imp in self.tcx.inherent_impls.get(&st).cloned().unwrap_or_default() {
+                    if self.tcx.impls[&imp].self_ty != ty {
+                        continue;
+                    }
+                    if let Some(cd) = self.tcx.impls[&imp].items.get(&name.name).copied() {
+                        if self.tcx.def(cd).kind == DefKind::Const {
+                            return Some(cd);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn lower_pat(&mut self, p: &ast::Pat) -> PatId {
         let kind = match &p.kind {
             ast::PatKind::Wild => PatKind::Wild,
@@ -541,14 +615,14 @@ impl<'t> Lowerer<'t> {
                 let local = self.new_local_ref(&name.name, *mutable, *by_ref, name.span);
                 PatKind::Binding { local, sub: None }
             }
-            ast::PatKind::Lit(e) => match lit_of(e) {
+            ast::PatKind::Lit(e) => match self.fold_pat_const(e, 0) {
                 Some(l) => PatKind::Lit(l.0, l.1),
                 None => {
                     self.err(Diagnostic::error("E0016", "syntax-bad-pattern-literal").span(e.span));
                     PatKind::Error
                 }
             },
-            ast::PatKind::Range { lo, hi, inclusive } => match (lo.as_ref().map(|e| lit_of(e)), hi.as_ref().map(|e| lit_of(e))) {
+            ast::PatKind::Range { lo, hi, inclusive } => match (lo.as_ref().map(|e| self.fold_pat_const(e, 0)), hi.as_ref().map(|e| self.fold_pat_const(e, 0))) {
                 (Some(None), _) | (_, Some(None)) | (None, None) => {
                     self.err(Diagnostic::error("E0016", "syntax-bad-pattern-literal").span(p.span));
                     PatKind::Error
@@ -568,6 +642,18 @@ impl<'t> Lowerer<'t> {
                 PatKind::Tuple(v, rest)
             }
             ast::PatKind::Path(path) => {
+                // 型の関連定数（`u8.MAX`・`Self.LIMIT`）：値に畳み込んでリテラルのパターンにする（§6.2）
+                let e = self.path_from_ast(path);
+                if let Some(Target::TypeRelative(..)) = self.classify(&e) {
+                    match self.fold_pat_const(&e, 0) {
+                        Some(l) => return self.add_pat(PatKind::Lit(l.0, l.1), p.span),
+                        None if self.pat_const_def(&e).is_some() => {
+                            self.err(Diagnostic::error("E0016", "syntax-bad-pattern-literal").span(p.span));
+                            return self.add_pat(PatKind::Error, p.span);
+                        }
+                        None => {}
+                    }
+                }
                 let (res, _) = self.resolve_ctor_path(path);
                 PatKind::Path(res)
             }

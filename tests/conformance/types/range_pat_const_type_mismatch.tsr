@@ -1,0 +1,7 @@
+// expect: error E2001
+// §6.2 条項 3b：整数の定数は宣言した型を持つ
+const LO: u8 = 1
+fn main() {
+    let x = 3i32
+    let _ = matches(x, LO..=5)
+}

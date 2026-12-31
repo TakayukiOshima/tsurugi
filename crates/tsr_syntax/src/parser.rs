@@ -1496,13 +1496,49 @@ impl<'a> Parser<'a> {
         matches!(self.peek_n(n), K::Int | K::Float | K::Char | K::Byte | K::Minus)
     }
 
+    /// 範囲のパターンの端：リテラルのほか、定数・関連定数のパス（`LO`・`i32.MIN`・`m.LIMIT`。§6.2）
+    fn range_pat_end_follows(&self, n: usize) -> bool {
+        self.range_pat_bound_follows(n) || matches!(self.peek_n(n), K::Ident | K::RawIdent | K::KwSelfType)
+    }
+
     fn lit_pat_expr(&mut self) -> PResult<Expr> {
         let lo = self.span();
         if self.eat(K::Minus) {
-            let e = self.primary()?;
+            let e = self.lit_pat_expr()?;
             return Ok(Expr { kind: ExprKind::Unary(UnOp::Neg, Box::new(e)), span: lo.to(self.prev_span()) });
         }
+        if matches!(self.peek(), K::Ident | K::RawIdent | K::KwSelfType) {
+            let path = self.path_ty()?;
+            return Ok(Self::path_to_expr(&path));
+        }
         self.primary()
+    }
+
+    /// パス `a.b.C` を名前とフィールドの式の連なりにする（名前解決で定数として解決する）
+    fn path_to_expr(path: &Path) -> Expr {
+        let mut e: Option<Expr> = None;
+        for seg in &path.segments {
+            e = Some(match e.take() {
+                None if seg.ident.name == "Self" => Expr { kind: ExprKind::SelfType, span: seg.ident.span },
+                None => Expr { kind: ExprKind::Name(seg.ident.clone()), span: seg.ident.span },
+                Some(b) => {
+                    let sp = b.span.to(seg.ident.span);
+                    Expr { kind: ExprKind::Field(Box::new(b), seg.ident.clone()), span: sp }
+                }
+            });
+        }
+        e.unwrap()
+    }
+
+    /// 下端を読んだ後の `..`・`..=` と上端（`..=` では上端を省けない：E0019）
+    fn range_pat_rest(&mut self, lo_e: Expr) -> PResult<PatKind> {
+        let inclusive = self.bump().kind == K::DotDotEq;
+        if inclusive && !self.range_pat_end_follows(0) {
+            let sp = self.prev_span();
+            self.errors.push(Diagnostic::error("E0019", "syntax-range-pattern-no-end").span(sp));
+        }
+        let hi = if !self.range_pat_end_follows(0) { None } else { Some(Box::new(self.lit_pat_expr()?)) };
+        Ok(PatKind::Range { lo: Some(Box::new(lo_e)), hi, inclusive })
     }
 
     /// `ref` に名前か `mut 名前` が続くか（`ref` は束縛のパターンの先頭でだけキーワード）
@@ -1528,6 +1564,10 @@ impl<'a> Parser<'a> {
             // `..=9`・`..9`：下端を省いた範囲のパターン（`..` の後に値がなければ残りのパターン）
             K::DotDotEq => {
                 self.bump();
+                if !self.range_pat_end_follows(0) {
+                    self.expected("pattern");
+                    return Err(());
+                }
                 let hi = self.lit_pat_expr()?;
                 PatKind::Range { lo: None, hi: Some(Box::new(hi)), inclusive: true }
             }
@@ -1613,20 +1653,20 @@ impl<'a> Parser<'a> {
             K::Int | K::Float | K::Str | K::RawStr | K::Char | K::Byte | K::KwTrue | K::KwFalse | K::Minus => {
                 let e = self.lit_pat_expr()?;
                 if self.at(K::DotDot) || self.at(K::DotDotEq) {
-                    let inclusive = self.bump().kind == K::DotDotEq;
-                    // `1..`：上端を省いた範囲（`..=` では上端を省けない：E0019）
-                    if inclusive && !self.range_pat_bound_follows(0) {
-                        let sp = self.prev_span();
-                        self.errors.push(Diagnostic::error("E0019", "syntax-range-pattern-no-end").span(sp));
-                    }
-                    let hi = if !self.range_pat_bound_follows(0) { None } else { Some(Box::new(self.lit_pat_expr()?)) };
-                    PatKind::Range { lo: Some(Box::new(e)), hi, inclusive }
+                    // `1..`：上端を省いた範囲
+                    self.range_pat_rest(e)?
                 } else {
                     PatKind::Lit(Box::new(e))
                 }
             }
             K::Ident | K::KwSelfType | K::RawIdent => {
                 let path = self.path_ty()?;
+                // 定数・関連定数を下端とする範囲（`LO..=HI`・`i32.MIN..=-1`。§6.2）
+                if (self.at(K::DotDot) || self.at(K::DotDotEq)) && path.segments.iter().all(|s| s.args.is_none()) {
+                    let e = Self::path_to_expr(&path);
+                    let k = self.range_pat_rest(e)?;
+                    return Ok(Pat { kind: k, span: lo.to(self.prev_span()) });
+                }
                 if self.at(K::LParen) {
                     self.bump();
                     let mut elems = vec![];
