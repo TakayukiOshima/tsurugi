@@ -1,0 +1,9 @@
+// expect: error E2025
+// §8.7 条項 3b：値の型 V にだけ Add の実装があるとき、&V どうしの + は使えない（参照外しはしない）
+struct V { x: i32 }
+impl std.ops.Add for V { type Output = V; fn add(self, o: V) -> V { V { x: self.x + o.x } } }
+fn main() {
+    let a = V { x: 1 }
+    let b = V { x: 2 }
+    let c = &a + &b
+}

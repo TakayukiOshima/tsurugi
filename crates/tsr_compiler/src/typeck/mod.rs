@@ -2890,7 +2890,7 @@ impl<'a> FnCtxt<'a> {
                 match s.kind() {
                     TyKind::Bool | TyKind::Int(_) | TyKind::Infer(InferTy::Int(_)) | TyKind::Error => t,
                     // 演算子のトレイト Not（§8.7）
-                    TyKind::Adt(..) | TyKind::Param(..) | TyKind::Opaque(..) => match self.lookup_unary_trait("Not", "not", &s, self.span(e)) {
+                    _ if self.is_overloadable(&s) => match self.lookup_unary_trait("Not", "not", &s, self.span(e)) {
                         Some((k, out)) => {
                             self.res.op_kinds.insert(e, k);
                             out
@@ -2942,7 +2942,7 @@ impl<'a> FnCtxt<'a> {
                 self.err(Diagnostic::error("E2004", "typeck-neg-unsigned").arg("ty", i.name()).span(self.span(e)));
             }
             TyKind::Int(_) | TyKind::Float(_) | TyKind::Infer(InferTy::Int(_) | InferTy::Float(_)) | TyKind::Error => {}
-            TyKind::Adt(..) | TyKind::Param(..) | TyKind::Opaque(..) => {
+            _ if self.is_overloadable(&s) => {
                 let (k, out) = self.lookup_unary_trait("Neg", "neg", &s, self.span(e))?;
                 self.res.op_kinds.insert(e, k);
                 return Some(out);
@@ -3077,8 +3077,13 @@ impl<'a> FnCtxt<'a> {
     }
 
     /// 演算子のトレイトで扱う型（ユーザー定義の型・型引数など）か
-    fn is_overloadable(t: &Ty) -> bool {
-        matches!(t.kind(), TyKind::Adt(..) | TyKind::Param(..) | TyKind::Opaque(..) | TyKind::Projection(..) | TyKind::Dyn(..))
+    fn is_overloadable(&self, t: &Ty) -> bool {
+        match t.kind() {
+            TyKind::Adt(..) | TyKind::Param(..) | TyKind::Opaque(..) | TyKind::Projection(..) | TyKind::Dyn(..) => true,
+            // 参照型への実装（`impl Add for &V`。§8.7）：参照の先がユーザー定義の型など
+            TyKind::Ref(_, _, inner) => self.is_overloadable(&self.inf.shallow(inner)),
+            _ => false,
+        }
     }
 
     /// 比較の両辺の型が（参照を同じ深さだけ外しても）一致しないとき、両辺をそれぞれ参照外し
@@ -3206,7 +3211,7 @@ impl<'a> FnCtxt<'a> {
                 let ls = self.shallow(&lt);
                 let shift = matches!(op, BinOp::Shl | BinOp::Shr);
                 // 演算子のトレイト（§8.7）：左辺がユーザー定義の型・型引数など
-                if Self::is_overloadable(&ls) {
+                if self.is_overloadable(&ls) {
                     let rt0 = self.check_expr_with(b, Expect::Has(lt.clone()));
                     let rt = self.auto_deref_prim(b, &rt0);
                     return match self.lookup_op_trait_coerced(op, &ls, b, &rt, span, false) {
@@ -3227,7 +3232,7 @@ impl<'a> FnCtxt<'a> {
                 let rt = self.auto_deref_prim(b, &rt0);
                 let rs = self.shallow(&rt);
                 // 左辺がプリミティブ型で右辺がユーザー定義の型（`2.0 * v`）：左辺の型の実装を探す
-                if Self::is_overloadable(&rs) && !ls.is_error() {
+                if self.is_overloadable(&rs) && !ls.is_error() {
                     return match self.lookup_op_trait(op, &ls, &rs, span, false) {
                         Some((k, out)) => {
                             self.res.op_kinds.insert(e, k);

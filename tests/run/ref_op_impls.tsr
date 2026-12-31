@@ -1,0 +1,45 @@
+// §8.7：参照型への演算子の実装（`impl Add for &V`）。`&a + &b`・`-&a`・`!&f` と、値・参照の組合せ
+use std.ops.{Add, Sub, Mul, Neg, Not}
+
+@derive(Debug, Clone)
+struct V { x: i64, y: i64 }
+
+impl Add for V { type Output = V; fn add(self, o: V) -> V { V { x: self.x + o.x, y: self.y + o.y } } }
+impl['a] Add[&'a V] for V { type Output = V; fn add(self, o: &'a V) -> V { V { x: self.x + o.x, y: self.y + o.y } } }
+impl['a] Add[V] for &'a V { type Output = V; fn add(self, o: V) -> V { V { x: self.x + o.x, y: self.y + o.y } } }
+impl['a, 'b] Add[&'b V] for &'a V { type Output = V; fn add(self, o: &'b V) -> V { V { x: self.x + o.x, y: self.y + o.y } } }
+impl['a] Sub for &'a V { type Output = V; fn sub(self, o: &'a V) -> V { V { x: self.x - o.x, y: self.y - o.y } } }
+impl['a] Mul[i64] for &'a V { type Output = V; fn mul(self, k: i64) -> V { V { x: self.x * k, y: self.y * k } } }
+impl['a] Neg for &'a V { type Output = V; fn neg(self) -> V { V { x: -self.x, y: -self.y } } }
+
+@derive(Debug, Clone, Copy)
+struct Flag(bool)
+impl['a] Not for &'a Flag { type Output = Flag; fn not(self) -> Flag { Flag(!self.0) } }
+
+// 参照の演算子を境界に持つジェネリックな関数
+fn add_refs[T](a: &T, b: &T) -> T where for['r] &'r T: Add[&'r T, Output = T] { a + b }
+
+fn main() {
+    let a = V { x: 1, y: 2 }
+    let b = V { x: 10, y: 20 }
+    println("{:?}", &a + &b)
+    println("{:?}", &a + b.clone())
+    println("{:?}", a.clone() + &b)
+    println("{:?}", a.clone() + b.clone())
+    println("{:?}", &b - &a)
+    println("{:?}", &a * 3)
+    println("{:?}", -&a)
+    let r = &a
+    println("{:?} {:?}", r + r, -r)
+    let vs = [V { x: 1, y: 1 }, V { x: 2, y: 2 }, V { x: 3, y: 3 }]
+    let mut acc = V { x: 0, y: 0 }
+    for v in vs.iter() { acc = &acc + v }
+    println("{:?}", acc)
+    println("{:?}", !&Flag(true))
+    println("{:?}", add_refs(&a, &b))
+    // 数値への参照はこれまでどおり
+    let (n3, n4) = (3, 4)
+    let (i, j) = (&n3, &n4)
+    println("{} {}", i + j, -i)
+    println("{:?}", a)
+}
