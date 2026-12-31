@@ -1,0 +1,7 @@
+[hé] [llo, world]
+None None Some(("héllo, world", ""))
+key value
+Some(([1], [2, 3, 4])) None
+[4, 2, 0, 4] true
+tsr rst >tsr
+[exit 0]

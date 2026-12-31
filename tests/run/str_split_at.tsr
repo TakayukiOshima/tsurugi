@@ -1,0 +1,28 @@
+// §13.5：str.split_at・split_at_checked、スライスの split_at_checked・split_at_mut_checked（§13.5d）、
+// &char の反復子からの String（§13.7）
+fn main() {
+    let s = "héllo, world"
+    let (a, b) = s.split_at(3)
+    println("[{}] [{}]", a, b)
+    println("{:?} {:?} {:?}", s.split_at_checked(2), s.split_at_checked(99), s.split_at_checked(s.len()))
+    let owned = String.from("key=value")
+    let i = owned.find("=").unwrap()
+    let (k, v) = owned.split_at(i)
+    println("{} {}", k, &v[1..])
+
+    let mut a = [1, 2, 3, 4]
+    println("{:?} {:?}", a.as_slice().split_at_checked(1), a.as_slice().split_at_checked(5))
+    if let Some((x, y)) = a.as_mut_slice().split_at_mut_checked(2) {
+        x[0] = y[1]
+        y[0] = 0
+    }
+    let none = a.as_mut_slice().split_at_mut_checked(9).is_none()
+    println("{:?} {}", a, none)
+
+    let cs = Vec.from(['t', 's', 'r'])
+    let word: String = cs.iter().collect()
+    let rev: String = cs.iter().rev().collect()
+    let mut more = String.from(">")
+    more.extend(cs.iter())
+    println("{} {} {}", word, rev, more)
+}

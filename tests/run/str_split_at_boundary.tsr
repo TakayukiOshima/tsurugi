@@ -1,0 +1,7 @@
+// §13.5：split_at の位置が文字の境界でなければパニック
+fn main() {
+    let s = "héllo"
+    println("{:?}", s.split_at_checked(2))
+    let (a, _) = s.split_at(2)
+    println("unreachable {}", a)
+}

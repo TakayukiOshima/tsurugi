@@ -242,6 +242,13 @@ impl std.iter.FromIterator[char] for String {
         s
     }
 }
+impl['a] std.iter.FromIterator[&'a char] for String {
+    fn from_iter[I: std.iter.IntoIterator[Item = &'a char]](items: I) -> String {
+        let mut s = String.new()
+        for c in items { s.push(*c) }
+        s
+    }
+}
 impl['a] std.iter.FromIterator[&'a str] for String {
     fn from_iter[I: std.iter.IntoIterator[Item = &'a str]](items: I) -> String {
         let mut s = String.new()
