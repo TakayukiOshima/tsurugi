@@ -1976,7 +1976,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
             _ => false,
         };
         let callee_never = match fty.kind() {
-            TyKind::FnDef(d, _) => self.tcx().fn_sig(*d).output.is_never(),
+            TyKind::FnDef(d, _) => self.tcx().fn_sigs.get(d).is_some_and(|s| s.output.is_never()),
             TyKind::FnPtr(s) => s.output.is_never(),
             _ => false,
         };

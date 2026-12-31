@@ -1,0 +1,40 @@
+// §5.10 条項 5.10：構築子を関数の値として使う
+enum Shape {
+    Circle(i32),
+    Rect(i32, i32),
+}
+struct Meters(f64)
+struct Wrap[T](T)
+
+fn apply(f: fn(i32) -> Shape, n: i32) -> Shape { f(n) }
+fn twice[F: Fn(i32) -> Shape](f: F) -> (Shape, Shape) { (f(1), f(2)) }
+fn show(s: &Shape) -> String {
+    match s {
+        Shape.Circle(r) => format("circle {}", r),
+        Shape.Rect(w, h) => format("rect {}x{}", w, h),
+    }
+}
+
+fn main() {
+    let opts: Vec[Option[i32]] = Vec.from([1, 2, 3]).into_iter().map(Some).collect()
+    println("{:?}", opts)
+    let oks: Vec[Result[String, i32]] = Vec.from([String.from("a")]).into_iter().map(Ok).collect()
+    println("{:?}", oks)
+    println("{}", show(&apply(Shape.Circle, 5)))
+    let (a, b) = twice(Shape.Circle)
+    println("{} {}", show(&a), show(&b))
+    let rect: fn(i32, i32) -> Shape = Shape.Rect
+    println("{}", show(&rect(2, 3)))
+    let ms: Vec[Meters] = Vec.from([1.5, 2.0]).into_iter().map(Meters).collect()
+    println("{}", ms[0].0 + ms[1].0)
+    let ws: Vec[Wrap[String]] = Vec.from([String.from("w")]).into_iter().map(Wrap).collect()
+    println("{}", ws[0].0)
+    let boxed: Box[dyn Fn(String) -> Option[String]] = Box.new(Some)
+    println("{:?}", boxed(String.from("boxed")))
+    let f = Option.Some
+    println("{:?}", f('c'))
+    // 参照を持つ構築子：結果は元の値を借用する（§8.12.3）
+    let v = Vec.from([10, 20])
+    let refs: Vec[Option[&i32]] = v.iter().map(Some).collect()
+    println("{:?} {}", refs, v.len())
+}

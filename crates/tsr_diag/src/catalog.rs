@@ -135,7 +135,14 @@ impl Catalog {
         let mut rest = tpl;
         while let Some(start) = rest.find('{') {
             out.push_str(&rest[..start]);
-            let Some(end) = rest[start..].find('}') else {
+            // 文字列リテラルの置換（`{"}"}`）は、引用符の中の `}` で終わらない
+            let after = &rest[start + 1..];
+            let lit_end = after.trim_start().strip_prefix('"').and_then(|q| q.find('"').map(|i| start + 1 + (after.len() - q.len()) + i + 1));
+            let found = match lit_end {
+                Some(e) => rest[e..].find('}').map(|i| e - start + i),
+                None => rest[start..].find('}'),
+            };
+            let Some(end) = found else {
                 out.push_str(&rest[start..]);
                 rest = "";
                 break;

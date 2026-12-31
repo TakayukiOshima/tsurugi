@@ -1,0 +1,8 @@
+// expect: error E3006
+// §8.12.3 条項 2：Vec.from_iter の結果は元の値を借用する
+fn main() {
+    let v = Vec.from([1, 2])
+    let refs: Vec[&i32] = Vec.from_iter(v.iter())
+    let moved = v
+    println("{:?} {:?}", refs, moved)
+}
