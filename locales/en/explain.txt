@@ -117,6 +117,7 @@ The same value was borrowed mutably twice at the same time.
 
 ## E3020
 A function returns data with a shorter lifetime than its signature promises. Fix the lifetime annotations.
+A closure that stores an argument reference in a captured value (`|x| out.push(x)`) is accepted only where it is called with the caller's references (a generic call whose `Fn` bound names them, such as `for_each`, or a direct call). Under a higher-ranked bound (`F: Fn(&T)`) or as `dyn Fn(&T)` each call gets a fresh lifetime, so store owned values instead (§8.12.2).
 
 ## E4001
 A `comptime` block used a run-time local variable.

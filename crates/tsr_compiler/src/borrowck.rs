@@ -525,6 +525,10 @@ pub struct Checker<'a> {
     scope_closure: bool,
     /// 戻り値の位置の `impl Trait` を持つ関数：中身の型の領域が含むべき普遍領域（関数のどのライフタイム引数にも含まれる。§8.13）
     opaque_region: Option<u32>,
+    /// この本体で作った、引数と捕捉した値の間に関係を求めるクロージャ（§8.12.2）
+    closure_made: Vec<((DefId, u32), Span)>,
+    /// そのうち、呼ばれる場所の引数の型が分かり、関係を課したもの
+    closure_discharged: HashSet<(DefId, u32)>,
 }
 
 thread_local! {
@@ -532,6 +536,36 @@ thread_local! {
     /// クロージャ（本体の所有者, 式）の、捕捉した値の型に現れるトレイトオブジェクトのライフタイムのうち、
     /// 本体が 'static を要求するもの：(捕捉の番号, その型の中で何番目の dyn か)（§8.10.5）
     static CLOSURE_DYN_STATIC: std::cell::RefCell<HashMap<(DefId, u32), Vec<(usize, usize)>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// クロージャの本体が求める領域の位置：引数 p の型の k 番目の領域、捕捉した値 j の型の m 番目の領域
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RLoc {
+    Param(usize, usize),
+    Up(usize, usize),
+}
+
+/// クロージャの本体が、引数の参照と捕捉した値の中の参照の間に求める関係（a ⊇ b。§8.12.2）と、各引数の型の領域の数
+#[derive(Clone, Debug, Default)]
+struct ClosureReqs {
+    reqs: Vec<(RLoc, RLoc)>,
+    param_counts: Vec<usize>,
+}
+
+thread_local! {
+    static CLOSURE_REQ: std::cell::RefCell<HashMap<(DefId, u32), ClosureReqs>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// クロージャの本体が求める、引数と捕捉した値の間の領域の関係（まだ検査していなければ診断を出さずに検査する）
+fn closure_reqs(tcx: &Tcx, key: (DefId, u32)) -> ClosureReqs {
+    if let Some(v) = CLOSURE_REQ.with(|m| m.borrow().get(&key).cloned()) {
+        return v;
+    }
+    if let Some(b) = tcx.mir_sub.get(&key).cloned() {
+        CLOSURE_REQ.with(|m| m.borrow_mut().insert(key, ClosureReqs::default()));
+        run_checker(tcx, &b, true);
+    }
+    CLOSURE_REQ.with(|m| m.borrow().get(&key).cloned()).unwrap_or_default()
 }
 
 thread_local! {
@@ -654,6 +688,19 @@ fn fn_def_flow(tcx: &Tcx, d: DefId) -> Vec<bool> {
             hit
         })
         .collect()
+}
+
+/// 参照を含みえない型（領域・型引数・射影・不透明な型・トレイトオブジェクト・関数を含まない）
+fn plain_ty(t: &Ty) -> bool {
+    let mut rs = vec![];
+    crate::collect::collect_regions(t, &mut rs);
+    let mut ok = rs.is_empty();
+    t.walk(&mut |x| {
+        if matches!(x.kind(), TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) | TyKind::Dyn(..) | TyKind::Closure(..) | TyKind::FnPtr(_) | TyKind::Infer(_)) {
+            ok = false;
+        }
+    });
+    ok
 }
 
 /// 参照・Box を外した中身
@@ -1131,8 +1178,72 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// 型 src の中のクロージャが、引数の型 ins（None なら分からない：高階とみなす）で呼ばれる。クロージャの本体が
+    /// 引数の参照と捕捉した値の中の参照の間に求める関係を、呼ぶ側の領域に課す。引数の領域が高階
+    /// （呼出しごとに選ばれる）なのに、捕捉した値より長く生きることを求めていればエラー（§8.12.2）
+    fn discharge_closure_reqs(&mut self, src: &Ty, ins: Option<&[Ty]>, span: Span) {
+        let mut cls = vec![];
+        src.walk(&mut |x| {
+            if let (TyKind::Closure(d, e, _), Some(ups)) = (x.kind(), x.closure_upvars()) {
+                cls.push(((*d, *e), ups));
+            }
+        });
+        for (key, ups) in cls {
+            let cr = closure_reqs(self.tcx, key);
+            if cr.reqs.is_empty() {
+                continue;
+            }
+            self.closure_discharged.insert(key);
+            let regs = |t: &Ty| {
+                let mut v = vec![];
+                crate::collect::collect_regions(t, &mut v);
+                v
+            };
+            let up_rs: Vec<Vec<Region>> = ups.iter().map(regs).collect();
+            let in_rs: Option<Vec<Vec<Region>>> = ins.map(|ins| ins.iter().map(regs).collect());
+            // 位置 → 呼ぶ側の領域（引数の型の形が本体と違えば、その引数のすべての領域）
+            let at = |l: RLoc| -> Vec<Region> {
+                match l {
+                    RLoc::Up(j, m) => up_rs.get(j).and_then(|v| v.get(m)).copied().into_iter().collect(),
+                    RLoc::Param(p, k) => match in_rs.as_ref().and_then(|v| v.get(p)) {
+                        Some(v) if Some(&v.len()) == cr.param_counts.get(p) => vec![v[k]],
+                        Some(v) => v.clone(),
+                        None => vec![Region::Late(0)],
+                    },
+                }
+            };
+            let mut bad = false;
+            for (a, b) in &cr.reqs {
+                for rb in at(*b) {
+                    // 高階の引数の領域は呼出しの間だけ有効：捕捉した値の中の参照はそれより長く生きる
+                    if matches!(rb, Region::Late(_) | Region::Erased) {
+                        continue;
+                    }
+                    for ra in at(*a) {
+                        match ra {
+                            Region::Late(_) => bad = true,
+                            Region::Erased => {}
+                            _ => self.outlives(ra, rb),
+                        }
+                    }
+                }
+            }
+            if bad {
+                let d = Diagnostic::error("E3020", "borrowck-closure-param-escapes").span(span).note("borrowck-closure-param-escapes.note");
+                self.err(d, "E3020");
+            }
+        }
+    }
+
     /// 値を型 dst の場所に置くときの検査（関数ポインタ・dyn Fn の高階のシグネチャ）
     fn check_callable_flow(&mut self, op: Option<&Operand>, src: &Ty, dst: &Ty, span: Span) {
+        // dyn Fn に変換したクロージャは、dyn のシグネチャの引数の型で呼ばれる（§8.12.2）
+        if let TyKind::Dyn(d, ..) = peel_callable(dst, self.tcx).kind() {
+            if self.tcx.fn_trait_kind(*d).is_some() {
+                // dyn Fn の引数のライフタイムは高階とみなす（ここでの型は領域を付け直してあり、束縛が分からない）
+                self.discharge_closure_reqs(src, None, span);
+            }
+        }
         if let Some(m) = self.required_mask(dst) {
             if !matches!(peel_callable(dst, self.tcx).kind(), TyKind::Param(..)) {
                 self.check_flow_into(op, src, &m, span);
@@ -1375,6 +1486,11 @@ impl<'a> Checker<'a> {
             }
             Rvalue::Aggregate(AggKind::Tuple, ops) => {
                 // クロージャの本体が、捕捉した値の中のトレイトオブジェクトに 'static を要求する（§8.10.5）
+                if let TyKind::Closure(d, e, _) = dest_ty.kind() {
+                    if !closure_reqs(self.tcx, (*d, *e)).reqs.is_empty() {
+                        self.closure_made.push(((*d, *e), span));
+                    }
+                }
                 if let (TyKind::Closure(d, e, _), Some(ups)) = (dest_ty.kind(), dest_ty.closure_upvars()) {
                     if ups.iter().any(|u| !dyn_regions(u).is_empty()) {
                         for (i, k) in closure_dyn_static(self.tcx, (*d, *e)) {
@@ -1510,6 +1626,18 @@ impl<'a> Checker<'a> {
                     let op = args.iter().zip(sig.inputs.iter()).find(|(_, f)| **f == tr.self_ty()).map(|(a, _)| a.clone());
                     self.check_flow_into(op.as_ref(), &self_ty, &m, span);
                 }
+                // 型引数に課した Fn 境界の引数の型で、渡したクロージャが呼ばれる（§8.12.2）
+                for p in self.tcx.all_predicates(d) {
+                    let Predicate::Trait(tr) = p else { continue };
+                    if self.tcx.fn_trait_kind(tr.def).is_none() {
+                        continue;
+                    }
+                    let Some(GenericArg::Ty(a)) = tr.substs.get(1) else { continue };
+                    let TyKind::Tuple(ins) = a.kind() else { continue };
+                    let self_ty = subst(&tr.self_ty(), &s);
+                    let ins: Vec<Ty> = ins.iter().map(|t| self.tcx.normalize_concrete_env(&subst(t, &s), &self.env)).collect();
+                    self.discharge_closure_reqs(&self_ty, Some(&ins), span);
+                }
                 let out = self.tcx.normalize_concrete_env(&subst(&sig.output, &s), &self.env);
                 self.relate(&out, &dest_ty, false, 0);
                 // 呼出し先の `'b: 'a` 制約：渡したライフタイムの間に同じ関係が成り立たなければならない（§7.8）
@@ -1572,10 +1700,17 @@ impl<'a> Checker<'a> {
                 }
                 // 型引数にクロージャがあれば、戻り値はクロージャが捕捉した参照から作られうる
                 // （`apply(|| &v[0])` の結果は v を借用している）
+                // 戻り値が参照を含みえないクロージャ（`|w| seen.insert(*w)` は bool を返す）は、呼んでも捕捉した参照を返さない
+                let tcx = self.tcx;
                 let mut cap_rs = vec![];
                 for a in s.iter() {
                     if let GenericArg::Ty(t) = a {
                         t.walk(&mut |x| {
+                            if let TyKind::Closure(cd, ce, _) = x.kind() {
+                                if tcx.mir_sub.get(&(*cd, *ce)).is_some_and(|b| plain_ty(&b.locals[0].ty)) {
+                                    return;
+                                }
+                            }
                             if let Some(ups) = x.closure_upvars() {
                                 for u in ups {
                                     Self::regions_of(&u, &mut cap_rs);
@@ -1612,6 +1747,11 @@ impl<'a> Checker<'a> {
                 };
                 if !matches!(callee.kind(), TyKind::FnPtr(_)) {
                     Self::regions_of(&callee, &mut ins);
+                }
+                // クロージャを直接呼ぶ：渡した引数の型で関係を課す（§8.12.2）
+                if matches!(peel_callable(&callee, self.tcx).kind(), TyKind::Closure(..)) {
+                    let ats: Vec<Ty> = args.iter().map(|a| self.operand_ty_r(a)).collect();
+                    self.discharge_closure_reqs(&peel_callable(&callee, self.tcx), Some(&ats), span);
                 }
                 let flow = self.late_flow(func, args.len());
                 for (k, a) in args.iter().enumerate() {
@@ -1857,6 +1997,8 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         dyn_static: HashSet::new(),
         scope_closure: false,
         opaque_region: None,
+        closure_made: vec![],
+        closure_discharged: HashSet::new(),
     };
     ck.rcx.nvars = 1;
     // 普遍領域：関数の（親を含む）ライフタイム引数
@@ -1889,6 +2031,9 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
     let mut env_region: Option<u32> = None;
     let mut scope_envs: HashSet<u32> = HashSet::new();
     let mut env_dyn: HashMap<u32, (usize, usize)> = HashMap::new();
+    // クロージャの引数・捕捉した値の型の中の普遍領域の位置（§8.12.2）
+    let mut rloc: HashMap<u32, RLoc> = HashMap::new();
+    let mut param_counts: Vec<usize> = vec![];
     let closure_sig_tys: Option<(Vec<Ty>, Ty)> = if let BodyKind::Closure(_) = body.kind {
         let mut fold_u = |t: &Ty, ck: &mut Checker| -> (Ty, Vec<u32>) {
             struct U<'b, 'c>(&'b mut Checker<'c>, Vec<u32>, u32);
@@ -1928,6 +2073,14 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
             let (t, mut rs) = fold_u(&body.locals[a as usize].ty, &mut ck);
             if !(has_env && a == 1) {
                 param_rs.push(rs.clone());
+                let mut v = vec![];
+                crate::collect::collect_regions(&t, &mut v);
+                for (k, r) in v.iter().enumerate() {
+                    if let Region::Var(x) = r {
+                        rloc.insert(*x, RLoc::Param(param_counts.len(), k));
+                    }
+                }
+                param_counts.push(v.len());
             }
             // 環境への参照（&self に当たる）の領域は戻り値に紐づけない：戻り値は捕捉した参照の先は指せるが、
             // 値で捕捉した変数（環境そのもの）は指せない。環境は呼出しの後に解放されうる
@@ -2033,6 +2186,13 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
                 _ => t.closure_upvars(),
             }) {
                 for (i, u) in ups.iter().enumerate() {
+                    let mut v = vec![];
+                    crate::collect::collect_regions(u, &mut v);
+                    for (m, r) in v.iter().enumerate() {
+                        if let Region::Var(x) = r {
+                            rloc.entry(*x).or_insert(RLoc::Up(i, m));
+                        }
+                    }
                     for (k, r) in dyn_regions(u).into_iter().enumerate() {
                         if let Region::Var(x) = r {
                             env_dyn.insert(x, (i, k));
@@ -2134,6 +2294,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
     }
     let mut inferred = vec![];
     let mut dyn_req: Vec<(usize, usize)> = vec![];
+    let mut closure_req_list: Vec<(RLoc, RLoc)> = vec![];
     for u in 1..nu {
         for v in ends[u].iter() {
             if v == u {
@@ -2176,6 +2337,15 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
                     continue;
                 }
             }
+            // 引数の参照と捕捉した値の中の参照の間の関係は、クロージャを呼ぶ側で課す（§8.12.2）
+            if let (Some(a), Some(b)) = (rloc.get(&(u as u32)), rloc.get(&(v as u32))) {
+                if matches!((a, b), (RLoc::Param(..), RLoc::Up(..)) | (RLoc::Up(..), RLoc::Param(..))) {
+                    if !closure_req_list.contains(&(*a, *b)) {
+                        closure_req_list.push((*a, *b));
+                    }
+                    continue;
+                }
+            }
             if !quiet && v == 0 {
                 // 引数の参照が 'static を要求する位置へ流れた（`T: 'static` の型引数、トレイトオブジェクト、Any など。§7.12.3）
                 let span = tcx.def(owner).span;
@@ -2200,6 +2370,16 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
     }
     if let BodyKind::Closure(e) = body.kind {
         CLOSURE_DYN_STATIC.with(|m| m.borrow_mut().insert((owner, e), dyn_req));
+        CLOSURE_REQ.with(|m| m.borrow_mut().insert((owner, e), ClosureReqs { reqs: closure_req_list, param_counts }));
+    }
+    // 作ったクロージャのうち、どこで呼ばれるか（引数の型）が分からないもの：関係を確かめられない（§8.12.2）
+    if !quiet {
+        for (key, span) in std::mem::take(&mut ck.closure_made) {
+            if !ck.closure_discharged.contains(&key) {
+                let d = Diagnostic::error("E3020", "borrowck-closure-param-escapes").span(span).note("borrowck-closure-param-escapes.note");
+                ck.err(d, "E3020");
+            }
+        }
     }
     if !quiet {
         for e in ck.errors.drain(..) {

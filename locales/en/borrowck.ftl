@@ -66,3 +66,5 @@ borrowck-lifetime-bound-on-impl-method = a method in a trait implementation cann
     .note = calls through the trait do not check bounds that the trait's declaration lacks
 borrowck-hrtb-flow = this function or closure can return a reference made from argument { $arg }, which the higher-ranked signature does not allow
     .note = in a signature such as `for['a, 'b] Fn(&'a T, &'b U) -> &'a V`, the result may only borrow from arguments whose lifetimes appear in the result type
+borrowck-closure-param-escapes = a reference passed to this closure is stored in a captured value, but the closure may be called with references that live only during the call
+    .note = the closure can keep an argument reference only when it is called with references from the caller (for example `v.iter().for_each(|x| out.push(x))`); with `dyn Fn(&T)` or `F: Fn(&T)` each call gets a fresh lifetime, so store an owned value instead
