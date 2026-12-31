@@ -1,0 +1,8 @@
+// expect: error E2051
+// §8.8 条項 4：列挙型の Default には @default を付けたバリアントが必要
+@derive(Default)
+enum Level {
+    Quiet,
+    Normal,
+}
+fn main() {}

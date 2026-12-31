@@ -11,9 +11,51 @@ use tsr_syntax::ast::{self, AttrArg, ItemKind, VariantData};
 
 const SUPPORTED: &[&str] = &["Debug", "Clone", "Copy", "Eq", "Ord", "Default", "Hash"];
 
+/// 列挙型のバリアントの属性を検査する（§8.8）：`@default` は `@derive(Default)` の列挙型のデータのないバリアントに1つだけ
+fn check_variant_attrs(tcx: &Tcx, item: &ast::Item) -> Option<String> {
+    let ItemKind::Enum(e) = &item.kind else { return None };
+    let derives_default = item.attr("derive").is_some_and(|a| a.args.iter().any(|x| matches!(x, AttrArg::Ident(t) if t.name == "Default")));
+    let mut chosen: Option<&ast::Variant> = None;
+    let mut ok = true;
+    for v in &e.variants {
+        for a in &v.attrs {
+            if a.name.name != "default" {
+                tcx.emit(Diagnostic::warning("W0006", "resolve-unknown-attr").arg("name", &a.name.name).span(a.name.span));
+                continue;
+            }
+            if !derives_default {
+                tcx.emit(Diagnostic::error("E2051", "typeck-default-attr-unused").span(a.span));
+                ok = false;
+            } else if !matches!(v.data, VariantData::Unit) {
+                tcx.emit(Diagnostic::error("E2051", "typeck-derive-default-not-unit").arg("name", &v.name.name).span(a.span));
+                ok = false;
+            } else if chosen.is_some() {
+                tcx.emit(Diagnostic::error("E2051", "typeck-derive-default-many").span(a.span));
+                ok = false;
+            } else {
+                chosen = Some(v);
+            }
+        }
+    }
+    if !derives_default || !ok {
+        return None;
+    }
+    if chosen.is_none() {
+        let sp = item.attr("derive").and_then(|a| a.args.iter().find_map(|x| match x {
+            AttrArg::Ident(t) if t.name == "Default" => Some(t.span),
+            _ => None,
+        }));
+        if let Some(sp) = sp {
+            tcx.emit(Diagnostic::error("E2051", "typeck-derive-default-no-variant").arg("name", &e.name.name).span(sp).note("typeck-derive-default-no-variant.note"));
+        }
+    }
+    chosen.map(|v| v.name.name.clone())
+}
+
 pub fn expand_derives(tcx: &Tcx, items: &[ast::Item], _file: u32) -> String {
     let mut out = String::new();
     for item in items {
+        let default_variant = check_variant_attrs(tcx, item);
         let Some(attr) = item.attr("derive") else { continue };
         let (name, generics, shape) = match &item.kind {
             ItemKind::Struct(s) if s.is_union => (s.name.name.clone(), &s.generics, Shape::Union),
@@ -38,6 +80,16 @@ pub fn expand_derives(tcx: &Tcx, items: &[ast::Item], _file: u32) -> String {
             // 共用体（§3.4a）はどのフィールドが有効か分からないので、Copy と Clone（コピーで複製する）だけを導出できる
             if matches!(shape, Shape::Union) && !matches!(tr.name.as_str(), "Copy" | "Clone") {
                 tcx.emit(Diagnostic::error("E2051", "typeck-derive-union").arg("name", &tr.name).span(tr.span));
+                continue;
+            }
+            // 列挙型の Default は `@default` を付けたバリアント（なければ導出しない。上で報告済み）
+            if tr.name == "Default" && matches!(shape, Shape::Enum(_)) {
+                let Some(v) = &default_variant else { continue };
+                let path = trait_path("Default");
+                let (params, args) = generic_text(tcx, generics, &path);
+                let _ = writeln!(out, "impl{} {} for {}{} {{", params, path, name, args);
+                let _ = writeln!(out, "    fn default() -> Self {{\n        {}.{}\n    }}", name, v);
+                out.push_str("}\n");
                 continue;
             }
             let path = trait_path(&tr.name);
@@ -348,11 +400,6 @@ fn body(tr: &str, ty: &str, shape: &Shape) -> String {
                 s.push_str("            }\n");
             }
             s.push_str("        }\n    }\n");
-        }
-        ("Default", Shape::Enum(vs)) => {
-            // 最初のバリアント（データを持たないもの）を既定値とする
-            let v = &vs[0];
-            let _ = writeln!(s, "    fn default() -> Self {{\n        {}.{}\n    }}", ty, v.name.name);
         }
         _ => {}
     }

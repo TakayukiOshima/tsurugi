@@ -1,0 +1,34 @@
+// §8.8 条項 4：列挙型の @derive(Default) は @default を付けたバリアントを既定値にする
+@derive(Debug, Default, Eq, Clone)
+enum Level {
+    Quiet,
+    @default
+    Normal,
+    Verbose(u8),
+}
+
+@derive(Debug, Default)
+enum Slot[T] {
+    @default Empty,
+    Full(T),
+}
+
+@derive(Debug, Default)
+struct Config {
+    level: Level,
+    slot: Slot[String],
+    retries: u32,
+}
+
+fn main() {
+    let l: Level = Default.default()
+    println("{:?} {}", l, l == Level.Normal)
+    let s: Slot[i32] = Slot.default()
+    println("{:?}", s)
+    let c = Config.default()
+    println("{:?}", c)
+    let mut levels: Vec[Level] = Vec.new()
+    levels.resize(2, Level.default())
+    levels.push(Level.Verbose(3))
+    println("{:?}", levels)
+}

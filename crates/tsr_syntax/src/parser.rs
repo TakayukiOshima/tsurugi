@@ -1144,6 +1144,12 @@ impl<'a> Parser<'a> {
             if self.at(K::RBrace) {
                 break;
             }
+            // バリアントの属性（`@default`。§8.8）
+            let mut attrs = vec![];
+            while self.at(K::At) {
+                attrs.push(self.attr()?);
+                while self.eat(K::Newline) {}
+            }
             let vname = self.ident()?;
             let data = if self.at(K::LParen) {
                 VariantData::Tuple(self.fields_tuple()?)
@@ -1155,7 +1161,7 @@ impl<'a> Parser<'a> {
             // 判別値の明示 `A = 式`（§3.4.1）
             let discr = if self.eat(K::Eq) { Some(self.expr()?) } else { None };
             let span = vname.span.to(self.prev_span());
-            variants.push(Variant { name: vname, data, span, discr });
+            variants.push(Variant { name: vname, data, span, discr, attrs });
         }
         self.expect(K::RBrace)?;
         Ok(EnumDef { name, generics, variants })
