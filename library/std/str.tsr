@@ -121,6 +121,16 @@ impl str {
             None => None
         }
     }
+    /// バイト位置 mid で2つに分ける（§13.5）。mid が長さを超えるか、文字の境界でなければパニック
+    @track_caller
+    pub fn split_at['a](&'a self, mid: usize) -> (&'a str, &'a str) {
+        (index_range(self, 0, mid), index_range(self, mid, self.len()))
+    }
+    /// バイト位置 mid で2つに分ける。mid が長さを超えるか、文字の境界でなければ None
+    pub fn split_at_checked['a](&'a self, mid: usize) -> Option[(&'a str, &'a str)] {
+        if !self.is_char_boundary(mid) { return None }
+        Some((self.slice(0, mid), self.slice(mid, self.len())))
+    }
     /// 位置 i（バイト）が文字の境界か（0 と長さも境界）
     pub fn is_char_boundary(&self, i: usize) -> bool {
         i <= self.len() && is_char_boundary(self.as_bytes(), i)

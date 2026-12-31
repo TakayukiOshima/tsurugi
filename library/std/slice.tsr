@@ -43,6 +43,16 @@ impl[T] []T {
         assert(mid <= self.len(), "split_at: mid out of range")
         (&self[0..mid], &self[mid..self.len()])
     }
+    /// mid で2つに分ける。mid が長さを超えれば None（§13.5）
+    pub fn split_at_checked(&self, mid: usize) -> Option[(&[]T, &[]T)] {
+        if mid > self.len() { return None }
+        Some(self.split_at(mid))
+    }
+    /// mid で2つの可変のスライスに分ける。mid が長さを超えれば None
+    pub fn split_at_mut_checked(&mut self, mid: usize) -> Option[(&mut []T, &mut []T)] {
+        if mid > self.len() { return None }
+        Some(self.split_at_mut(mid))
+    }
     pub fn split_at_mut(&mut self, mid: usize) -> (&mut []T, &mut []T) {
         let n = self.len()
         assert(mid <= n, "split_at_mut: mid out of range")

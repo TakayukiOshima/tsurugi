@@ -2155,6 +2155,8 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 - `pub fn swap(&mut self, a: usize, b: usize)`
 - `pub fn reverse(&mut self)`
 - `pub fn split_at(&self, mid: usize) -> (&[]T, &[]T)`
+- `pub fn split_at_checked(&self, mid: usize) -> Option[(&[]T, &[]T)]` — mid で2つに分ける。mid が長さを超えれば None（§13.5）
+- `pub fn split_at_mut_checked(&mut self, mid: usize) -> Option[(&mut []T, &mut []T)]` — mid で2つの可変のスライスに分ける。mid が長さを超えれば None
 - `pub fn split_at_mut(&mut self, mid: usize) -> (&mut []T, &mut []T)`
 
 **`impl[T] []T`**
@@ -2780,6 +2782,8 @@ pub trait SliceIndex[T]
 - `pub fn trim_end_matches['a, P: Pattern](&'a self, mut p: P) -> &'a str` — 末尾から p に一致する部分をくり返し取り除く
 - `pub fn split_once['a, P: Pattern](&'a self, mut p: P) -> Option[(&'a str, &'a str)]` — 最初に p に一致した位置で2つに分ける（一致した部分は含めない）
 - `pub fn rsplit_once['a, P: Pattern](&'a self, mut p: P) -> Option[(&'a str, &'a str)]` — 最後に p に一致した位置で2つに分ける（一致した部分は含めない）
+- `@track_caller pub fn split_at['a](&'a self, mid: usize) -> (&'a str, &'a str)` — バイト位置 mid で2つに分ける（§13.5）。mid が長さを超えるか、文字の境界でなければパニック
+- `pub fn split_at_checked['a](&'a self, mid: usize) -> Option[(&'a str, &'a str)]` — バイト位置 mid で2つに分ける。mid が長さを超えるか、文字の境界でなければ None
 - `pub fn is_char_boundary(&self, i: usize) -> bool` — 位置 i（バイト）が文字の境界か（0 と長さも境界）
 - `pub fn is_ascii(&self) -> bool` — すべての文字が ASCII か
 - `pub fn eq_ignore_ascii_case(&self, other: &str) -> bool` — ASCII の大文字・小文字を区別せずに等しいか
@@ -3310,6 +3314,10 @@ pub struct String
 **`impl std.iter.FromIterator[char] for String`**
 
 - `fn from_iter[I: std.iter.IntoIterator[Item = char]](items: I) -> String`
+
+**`impl['a] std.iter.FromIterator[&'a char] for String`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = &'a char]](items: I) -> String`
 
 **`impl['a] std.iter.FromIterator[&'a str] for String`**
 
