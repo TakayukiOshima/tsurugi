@@ -453,12 +453,46 @@ impl の見出しで省略したライフタイムは §7.7 条項 6 に従う�
 | `Copy` | マーカー（ビットごとの複製） | すべてのフィールドが `Copy`、`Clone` も実装、`Drop` を実装しない |
 | `Eq` | フィールドごと・バリアントと各フィールドの比較 | すべてのフィールドが `Eq` |
 | `Ord` | 宣言順の辞書式比較（列挙型はバリアントの宣言順。判別値を明示した列挙型は判別値の順、§3.4.1） | すべてのフィールドが `Ord`、`Eq` も実装 |
-| `Default` | 各フィールドの `Default.default()` | 構造体のみ。すべてのフィールドが `Default` |
+| `Default` | 構造体：各フィールドの `Default.default()`。列挙型：`@default` を付けたバリアント | 構造体はすべてのフィールドが `Default`。列挙型は条項 4 |
 | `Hash` | 各フィールド（列挙型は判別値も）を順に `hash` に渡す | すべてのフィールドが `Hash` |
 
 1. `@derive` は構造体と列挙型にのみ付けられる（E2050）。上記以外のトレイトは derive できない（E2051）。
 2. ジェネリックな型の derive は、各型引数に同じトレイトの境界を付けた実装を生成する（`@derive(Clone) struct W[T]` → `impl[T: Clone] Clone for W[T]`）。
 3. 生成されたコードは通常のコードと同じく型検査・借用検査を受ける。フィールドが条件を満たさなければ、そのフィールドを指すエラーになる。
+4. **列挙型の `Default`**（v1.154）：既定値にするバリアントの前に `@default` を書く。`@default` はデータのないバリアントに1つだけ付ける。
+   - `@default` を付けたバリアントがない（E2051）、2つ以上ある（E2051）、データを持つバリアントに付けた（E2051）ときは導出しない。
+   - `Default` を導出しない列挙型のバリアントに `@default` を書くと E2051。バリアントに書けるほかの属性はない（警告 W0006 を出して無視する）。
+   - ジェネリックな列挙型でも、構造体と同じく各型引数に `Default` の境界を付ける（条項 2）。
+   - v1.154 より前は、`@default` を書けず、最初のバリアントを既定値としていた（データを持つバリアントでは正しい実装を生成しなかった）。
+
+```tsurugi
+@derive(Debug, Default, Eq)
+enum Level {
+    Quiet,
+    @default
+    Normal,
+    Verbose(u8),
+}
+@derive(Default)
+struct Config {
+    level: Level,
+    retries: u32,
+}
+fn main() {
+    let c = Config.default()
+    assert(c.level == Level.Normal && c.retries == 0)
+}
+```
+
+```tsurugi
+// error: E2051
+@derive(Default)
+enum Level {
+    Quiet,
+    Normal,
+}
+fn main() {}
+```
 
 > **[v0.1 実装]** 生成は、コンパイラが Tsurugi のソースを組み立てて通常の項目として追加する方式で行う（基本設計書 8.3 の「トレイトの既定実装から comptime で展開する」方式ではない）。
 

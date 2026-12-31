@@ -1,0 +1,5 @@
+Normal true
+Empty
+Config { level: Normal, slot: Empty, retries: 0 }
+[Normal, Normal, Verbose(3)]
+[exit 0]

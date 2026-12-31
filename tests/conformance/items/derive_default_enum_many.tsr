@@ -1,0 +1,10 @@
+// expect: error E2051
+// §8.8 条項 4：@default は1つだけ
+@derive(Default)
+enum Level {
+    @default
+    Quiet,
+    @default
+    Normal,
+}
+fn main() {}

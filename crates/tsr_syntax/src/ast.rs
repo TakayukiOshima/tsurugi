@@ -192,6 +192,8 @@ pub struct Variant {
     pub span: Span,
     /// 判別値の明示 `A = 式`（§3.4.1）
     pub discr: Option<Expr>,
+    /// バリアントの属性（`@default`。§8.8）
+    pub attrs: Vec<Attr>,
 }
 
 /// 判別値の式（整数リテラル・単項 `-`・`!`・算術とビット演算・括弧）を評価する（§3.4.1）。

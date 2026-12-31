@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：184 コード、219 種類のメッセージ。
+収録数：184 コード、223 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -118,6 +118,10 @@
 | E2048 | 配列の繰り返し式には `{ $ty }` が `Copy` である必要があります | array repeat expression requires `{ $ty }` to be `Copy` |  |
 | E2049 | `{ $from }` を `{ $to }` に変換（as）できません | cannot cast `{ $from }` as `{ $to }` |  |
 | E2050 | `@derive` は構造体と列挙型にのみ付けられます | `@derive` can only be applied to structs and enums |  |
+| E2051 | `@default` は `Default` を導出する列挙型のバリアントにだけ付けられます | `@default` can only be used on a variant of an enum that derives `Default` |  |
+| E2051 | `@default` を付けたバリアントが2つ以上あります | more than one variant is marked `@default` |  |
+| E2051 | 列挙型 `{ $name }` の `@derive(Default)` には、`@default` を付けたバリアントが必要です | `@derive(Default)` on enum `{ $name }` needs a variant marked `@default` |  |
+| E2051 | `@default` を付けたバリアント `{ $name }` はデータを持ちます。既定値にできるのはデータのないバリアントだけです | the `@default` variant `{ $name }` has fields; only a variant without data can be the default |  |
 | E2051 | 共用体には `{ $name }` を導出できません（導出できるのは `Copy` と `Clone` だけです） | `{ $name }` cannot be derived for a union; only `Copy` and `Clone` can |  |
 | E2051 | `{ $name }` は derive できません（対応: { $list }） | cannot derive `{ $name }` (supported: { $list }) |  |
 | E2052 | トレイト `{ $trait }` の実装が型 `{ $ty }` について重複しています | conflicting implementations of trait `{ $trait }` for type `{ $ty }` |  |

@@ -1,0 +1,9 @@
+// expect: error E2051
+// §8.8 条項 4：@default はデータのないバリアントにだけ付けられる
+@derive(Default)
+enum Level {
+    @default
+    Verbose(u8),
+    Quiet,
+}
+fn main() {}
