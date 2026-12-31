@@ -1,0 +1,11 @@
+// expect: error E3020
+// §8.12.2：高階の Fn 境界のクロージャは、呼出しの間だけ有効な参照で呼ばれる
+fn each(mut f: impl FnMut(&i32)) {
+    let k = 3
+    f(&k)
+}
+fn main() {
+    let mut v = Vec.new()
+    each(|x| v.push(x))
+    println("{:?}", v)
+}

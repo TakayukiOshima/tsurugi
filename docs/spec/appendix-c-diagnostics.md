@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：184 コード、218 種類のメッセージ。
+収録数：184 コード、219 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -209,6 +209,7 @@
 | E3016 | `{ $name }` は可変借用されているため使えません | cannot use `{ $name }` because it is mutably borrowed |  |
 | E3017 | `{ $name }` を同時に2回可変借用することはできません | cannot borrow `{ $name }` as mutable more than once at a time | ✓ |
 | E3018 | `{ $name }` は借用されているため代入できません | cannot assign to `{ $name }` because it is borrowed |  |
+| E3020 | このクロージャは引数の参照を捕捉した値の中にしまうが、呼出しの間だけ有効な参照で呼ばれうる | a reference passed to this closure is stored in a captured value, but the closure may be called with references that live only during the call | ✓ |
 | E3020 | ライフタイムが足りない可能性があります: `{ $a }` のデータを `{ $b }` が必要な位置で返しています | lifetime may not live long enough: data with lifetime `{ $a }` is returned where `{ $b }` is required | ✓ |
 | E3020 | ライフタイムが足りない可能性があります: 引数から借りた `{ $a }` のデータを `'static` が必要な位置で使っています | lifetime may not live long enough: data borrowed with lifetime `{ $a }` from a parameter is used where `'static` is required | ✓ |
 | E3020 | このクロージャは捕捉した参照をスコープ付きスレッドへ渡していますが、それらが scope の間有効であることが分かりません | this closure passes captured references to a scoped thread, but they are not known to live as long as the scope | ✓ |

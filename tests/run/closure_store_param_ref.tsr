@@ -1,0 +1,46 @@
+// §8.12.2：呼ぶ側の参照で呼ばれるクロージャは、引数の参照を捕捉した値の中にしまえる
+use std.collections.HashSet
+
+fn main() {
+    // 反復子の要素の参照を、捕捉した Vec にしまう
+    let a = Vec.from([3, 1, 2])
+    let mut refs = Vec.new()
+    a.iter().for_each(|x| refs.push(x))
+    println("{:?}", refs)
+
+    // 重複を取り除く：filter の引数の参照の先（&str）を、捕捉した HashSet にしまう
+    let text = "to be or not to be"
+    let mut seen = HashSet.new()
+    let firsts: Vec[&str] = text.split(" ").filter(|w| seen.insert(*w)).collect()
+    println("{:?} {}", firsts, seen.len())
+
+    // 直接呼ぶクロージャ：渡した参照が有効な間だけしまったものを使う
+    let mut kept = Vec.new()
+    let mut keep = |x| kept.push(x)
+    keep(&a[0])
+    keep(&a[2])
+    println("{:?}", kept)
+
+    // 同じクロージャを &mut で何度も渡す
+    let b = Vec.from([10, 20])
+    let mut all = Vec.new()
+    let mut push = |x| all.push(x)
+    b.iter().for_each(&mut push)
+    a.iter().for_each(&mut push)
+    println("{:?}", all)
+
+    // 逆向き：捕捉した参照を、引数の中にしまう
+    let c = 7
+    let mut out: Vec[Vec[&i32]] = Vec.from([Vec.new(), Vec.new()])
+    out.iter_mut().for_each(|o| o.push(&c))
+    println("{:?}", out)
+
+    // しまわないクロージャは dyn Fn にも入れられる
+    let mut n = 0
+    {
+        let f: &mut dyn FnMut(&i32) = &mut |x| n += *x
+        f(&2)
+        f(&3)
+    }
+    println("{}", n)
+}

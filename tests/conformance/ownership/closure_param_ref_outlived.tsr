@@ -1,0 +1,10 @@
+// expect: error E3003
+// §8.12.2：しまった参照は、渡した側の参照の先より長く使えない
+fn main() {
+    let mut v: Vec[&i32] = Vec.new()
+    {
+        let a = Vec.from([1, 2])
+        a.iter().for_each(|x| v.push(x))
+    }
+    println("{:?}", v)
+}

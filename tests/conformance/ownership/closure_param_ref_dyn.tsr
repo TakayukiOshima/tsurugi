@@ -1,0 +1,11 @@
+// expect: error E3020
+// §8.12.2：dyn Fn に入れたクロージャは、呼出しの間だけ有効な参照で呼ばれる
+fn call(f: &mut dyn FnMut(&i32)) {
+    let k = 3
+    f(&k)
+}
+fn main() {
+    let mut v: Vec[&i32] = Vec.new()
+    call(&mut |x| v.push(x))
+    println("{:?}", v)
+}
