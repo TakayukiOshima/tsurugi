@@ -1798,6 +1798,13 @@ impl Tcx {
                         self_kind = Some(SelfKind::Value);
                         st
                     }
+                    ast::SelfKind::Box { .. } => {
+                        self_kind = Some(SelfKind::Box);
+                        match self.lang("Box") {
+                            Some(b) => Ty::new(TyKind::Adt(b, vec![GenericArg::Ty(st)].into())),
+                            None => Ty::error(),
+                        }
+                    }
                     ast::SelfKind::Ref | ast::SelfKind::RefMut => {
                         let mut el = Elided::Synth(&mut mk);
                         let r = self.lower_region(&scope, &sp.lifetime, sp.span, &mut el);

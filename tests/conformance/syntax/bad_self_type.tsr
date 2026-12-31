@@ -1,0 +1,5 @@
+// expect: error E0020
+// §3.2.1 条項 1：self の型は Self・&Self・&mut Self・Box[Self] のどれか
+struct N {}
+impl N { fn f(self: std.rc.Rc[Self]) {} }
+fn main() {}

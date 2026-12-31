@@ -1,0 +1,6 @@
+// expect: error E2035
+// §3.2.1 条項 3：トレイトの実装は、トレイトと同じ受け手の形でなければならない
+trait T { fn f(self: Box[Self]) }
+struct N {}
+impl T for N { fn f(self) {} }
+fn main() {}

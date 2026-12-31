@@ -1,0 +1,45 @@
+// §3.2.1 条項 3：Box[dyn State] による状態遷移（self: Box[Self] のメソッドを dyn から呼ぶ）
+trait State {
+    fn request_review(self: Box[Self]) -> Box[dyn State]
+    fn approve(self: Box[Self]) -> Box[dyn State]
+    fn name(&self) -> String
+}
+struct Draft {}
+struct Pending { n: i32 }
+struct Published { tag: String }
+impl State for Draft {
+    fn request_review(self: Box[Self]) -> Box[dyn State] { Box.new(Pending { n: 0 }) }
+    fn approve(self: Box[Self]) -> Box[dyn State] { self }
+    fn name(&self) -> String { String.from("draft") }
+}
+impl State for Pending {
+    fn request_review(self: Box[Self]) -> Box[dyn State] { self }
+    fn approve(mut self: Box[Self]) -> Box[dyn State] {
+        self.n += 1
+        if self.n >= 2 { Box.new(Published { tag: format("ok after {}", self.n) }) } else { self }
+    }
+    fn name(&self) -> String { format("pending({})", self.n) }
+}
+impl State for Published {
+    fn request_review(self: Box[Self]) -> Box[dyn State] { self }
+    fn approve(self: Box[Self]) -> Box[dyn State] { self }
+    fn name(&self) -> String { format("published: {}", self.tag) }
+}
+struct Post { state: Option[Box[dyn State]] }
+impl Post {
+    fn request_review(&mut self) { if let Some(s) = self.state.take() { self.state = Some(s.request_review()) } }
+    fn approve(&mut self) { if let Some(s) = self.state.take() { self.state = Some(s.approve()) } }
+    fn name(&self) -> String { self.state.as_ref().map(|s| s.name()).unwrap_or_default() }
+}
+fn main() {
+    let mut p = Post { state: Some(Box.new(Draft {})) }
+    println("{}", p.name())
+    p.approve()
+    println("{}", p.name())
+    p.request_review()
+    println("{}", p.name())
+    p.approve()
+    println("{}", p.name())
+    p.approve()
+    println("{}", p.name())
+}

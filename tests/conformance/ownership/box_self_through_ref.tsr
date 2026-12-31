@@ -1,0 +1,9 @@
+// expect: error E3013
+// §3.2.1 条項 2：参照の先の Box からはムーブできない
+struct N {}
+impl N { fn f(self: Box[Self]) {} }
+fn main() {
+    let n = Box.new(N {})
+    let r = &n
+    r.f()
+}

@@ -885,6 +885,35 @@ impl<'a> Parser<'a> {
                 self.pos = save;
             }
         }
+        // 型を書いた self：`self: Self`・`self: &Self`・`self: &mut Self`・`self: Box[Self]`（§3.2.1）
+        if let Some(p) = self_param.as_mut() {
+            if matches!(p.kind, SelfKind::Value { .. }) && self.at(K::Colon) {
+                self.bump();
+                let mutable = matches!(p.kind, SelfKind::Value { mutable: true });
+                let t = self.ty()?;
+                let is_self = |t: &Type| matches!(&t.kind, TypeKind::Path(pa) if pa.segments.len() == 1 && pa.segments[0].ident.name == "Self" && pa.segments[0].args.is_none());
+                let kind = match &t.kind {
+                    _ if is_self(&t) => Some(SelfKind::Value { mutable }),
+                    TypeKind::Ref { lifetime, mutable: m, inner } if is_self(inner) && !mutable => {
+                        p.lifetime = lifetime.clone();
+                        Some(if *m { SelfKind::RefMut } else { SelfKind::Ref })
+                    }
+                    TypeKind::Path(pa)
+                        if pa.segments.last().is_some_and(|sg| {
+                            sg.ident.name == "Box" && matches!(sg.args.as_deref(), Some([GenericArg::Type(a)]) if is_self(a))
+                        }) =>
+                    {
+                        Some(SelfKind::Box { mutable })
+                    }
+                    _ => None,
+                };
+                match kind {
+                    Some(k) => p.kind = k,
+                    None => self.errors.push(Diagnostic::error("E0020", "syntax-bad-self-type").span(t.span)),
+                }
+                p.span = p.span.to(self.prev_span());
+            }
+        }
         if self_param.is_some() && !self.at(K::RParen) {
             self.expect(K::Comma)?;
         }

@@ -16,6 +16,12 @@ An inclusive range pattern `lo..=` has no upper bound. To match every value from
 the bound with `..` (`1..`); `..=` always needs an upper bound (`..=9`, `1..=9`) (§6.2).
     match n { ..=0 => "small", 1.. => "big" }
 
+## E0020
+The type written for `self` is not allowed. The only types `self` can have are `Self`, `&Self`, `&mut Self`
+and `Box[Self]` (§3.2.1). A method taking `self: Box[Self]` is called on a boxed value (including
+`Box[dyn Trait]`) and receives the whole box.
+    fn into_next(self: Box[Self]) -> Box[dyn State]
+
 ## E1001
 The path in a `use` declaration was not found. Modules follow the file layout
 (src/net/http.tsr is `package.net.http`); the standard library starts with `std.`.

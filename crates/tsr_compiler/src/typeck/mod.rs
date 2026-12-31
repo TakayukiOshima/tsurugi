@@ -2405,7 +2405,19 @@ impl<'a> FnCtxt<'a> {
 
     fn lookup_method_inner(&mut self, recv_ty: &Ty, name: &str, span: Span) -> Option<(DefId, Substs, Vec<Adjust>)> {
         let steps = self.autoderef_steps(recv_ty, span);
+        let boxd = self.tcx.lang("Box");
         for (s, adj) in &steps {
+            // `self: Box[Self]` のメソッド（§3.2.1）：Box[U] に対しては U のそのメソッドが Box を値で受け取って当たる
+            if let TyKind::Adt(d, bs) = s.kind() {
+                if Some(*d) == boxd {
+                    if let Some(GenericArg::Ty(u)) = bs.first() {
+                        let u = self.shallow(u);
+                        if let Some((meth, ps)) = self.probe_step(&u, name, &|k| k == SelfKind::Box) {
+                            return Some((meth, ps, adj.clone()));
+                        }
+                    }
+                }
+            }
             // 値渡しの探索：&U に対しては U の &self メソッドがそのまま当たる
             if let TyKind::Ref(_, m, u) = s.kind() {
                 let u = self.shallow(u);
@@ -2424,7 +2436,7 @@ impl<'a> FnCtxt<'a> {
                     return Some((meth, ps, adj));
                 }
             }
-            if let Some((m, parent_substs)) = self.probe_step(s, name, &|_| true) {
+            if let Some((m, parent_substs)) = self.probe_step(s, name, &|k| k != SelfKind::Box) {
                 let sk = self.tcx.fn_sig(m).self_kind;
                 let mut adj = adj.clone();
                 // 配列をスライスとして可変借用するメソッド
@@ -2439,7 +2451,7 @@ impl<'a> FnCtxt<'a> {
                     Some(SelfKind::Value) => {}
                     Some(SelfKind::Ref) => adj.push(Adjust::Borrow(Mutbl::Not)),
                     Some(SelfKind::RefMut) => adj.push(Adjust::Borrow(Mutbl::Mut)),
-                    None => return None,
+                    Some(SelfKind::Box) | None => return None,
                 }
                 return Some((m, parent_substs, adj));
             }
