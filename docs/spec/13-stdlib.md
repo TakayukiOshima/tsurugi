@@ -523,6 +523,28 @@ fn main() {
 - `std.mem`：`swap(&mut a, &mut b)`、`replace(&mut dst, v)`、`take(&mut v)`（`Default` で置き換える）、`drop(v)`、`size_of`・`align_of`・`forget`、`ManuallyDrop[T]`。`ManuallyDrop.new(v)` で包んだ値は、スコープを抜けても、構造体のフィールドや配列の要素として親が drop されても、中身の drop が呼ばれない（`needs_drop[ManuallyDrop[T]]()` は偽）。中身は `Deref`・`DerefMut` で使い、`ManuallyDrop.into_inner(m)` で取り出す（以後は普通に drop される）。`unsafe fn ManuallyDrop.drop(&mut m)` は中身をその場で drop し、`unsafe fn ManuallyDrop.take(&mut m)` は中身を読み出して返す（どちらも、その後に同じ中身を使うと未定義動作）。`T` に応じて `Clone`・`Default`・`Eq`・`Debug` を実装する。
 - `std.ptr`：生ポインタのメソッド（`add`・`is_null`・`null`・`null_mut`）。
 - メモリ確保に失敗するとパニックする（`tsr_alloc_failed`）。
+- `std.marker.PhantomData[T]`（v1.148）：型引数 `T` を値を持たずに持つものとして扱う、大きさ 0 の単位構造体。値は `PhantomData`（型を明示するなら `PhantomData[T]`）。使わない型引数・ライフタイム引数の印に使う（型だけで区別する ID、生ポインタで借用先を指す型の `PhantomData[&'a T]`、型状態）。
+  1. `T` によらず `Clone`・`Copy`・`Default`・`Debug`（`PhantomData[型名]`）・`Eq`（常に等しい）・`Ord`・`Hash` を実装する。`@derive` は型引数にも同じ境界を付けるので、`@derive(Debug)` した `Id[T]` が `Debug` になるには `T: Debug` が要る（Rust と同じ）。
+  2. `Send`・`Share`（§7.12）は `T` の値を持つのと同じに判定する（`PhantomData[*mut u8]` を持つ型はどちらも実装しない）。
+  3. `PhantomData[&'a T]` を持つ型は `'a` を型引数に持つので、借用先より長く生きられない（E3003）。
+
+```tsurugi
+use std.marker.PhantomData
+struct Meters {}
+struct Feet {}
+@derive(Clone, Copy)
+struct Len[U] { v: f64, _u: PhantomData[U] }
+impl[U] Len[U] {
+    fn new(v: f64) -> Len[U] { Len { v, _u: PhantomData } }
+    fn add(self, o: Len[U]) -> Len[U] { Len.new(self.v + o.v) }
+}
+fn main() {
+    let a: Len[Meters] = Len.new(1.5)
+    let b = a.add(Len.new(2.0))
+    let _f: Len[Feet] = Len.new(3.0)
+    assert(b.v == 3.5 && std.mem.size_of[Len[Feet]]() == 8)
+}
+```
 
 ### 13.8.1 アロケータ（std.alloc、L-M-09）
 

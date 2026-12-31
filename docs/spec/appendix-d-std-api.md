@@ -496,6 +496,22 @@ pub unsafe trait Share
 ```
 共有参照 `&T` を複数のスレッドから同時に使ってよい型（§7.12）。 明示的な実装がなければ構造的に判定される：すべてのフィールドが Share なら Share。 生ポインタと `UnsafeCell` は Share でない
 
+```tsurugi
+pub struct PhantomData[T]
+```
+型引数 T を（値を持たずに）持つものとして扱う、大きさ 0 の型（§13.1）。 生ポインタで値を指す型や、型だけで区別する ID などに、使わない型引数・ライフタイム引数の印として持たせる。 値は `PhantomData`（型を明示するなら `PhantomData[T]`）。T によらず Clone・Copy・Default・Debug・Eq・Ord・Hash を実装し、 Send・Share は T がそれを実装するときに限る（T の値を持つのと同じ）
+
+- `impl[T] std.clone.Clone for PhantomData[T] { fn clone(&self) -> PhantomData[T] { PhantomData } }`
+- `impl[T] Copy for PhantomData[T] {}`
+- `impl[T] std.default.Default for PhantomData[T] { fn default() -> PhantomData[T] { PhantomData } }`
+**`impl[T] std.fmt.Debug for PhantomData[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+- `impl[T] std.cmp.Eq for PhantomData[T] { fn eq(&self, _other: &PhantomData[T]) -> bool { true } }`
+- `impl[T] std.cmp.Ord for PhantomData[T] { fn cmp(&self, _other: &PhantomData[T]) -> std.cmp.Ordering { std.cmp.Ordering.Equal } }`
+- `impl[T] std.hash.Hash for PhantomData[T] { fn hash(&self, _h: &mut std.hash.Hasher) {} }`
+
 ## `std.default`
 
 ```tsurugi
@@ -1513,7 +1529,7 @@ pub struct Cycle[I]
 @derive(Clone)
 pub struct Copied['a, I, T]
 ```
-`copied` の反復子（_t は要素の型を表すだけの大きさ 0 の欄）
+`copied` の反復子（_t は要素の型を表すだけの PhantomData）
 
 **`impl['a, T: 'a + std.marker.Copy, I: Iterator[Item = &'a T]] Iterator for Copied['a, I, T]`**
 
@@ -1529,7 +1545,7 @@ pub struct Copied['a, I, T]
 @derive(Clone)
 pub struct Cloned['a, I, T]
 ```
-`cloned` の反復子（_t は要素の型を表すだけの大きさ 0 の欄）
+`cloned` の反復子（_t は要素の型を表すだけの PhantomData）
 
 **`impl['a, T: 'a + std.clone.Clone, I: Iterator[Item = &'a T]] Iterator for Cloned['a, I, T]`**
 

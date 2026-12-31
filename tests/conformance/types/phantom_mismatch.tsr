@@ -1,0 +1,8 @@
+// expect: error E2001
+// §13.8 PhantomData：型引数だけが違う型は別の型
+use std.marker.PhantomData
+struct Id[T] { raw: u32, _m: PhantomData[T] }
+fn main() {
+    let a: Id[i32] = Id { raw: 1, _m: PhantomData }
+    let b: Id[String] = a
+}
