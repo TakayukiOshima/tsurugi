@@ -1,0 +1,9 @@
+// expect: error E2020
+// §8.1.1 条項 4：構造体のリテラルは、型の境界を満たさなければならない
+struct Labeled[T: std.fmt.Display] {
+    value: T,
+}
+struct Opaque {}
+fn main() {
+    let _l = Labeled { value: Opaque {} }
+}

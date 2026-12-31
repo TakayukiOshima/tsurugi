@@ -1,0 +1,8 @@
+// expect: error E2036
+// §8.1.1 条項 4a：境界から推論したクロージャの引数の型（u64）にないメソッドを呼ぶ
+struct Cache[F: Fn(u64) -> u64] {
+    f: F,
+}
+fn main() {
+    let _c = Cache { f: |x| x.len() as u64 }
+}

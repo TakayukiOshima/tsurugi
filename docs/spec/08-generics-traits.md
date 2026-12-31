@@ -25,6 +25,7 @@
 2. 述語の主語は型引数に限らない。`I.Item: Debug` のような関連型のパスや、`Vec[T]: Clone` のような任意の型を書ける。
 3. `where` の前、述語の前、`,` の後、`{` の前の改行は無視する。したがって次の形で書ける。
 4. where 節の述語は、宣言の位置に書いた境界と同じ意味を持つ。呼出し側（関数の呼出し・構造体の構築・impl の選択）で充足を検査し（E2020）、本体の中では成り立つものとして使える。
+4a. 構造体・列挙型の構築（構造体のリテラル・タプル構造体とバリアントのコンストラクタ・単位バリアント）では、型の境界（宣言の位置と where 節）を型引数に課す（v1.151）。満たさなければ E2020。境界は、フィールドに置いたクロージャの引数の型の推論にも使う（`struct Cache[F: Fn(u64) -> u64] { f: F }` の `Cache { f: |x| x * x }` では x: u64）。境界の型引数が最後まで決まらない（`Op.Keep` だけを渡す）と E2005。v1.151 より前は、構築のときに境界を検査せず、クロージャの引数の型も推論しなかった。
 5. トレイトの where 節の `Self: Trait` は上位トレイト（`trait T: Trait`）と同じ意味である。それ以外の述語はトレイトの中の項目でだけ成り立つ。
 6. `where` は文脈依存の語であり、予約語ではない。
 
@@ -50,6 +51,28 @@ fn main() {
     let v: Vec[i32] = collect_all(Vec.from_slice(&[1, 2]).into_iter())
     assert(v.len() == 2)
     assert(show_first(v.into_iter()).as_str() == "Some(1)")
+}
+```
+
+```tsurugi
+struct Scaled[F: Fn(u64) -> u64] {
+    f: F,
+    k: u64,
+}
+fn main() {
+    let s = Scaled { f: |x| x.pow(2), k: 3 }
+    assert((s.f)(s.k) == 9)
+}
+```
+
+```tsurugi
+// error: E2020
+struct Labeled[T: std.fmt.Display] {
+    value: T,
+}
+struct Opaque {}
+fn main() {
+    let _l = Labeled { value: Opaque {} }
 }
 ```
 

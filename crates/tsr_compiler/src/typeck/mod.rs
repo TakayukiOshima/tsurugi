@@ -1891,6 +1891,10 @@ impl<'a> FnCtxt<'a> {
                 let adt = self.tcx.adt(adt_def);
                 let vi = adt.variant_index(d).unwrap_or(0);
                 self.res.callees.insert(e, (d, substs.clone()));
+                // 型の境界（§8.1.1）：構造体のリテラルと同じく、満たすことを求め、引数のクロージャの推論に使う
+                if adt.variants[vi].ctor != CtorKind::Named {
+                    self.register_predicates(adt_def, &substs, span);
+                }
                 match adt.variants[vi].ctor {
                     CtorKind::Unit => Ty::new(TyKind::Adt(adt_def, substs)),
                     CtorKind::Tuple => Ty::new(TyKind::FnDef(d, substs)),
@@ -3441,6 +3445,8 @@ impl<'a> FnCtxt<'a> {
             }
             None => self.tcx.fresh_substs_for(&mut self.inf, adt_def),
         };
+        // 型の境界（`struct C[F: Fn(u64) -> u64]`）：満たすことを求め、フィールドのクロージャの引数の型の推論にも使う（§8.1.1）
+        self.register_predicates(adt_def, &substs, span);
         let adt = self.tcx.adt(adt_def);
         let v = &adt.variants[vi];
         let mut seen = vec![false; v.fields.len()];
