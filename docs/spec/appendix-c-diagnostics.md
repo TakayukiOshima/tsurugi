@@ -23,7 +23,7 @@
 | E0013 | 範囲演算子は連続して使えません | range operators cannot be chained |  |
 | E0014 | 比較演算子は連続して使えません（`{ $a }` の後に `{ $b }`） | comparison operators cannot be chained (`{ $a }` followed by `{ $b }`) | ✓ |
 | E0015 | `..` はタプル・構造体・配列のパターンの中でのみ使えます（配列のパターンでは1つまで） | `..` is only allowed inside tuple, struct and slice patterns (at most once in a slice pattern) |  |
-| E0016 | このパターンにはリテラルしか書けません | only literals can be used in this pattern |  |
+| E0016 | このパターンにはリテラルと、値がリテラルの定数しか書けません | only literals and constants with a literal value can be used in this pattern |  |
 | E0017 | `let` 式は `if`・`while` の条件の中で、`&&` でつないだ項としてだけ書けます | `let` expressions are only allowed in `if` and `while` conditions, joined with `&&` |  |
 | E0018 | `?{ $name }` は書けません。`?` で緩められる境界は `?Sized` だけです | `?{ $name }` is not allowed: only `?Sized` can relax a bound | ✓ |
 | E0019 | `..=` の範囲のパターンには上端が必要です。「lo 以上」は `lo..` と書きます | an inclusive range pattern `..=` needs an upper bound; write `lo..` for “lo and above” | ✓ |

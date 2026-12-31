@@ -100,6 +100,7 @@
 | §5.6 | 文字の範囲の反復（`'a'..'f'`・`'a'..='z'`・`'a'..`、サロゲートを飛ばす、逆順、size_hint、U+10FFFF を越えるとパニック）、char と整数の混じった範囲、浮動小数点の範囲 | run/char_range、run/char_range_from_overflow_panic、types/char_range_ok、types/char_range_mixed_int、types/float_range_not_iterator |
 | §6.2・§6.5 | パターンの種類・参照に対する束縛 | conformance/patterns/nested_or、string_literals、exhaustive_ranges |
 | §6.2 条項 3a | 片側を省いた範囲のパターン（`1..`・`..=-1`・`..10`、`u8`・`char`・`i64` の最小値、`Some(40..)`・タプル・スライスの中、`matches`、`_` なしの網羅、3 バックエンド）、省いた端を含めた網羅性（E2007）、`a..=`（E0019） | run/range_pattern_half_open、patterns/range_half_open_ok、patterns/range_half_open_nonexhaustive、syntax/range_pattern_no_end |
+| §6.2 条項 3b | 範囲の端点の const・型の関連定数・Self の関連定数・`-` 付き・整数の演算で作った定数・char の定数、関連定数のパターン（`u8.MAX`）、関連定数の値による網羅性、入れ子・`..=HI`・`HI..`（3 バックエンド・valgrind）、畳み込めない定数・局所変数の端点（E0016）、定数の型の不一致（E2001）、関連定数の範囲の網羅漏れ（E2007） | run/range_pat_consts、syntax/range_pat_const_not_literal、syntax/range_pat_local_bound、types/range_pat_const_type_mismatch、types/range_pat_assoc_const_nonexhaustive |
 | §6.5 条項 1a | `ref`・`ref mut` の束縛（match・if let・let・構造体の省略形・`@`・スライスの残り・引数、照合の後も対象を使える、3 バックエンド）、不変の場所の `ref mut` は E3011、`&` の先は E3012、借用中の移動は E3006 | run/ref_patterns、patterns/ref_binding_ok、ownership/ref_mut_immutable、ownership/ref_move_while_borrowed |
 | §6.4 | 網羅性検査 | conformance/patterns/non_exhaustive、through_reference、ui/non_exhaustive |
 | §6.1 | `let` の反駁不能性、反駁不能な if let の警告 | conformance/patterns/refutable_let、irrefutable_if_let_warns |

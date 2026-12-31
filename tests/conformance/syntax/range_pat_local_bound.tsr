@@ -1,0 +1,6 @@
+// expect: error E0016
+// §6.2 条項 3：範囲の端点に局所変数は書けない
+fn main() {
+    let lo = 1
+    let _ = matches(3, lo..=5)
+}

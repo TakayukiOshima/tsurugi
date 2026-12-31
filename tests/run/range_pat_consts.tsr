@@ -1,0 +1,76 @@
+// §6.2 条項 3b：範囲パターンの端点と、パスのパターンに定数・型の関連定数を書く
+const LO: i32 = 1
+const HI: i32 = 5
+const BASE: u32 = 10
+const TOP: u32 = BASE * 2 - 1
+const A: char = 'a'
+const Z: char = 'z'
+
+struct Queue {}
+
+impl Queue {
+    const LIMIT: usize = 3
+
+    fn admit(n: usize) -> &'static str {
+        match n {
+            0 => "empty",
+            1..=Self.LIMIT => "ok",
+            _ => "full",
+        }
+    }
+}
+
+fn band(x: i32) -> &'static str {
+    match x {
+        LO..=HI => "low",
+        -HI..=-LO => "negative low",
+        _ => "other",
+    }
+}
+
+fn sign(n: i64) -> i64 {
+    // 関連定数の値で網羅性を判定する（_ がない）
+    match n {
+        i64.MIN..=-1 => -1,
+        0 => 0,
+        1..=i64.MAX => 1,
+    }
+}
+
+fn edge(b: u8) -> &'static str {
+    match b {
+        u8.MIN => "min",
+        u8.MAX => "max",
+        _ => "mid",
+    }
+}
+
+fn main() {
+    for x in [0, 3, 5, -2, 9] {
+        print("{} ", band(x))
+    }
+    println("")
+    println("{} {} {}", sign(i64.MIN), sign(0), sign(i64.MAX))
+    println("{} {} {}", edge(0), edge(255), edge(7))
+    for n in [0usize, 2, 3, 4] {
+        print("{} ", Queue.admit(n))
+    }
+    println("")
+    let teen = |n: u32| matches(n, BASE..=TOP)
+    println("{} {} {}", teen(10), teen(19), teen(20))
+    for c in "aZ9".chars() {
+        let k = match c {
+            A..=Z => "lower",
+            'A'..='Z' => "upper",
+            _ => "other",
+        }
+        print("{} ", k)
+    }
+    println("")
+    let opt = Some(7)
+    match opt {
+        Some(n @ ..=HI) => println("small {}", n),
+        Some(HI..) => println("big"),
+        None => println("none"),
+    }
+}
