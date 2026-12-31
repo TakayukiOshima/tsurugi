@@ -445,18 +445,36 @@ impl[T: std.clone.Clone] []T {
     }
 }
 
-/// 部分スライスをつなげる（`[]Vec[T]`・`[]&[]T`）。join は区切り sep を間に挟む
+/// join の区切り（§13.6）：要素1つ `&T`、または要素の並び `&[]T`・`&[N]T`・`&Vec[T]`
+pub trait Separator[T] {
+    /// 区切りを out の末尾に足す
+    fn push_to(&self, out: &mut Vec[T])
+}
+impl['a, T: std.clone.Clone] Separator[T] for &'a T {
+    fn push_to(&self, out: &mut Vec[T]) { out.push((**self).clone()) }
+}
+impl['a, T: std.clone.Clone] Separator[T] for &'a []T {
+    fn push_to(&self, out: &mut Vec[T]) { out.extend_from_slice(*self) }
+}
+impl['a, T: std.clone.Clone, comptime N: usize] Separator[T] for &'a [N]T {
+    fn push_to(&self, out: &mut Vec[T]) { out.extend_from_slice(self.as_slice()) }
+}
+impl['a, T: std.clone.Clone] Separator[T] for &'a Vec[T] {
+    fn push_to(&self, out: &mut Vec[T]) { out.extend_from_slice(self.as_slice()) }
+}
+
+/// 部分スライスをつなげる（`[]Vec[T]`・`[]&[]T`・`[][M]T`）。join は区切り sep（要素1つか要素の並び）を間に挟む
 impl[T: std.clone.Clone] []Vec[T] {
     pub fn concat(&self) -> Vec[T] {
         let mut out = Vec.new()
         for v in self.iter() { out.extend_from_slice(v.as_slice()) }
         out
     }
-    pub fn join(&self, sep: &[]T) -> Vec[T] {
+    pub fn join[S: Separator[T]](&self, sep: S) -> Vec[T] {
         let mut out = Vec.new()
         let mut first = true
         for v in self.iter() {
-            if !first { out.extend_from_slice(sep) }
+            if !first { sep.push_to(&mut out) }
             first = false
             out.extend_from_slice(v.as_slice())
         }
@@ -469,13 +487,30 @@ impl['b, T: std.clone.Clone] []&'b []T {
         for v in self.iter() { out.extend_from_slice(*v) }
         out
     }
-    pub fn join(&self, sep: &[]T) -> Vec[T] {
+    pub fn join[S: Separator[T]](&self, sep: S) -> Vec[T] {
         let mut out = Vec.new()
         let mut first = true
         for v in self.iter() {
-            if !first { out.extend_from_slice(sep) }
+            if !first { sep.push_to(&mut out) }
             first = false
             out.extend_from_slice(*v)
+        }
+        out
+    }
+}
+impl[T: std.clone.Clone, comptime M: usize] [][M]T {
+    pub fn concat(&self) -> Vec[T] {
+        let mut out = Vec.new()
+        for v in self.iter() { out.extend_from_slice(v.as_slice()) }
+        out
+    }
+    pub fn join[S: Separator[T]](&self, sep: S) -> Vec[T] {
+        let mut out = Vec.new()
+        let mut first = true
+        for v in self.iter() {
+            if !first { sep.push_to(&mut out) }
+            first = false
+            out.extend_from_slice(v.as_slice())
         }
         out
     }

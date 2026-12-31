@@ -1,0 +1,6 @@
+// expect: error E2020
+// §13.6：join の区切りは要素1つか要素の並び（std.slice.Separator[T]）
+fn main() {
+    let rows = [[1, 2], [3, 4]]
+    let _ = rows.join(&"x")
+}

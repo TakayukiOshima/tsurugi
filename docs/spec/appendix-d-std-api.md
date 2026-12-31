@@ -2238,15 +2238,43 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 - `@track_caller pub fn clone_from_slice(&mut self, src: &[]T)` — 同じ長さの src の要素を複製して置き換える（古い要素は drop する）。長さが違えばパニック
 - `pub fn repeat(&self, n: usize) -> Vec[T]` — n 回くり返してつなげた Vec
 
+```tsurugi
+pub trait Separator[T]
+```
+join の区切り（§13.6）：要素1つ `&T`、または要素の並び `&[]T`・`&[N]T`・`&Vec[T]`
+
+- `fn push_to(&self, out: &mut Vec[T])` — 区切りを out の末尾に足す
+
+**`impl['a, T: std.clone.Clone] Separator[T] for &'a T`**
+
+- `fn push_to(&self, out: &mut Vec[T])`
+
+**`impl['a, T: std.clone.Clone] Separator[T] for &'a []T`**
+
+- `fn push_to(&self, out: &mut Vec[T])`
+
+**`impl['a, T: std.clone.Clone, comptime N: usize] Separator[T] for &'a [N]T`**
+
+- `fn push_to(&self, out: &mut Vec[T])`
+
+**`impl['a, T: std.clone.Clone] Separator[T] for &'a Vec[T]`**
+
+- `fn push_to(&self, out: &mut Vec[T])`
+
 **`impl[T: std.clone.Clone] []Vec[T]`**
 
 - `pub fn concat(&self) -> Vec[T]`
-- `pub fn join(&self, sep: &[]T) -> Vec[T]`
+- `pub fn join[S: Separator[T]](&self, sep: S) -> Vec[T]`
 
 **`impl['b, T: std.clone.Clone] []&'b []T`**
 
 - `pub fn concat(&self) -> Vec[T]`
-- `pub fn join(&self, sep: &[]T) -> Vec[T]`
+- `pub fn join[S: Separator[T]](&self, sep: S) -> Vec[T]`
+
+**`impl[T: std.clone.Clone, comptime M: usize] [][M]T`**
+
+- `pub fn concat(&self) -> Vec[T]`
+- `pub fn join[S: Separator[T]](&self, sep: S) -> Vec[T]`
 
 **`impl['b] []&'b str`**
 

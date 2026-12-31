@@ -1,0 +1,28 @@
+// §13.6・§5.7 条項 6：部分の並びの concat・join（配列の配列、区切りに要素1つ）
+fn main() {
+    let grid = [[1, 2], [3, 4], [5, 6]]
+    println("{:?}", grid.concat())
+    println("{:?} {:?}", grid.join(&0), grid.join(&[7, 8]))
+    // 配列の concat(other) は引数の数で選び分ける
+    let longer: [4]i32 = [1, 2].concat([3, 4])
+    println("{:?} {:?}", longer, [[1], [2]].concat([[3]]))
+
+    let mut rows: Vec[Vec[String]] = Vec.new()
+    rows.push(Vec.from([String.from("a"), String.from("b")]))
+    rows.push(Vec.from([String.from("c")]))
+    let bar = String.from("|")
+    let sep = Vec.from([String.from("-"), String.from("-")])
+    println("{:?}", rows.join(&bar))
+    println("{:?}", rows.join(&sep))
+    println("{:?}", rows.join(sep.as_slice()))
+    println("{:?}", rows.concat())
+
+    let pairs: Vec[[2]u8] = Vec.from([[1, 2], [3, 4]])
+    println("{:?} {:?}", pairs.concat(), pairs.join(&255))
+    let a = [10, 20]
+    let b = [30]
+    let parts = [a.as_slice(), b.as_slice()]
+    println("{:?}", parts.join(&0))
+    let empty: Vec[Vec[i32]] = Vec.new()
+    println("{:?} {:?}", empty.join(&0), [[9]].join(&0))
+}
