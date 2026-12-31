@@ -280,6 +280,8 @@ pub struct FnCtxt<'a> {
     pending_proj: Vec<(Ty, Ty, Span)>,
     /// メソッドの探索で、同じ段・同じ self の形で当たった別のトレイトのメソッド（選んだもの, 他方）。§5.7.2
     method_ambig: Option<(DefId, DefId)>,
+    /// 探しているメソッド呼出しの引数の数（self を除く）。引数の数が合わない候補は後の段の候補に譲る（条項 5.7 の 6）
+    method_arity: Option<usize>,
     /// 検査中の式の位置（後で解く関連型の食い違いを報告する位置）
     cur_span: Span,
     /// 関連型の束縛の義務：(トレイト, トレイト参照の引数, 関連型, 束縛した型, 位置)
@@ -384,6 +386,7 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
         pending: vec![],
         pending_proj: vec![],
         method_ambig: None,
+        method_arity: None,
         cur_span: Span::DUMMY,
         pending_eq: vec![],
         casts: vec![],
@@ -2416,6 +2419,22 @@ impl<'a> FnCtxt<'a> {
     fn lookup_method_inner(&mut self, recv_ty: &Ty, name: &str, span: Span) -> Option<(DefId, Substs, Vec<Adjust>)> {
         let steps = self.autoderef_steps(recv_ty, span);
         let boxd = self.tcx.lang("Box");
+        // 引数の数が合わない候補は、後の段に合う候補がなければ使う（引数の数の誤りとして報告される）。
+        // `[[1, 2], [3, 4]].concat()` は配列の `concat(other)` ではなくスライスの `concat()` に当たる
+        let arity = self.method_arity;
+        let fits = |tcx: &Tcx, m: DefId| arity.is_none_or(|n| tcx.fn_sig(m).inputs.len() == n + 1);
+        let mut fallback: Option<(DefId, Substs, Vec<Adjust>)> = None;
+        macro_rules! found {
+            ($r:expr) => {{
+                let r: (DefId, Substs, Vec<Adjust>) = $r;
+                if fits(self.tcx, r.0) {
+                    return Some(r);
+                }
+                if fallback.is_none() {
+                    fallback = Some(r);
+                }
+            }};
+        }
         for (s, adj) in &steps {
             // `self: Box[Self]` のメソッド（§3.2.1）：Box[U] に対しては U のそのメソッドが Box を値で受け取って当たる
             if let TyKind::Adt(d, bs) = s.kind() {
@@ -2423,7 +2442,8 @@ impl<'a> FnCtxt<'a> {
                     if let Some(GenericArg::Ty(u)) = bs.first() {
                         let u = self.shallow(u);
                         if let Some((meth, ps)) = self.probe_step(&u, name, &|k| k == SelfKind::Box) {
-                            return Some((meth, ps, adj.clone()));
+                            found!((meth, ps, adj.clone()));
+                            continue;
                         }
                     }
                 }
@@ -2443,7 +2463,8 @@ impl<'a> FnCtxt<'a> {
                         adj.push(Adjust::Deref(None));
                         adj.push(Adjust::Borrow(Mutbl::Mut));
                     }
-                    return Some((meth, ps, adj));
+                    found!((meth, ps, adj));
+                    continue;
                 }
             }
             if let Some((m, parent_substs)) = self.probe_step(s, name, &|k| k != SelfKind::Box) {
@@ -2461,12 +2482,12 @@ impl<'a> FnCtxt<'a> {
                     Some(SelfKind::Value) => {}
                     Some(SelfKind::Ref) => adj.push(Adjust::Borrow(Mutbl::Not)),
                     Some(SelfKind::RefMut) => adj.push(Adjust::Borrow(Mutbl::Mut)),
-                    Some(SelfKind::Box) | None => return None,
+                    Some(SelfKind::Box) | None => return fallback,
                 }
-                return Some((m, parent_substs, adj));
+                found!((m, parent_substs, adj));
             }
         }
-        None
+        fallback
     }
 
     fn probe_step(&mut self, s: &Ty, name: &str, allow: &dyn Fn(SelfKind) -> bool) -> Option<(DefId, Substs)> {
@@ -2642,7 +2663,10 @@ impl<'a> FnCtxt<'a> {
             }
             return Ty::error();
         }
-        let Some((m, parent_substs, adj)) = self.lookup_method(&rt, &name.name, name.span) else {
+        self.method_arity = Some(args.len());
+        let found = self.lookup_method(&rt, &name.name, name.span);
+        self.method_arity = None;
+        let Some((m, parent_substs, adj)) = found else {
             for a in args {
                 self.check_expr(*a);
             }
