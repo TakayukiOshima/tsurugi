@@ -1,0 +1,11 @@
+[Some(1), Some(2), Some(3)]
+[Ok("a")]
+circle 5
+circle 1 circle 2
+rect 2x3
+3.5
+w
+Some("boxed")
+Some('c')
+[Some(10), Some(20)] 2
+[exit 0]

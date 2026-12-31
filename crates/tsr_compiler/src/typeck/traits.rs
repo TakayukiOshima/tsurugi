@@ -635,6 +635,23 @@ impl Tcx {
         }
     }
 
+    /// タプル構造体・タプルのバリアントの構築子の（引数の型, 戻り値の型）（§5.10 条項 4）。構築子でなければ None
+    pub fn ctor_fn_sig(&self, d: DefId, substs: &Substs) -> Option<(Vec<Ty>, Ty)> {
+        let def = self.def(d);
+        let adt_def = match def.kind {
+            DefKind::Struct => d,
+            DefKind::Variant => def.parent?,
+            _ => return None,
+        };
+        let adt = self.adt(adt_def);
+        let v = &adt.variants[adt.variant_index(d).unwrap_or(0)];
+        if v.ctor != CtorKind::Tuple {
+            return None;
+        }
+        let inputs = v.fields.iter().map(|f| erase_regions(&subst(&f.ty, substs))).collect();
+        Some((inputs, Ty::new(TyKind::Adt(adt_def, substs.clone()))))
+    }
+
     /// 呼び出せる型の（引数の型, 戻り値の型, 呼出し方）。呼び出せなければ None
     pub fn callable_sig(&self, inf: &mut InferTables, env: &ParamEnv, t: &Ty, depth: u32) -> Option<(Vec<Ty>, Ty, ClosureKind)> {
         if depth > 16 {
@@ -657,6 +674,12 @@ impl Tcx {
                 let sig = self.fn_sig(*d);
                 let inputs = sig.inputs.iter().map(|x| erase_regions(&subst(x, s))).collect();
                 Some((inputs, erase_regions(&subst(&sig.output, s)), ClosureKind::Fn))
+            }
+            // 構築子は関数と同じく Fn を実装する（`map(Some)`。§5.10 条項 4）
+            TyKind::FnDef(d, s) => {
+                let (i, o) = self.ctor_fn_sig(*d, s)?;
+                let i = i.iter().map(|x| self.normalize(inf, env, x)).collect();
+                Some((i, self.normalize(inf, env, &o), ClosureKind::Fn))
             }
             TyKind::Ref(_, m, inner) => {
                 let (i, o, k) = self.callable_sig(inf, env, inner, depth + 1)?;

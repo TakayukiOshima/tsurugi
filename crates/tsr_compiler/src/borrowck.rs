@@ -1011,6 +1011,25 @@ impl<'a> Checker<'a> {
                 self.outlives(w[1], w[0]);
             }
         }
+        // 実装の同じ型引数に当たった型どうしは同じ型：中の領域を等しくする（`FromIterator[T] for Vec[T]`）
+        let mut all: HashMap<u32, Vec<Ty>> = HashMap::new();
+        for (p, a) in itr.substs.iter().zip(tr.substs.iter()) {
+            if let (GenericArg::Ty(p), GenericArg::Ty(a)) = (p, a) {
+                match_params_all(p, a, &mut all);
+            }
+        }
+        for ts in all.values() {
+            for w in ts.windows(2) {
+                let mut pairs = vec![];
+                pair_regions(&w[0], &w[1], &mut pairs);
+                for (x, y) in pairs {
+                    if x != y && x != Region::Erased && y != Region::Erased && !matches!(x, Region::Late(_)) && !matches!(y, Region::Late(_)) {
+                        self.outlives(x, y);
+                        self.outlives(y, x);
+                    }
+                }
+            }
+        }
         for r in statics {
             self.outlives(r, Region::Static);
             if let Region::Var(x) = r {
@@ -1046,6 +1065,58 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 self.impl_region_relations(&tr2, depth + 1);
+            }
+        }
+    }
+
+    /// 呼出し先の境界がもたらす領域の関係（呼出しの型引数 s を代入して）：
+    /// - `I: IntoIterator[Item = T]`：関連型を正規化した型と T の領域を等しくする
+    /// - `F: FnMut(A) -> B`：F の値が引数から戻り値を作りうるなら、A の領域は B の領域より長く生きる
+    ///   （`v.iter().map(Some).collect()` の結果は v を借用する）
+    fn bound_region_flows(&mut self, d: DefId, s: &Substs, args: &[Operand], formals: &[Ty]) {
+        for p in self.tcx.all_predicates(d) {
+            match p {
+                Predicate::Projection(tr, a, t) => {
+                    let lhs = Ty::new(TyKind::Projection(tr.def, subst_substs(&tr.substs, s), a));
+                    let lhs = self.tcx.normalize_concrete_env(&lhs, &self.env);
+                    if matches!(lhs.kind(), TyKind::Projection(..)) {
+                        continue;
+                    }
+                    let rhs = self.tcx.normalize_concrete_env(&subst(&t, s), &self.env);
+                    let mut pairs = vec![];
+                    pair_regions(&lhs, &rhs, &mut pairs);
+                    for (x, y) in pairs {
+                        if let (Region::Var(_), Region::Var(_)) = (x, y) {
+                            if x != y {
+                                self.outlives(x, y);
+                                self.outlives(y, x);
+                            }
+                        }
+                    }
+                }
+                Predicate::Trait(tr) if self.tcx.fn_trait_kind(tr.def).is_some() => {
+                    let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(r))) = (tr.substs.get(1), tr.substs.get(2)) else { continue };
+                    let TyKind::Tuple(ins) = a.kind() else { continue };
+                    let ins: Vec<Ty> = ins.iter().map(|t| self.tcx.normalize_concrete_env(&subst(t, s), &self.env)).collect();
+                    let out = self.tcx.normalize_concrete_env(&subst(r, s), &self.env);
+                    let mut outs = vec![];
+                    Self::regions_of(&out, &mut outs);
+                    if outs.is_empty() {
+                        continue;
+                    }
+                    let self_ty = subst(&tr.self_ty(), s);
+                    let op = args.iter().zip(formals.iter()).find(|(_, f)| **f == tr.self_ty()).map(|(a, _)| a.clone());
+                    let mask = self.actual_flow(op.as_ref(), &self_ty).filter(|m| m.len() == ins.len()).unwrap_or_else(|| vec![true; ins.len()]);
+                    for (k, t) in ins.iter().enumerate() {
+                        if !mask[k] {
+                            continue;
+                        }
+                        let mut rs = vec![];
+                        Self::regions_of(t, &mut rs);
+                        self.flow_into_outputs(&rs, &outs);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1690,8 +1761,26 @@ impl<'a> Checker<'a> {
                     if let Predicate::Trait(tr) = p {
                         let tr = TraitRef { def: tr.def, substs: subst_substs(&tr.substs, &s) };
                         self.impl_type_outlives(&tr, span);
+                        // 境界を満たす実装が型引数どうしの領域を結び付ける（`B: FromIterator[Self.Item]` を
+                        // `impl FromIterator[T] for Vec[T]` が満たすなら、結果の Vec[&'b i32] は反復子の要素 &'a i32 の領域を持つ）
+                        if self.tcx.fn_trait_kind(tr.def).is_none() {
+                            let tr = TraitRef {
+                                def: tr.def,
+                                substs: tr
+                                    .substs
+                                    .iter()
+                                    .map(|a| match a {
+                                        GenericArg::Ty(t) => GenericArg::Ty(self.tcx.normalize_concrete_env(t, &self.env)),
+                                        x => x.clone(),
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .into(),
+                            };
+                            self.impl_region_relations(&tr, 0);
+                        }
                     }
                 }
+                self.bound_region_flows(d, &s, args, &sig.inputs);
                 if let Some(trd) = self.tcx.trait_of_method(d) {
                     let n = self.tcx.generics_of(trd).count().min(s.len());
                     let tr = TraitRef { def: trd, substs: s[..n].to_vec().into() };
@@ -1722,6 +1811,48 @@ impl<'a> Checker<'a> {
                 if !cap_rs.is_empty() {
                     let outs = self.out_regions(&dest_ty);
                     self.flow_into_outputs(&cap_rs, &outs);
+                }
+                // 型引数に、引数から参照を返しうる呼び出せる値（参照を含む型を返すクロージャ・関数・構築子・関数ポインタ）が
+                // あれば、戻り値は型引数のほかの参照（反復子が指す先など）から作られうる
+                // （`v.iter().map(Some).collect()`・`v.iter().map(|x| x).collect()` の結果は v を借用している。§8.12.3）
+                let mut producer = false;
+                for a in s.iter() {
+                    if let GenericArg::Ty(t) = a {
+                        t.walk(&mut |x| match x.kind() {
+                            TyKind::Closure(cd, ce, _) => {
+                                if !tcx.mir_sub.get(&(*cd, *ce)).is_some_and(|b| plain_ty(&b.locals[0].ty)) {
+                                    producer = true;
+                                }
+                            }
+                            TyKind::FnDef(g, gs) => {
+                                let out = match tcx.def(*g).kind {
+                                    DefKind::Fn | DefKind::AssocFn => Some(subst(&tcx.fn_sig(*g).output, gs)),
+                                    _ => tcx.ctor_fn_sig(*g, gs).map(|(_, o)| o),
+                                };
+                                if out.is_some_and(|o| !plain_ty(&o)) {
+                                    producer = true;
+                                }
+                            }
+                            TyKind::FnPtr(sig) if !plain_ty(&sig.output) => producer = true,
+                            _ => {}
+                        });
+                    }
+                }
+                if producer {
+                    // 呼び出せる値の型の中の領域（関数項目の型引数など）は除く：値としての参照を持たない
+                    let mut outs = vec![];
+                    data_regions(&dest_ty, &mut outs);
+                    let outs: Vec<u32> = outs.into_iter().filter_map(|r| if let Region::Var(v) = r { Some(v) } else { None }).collect();
+                    if !outs.is_empty() {
+                        let mut rs = vec![];
+                        for a in s.iter() {
+                            if let GenericArg::Ty(t) = a {
+                                data_regions(t, &mut rs);
+                            }
+                        }
+                        let rs: Vec<u32> = rs.into_iter().filter_map(|r| if let Region::Var(v) = r { Some(v) } else { None }).collect();
+                        self.flow_into_outputs(&rs, &outs);
+                    }
                 }
                 // 推論されたシグネチャの関係（7.5）
                 if let Some(p) = params.iter().find(|p| p.infer_from_body) {
@@ -3688,6 +3819,89 @@ fn region_pair(p: Region, a: Region, out: &mut HashMap<u32, Vec<Region>>, static
     match p {
         Region::Early(i) => out.entry(i).or_default().push(a),
         Region::Static => statics.push(a),
+        _ => {}
+    }
+}
+
+/// 型の中の領域のうち、関数項目・クロージャ・関数ポインタの型の中にないもの
+fn data_regions(t: &Ty, out: &mut Vec<Region>) {
+    match t.kind() {
+        TyKind::FnDef(..) | TyKind::Closure(..) | TyKind::FnPtr(_) => {}
+        TyKind::Ref(r, _, x) => {
+            out.push(*r);
+            data_regions(x, out)
+        }
+        TyKind::Ptr(_, x) | TyKind::Slice(x) | TyKind::Array(x, _) => data_regions(x, out),
+        TyKind::Tuple(xs) => {
+            for x in xs.iter() {
+                data_regions(x, out);
+            }
+        }
+        TyKind::Adt(_, ss) | TyKind::Projection(_, ss, _) | TyKind::Opaque(_, _, ss) => {
+            for a in ss.iter() {
+                match a {
+                    GenericArg::Ty(x) => data_regions(x, out),
+                    GenericArg::Region(r) => out.push(*r),
+                    _ => {}
+                }
+            }
+        }
+        _ => crate::collect::collect_regions(t, out),
+    }
+}
+
+/// match_params と同じだが、型引数に当たったすべての型を集める
+fn match_params_all(pat: &Ty, act: &Ty, out: &mut HashMap<u32, Vec<Ty>>) {
+    match (pat.kind(), act.kind()) {
+        (TyKind::Param(i, _), _) => out.entry(*i).or_default().push(act.clone()),
+        (TyKind::Ref(_, _, a), TyKind::Ref(_, _, b)) | (TyKind::Ptr(_, a), TyKind::Ptr(_, b)) | (TyKind::Slice(a), TyKind::Slice(b)) | (TyKind::Array(a, _), TyKind::Array(b, _)) => {
+            match_params_all(a, b, out)
+        }
+        (TyKind::Tuple(a), TyKind::Tuple(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                match_params_all(x, y, out);
+            }
+        }
+        (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db => {
+            for (x, y) in sa.iter().zip(sb.iter()) {
+                if let (GenericArg::Ty(x), GenericArg::Ty(y)) = (x, y) {
+                    match_params_all(x, y, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 同じ形の2つの型の、対応する位置の領域の組
+fn pair_regions(a: &Ty, b: &Ty, out: &mut Vec<(Region, Region)>) {
+    match (a.kind(), b.kind()) {
+        (TyKind::Ref(r1, _, x), TyKind::Ref(r2, _, y)) => {
+            out.push((*r1, *r2));
+            pair_regions(x, y, out)
+        }
+        (TyKind::Ptr(_, x), TyKind::Ptr(_, y)) | (TyKind::Slice(x), TyKind::Slice(y)) | (TyKind::Array(x, _), TyKind::Array(y, _)) => pair_regions(x, y, out),
+        (TyKind::Tuple(x), TyKind::Tuple(y)) => {
+            for (p, q) in x.iter().zip(y.iter()) {
+                pair_regions(p, q, out);
+            }
+        }
+        (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db => {
+            for (p, q) in sa.iter().zip(sb.iter()) {
+                match (p, q) {
+                    (GenericArg::Ty(p), GenericArg::Ty(q)) => pair_regions(p, q, out),
+                    (GenericArg::Region(p), GenericArg::Region(q)) => out.push((*p, *q)),
+                    _ => {}
+                }
+            }
+        }
+        (TyKind::Dyn(_, sa, ..), TyKind::Dyn(_, sb, ..)) => {
+            for (p, q) in sa.iter().zip(sb.iter()) {
+                if let (GenericArg::Ty(p), GenericArg::Ty(q)) = (p, q) {
+                    pair_regions(p, q, out);
+                }
+            }
+        }
         _ => {}
     }
 }

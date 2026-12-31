@@ -413,6 +413,33 @@ fn main() {
 - フィールドアクセス `e.f` は、`e` の型（必要なら自動的に参照外しした型）のフィールドを指す。非公開のフィールドは E1020、存在しないフィールドは E2022。
 - タプルのフィールド `e.0`、`e.1`。
 
+**条項 5.10**（v1.156）：
+1. タプル構造体とタプルのバリアントの名前（`Some`・`Ok`・`E.A`・`P`）は、値として使うと**構築子**になる。構築子の型は関数項目の型と同じく、引数をフィールドとして値を作る関数である（`Some` は `fn(T) -> Option[T]`）。
+2. 構築子は呼べる（`let f = Some; f(3)`）。
+3. 構築子は関数ポインタに変換できる（`let mk: fn(i32) -> E = E.A`）。
+4. 構築子は関数と同じく `Fn`・`FnMut`・`FnOnce` を実装し、`Fn` 系の境界を持つ型引数に渡せる（`v.into_iter().map(Some)`）。`Box[dyn Fn(T) -> Option[T]]` にも変換できる。
+5. 名前付きフィールドの構造体・バリアントは値として使えない（E2028）。フィールドのないもの（`None`）は値そのものである。
+6. v1.156 より前は、構築子を関数ポインタに変換すると実行時に失敗し（インタプリタでは未定義動作の検出）、`Fn` 系の境界に渡すと E2020 だった。
+
+```tsurugi
+enum Shape {
+    Circle(i32),
+    Square(i32),
+}
+fn make_all(sizes: Vec[i32], mk: fn(i32) -> Shape) -> Vec[Shape] {
+    sizes.into_iter().map(mk).collect()
+}
+fn main() {
+    let some: Vec[Option[i32]] = Vec.from([1, 2]).into_iter().map(Some).collect()
+    assert(some.len() == 2)
+    let shapes = make_all(Vec.from([3, 4]), Shape.Square)
+    match shapes[1] {
+        Shape.Square(n) => assert(n == 4),
+        _ => assert(false),
+    }
+}
+```
+
 ## 5.11 クロージャ
 
 ```

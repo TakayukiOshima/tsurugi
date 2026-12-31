@@ -1,0 +1,9 @@
+// expect: error E2028
+// §5.10 条項 5.10：名前付きフィールドのバリアントは値として使えない
+enum Ev {
+    Key { code: i32 },
+    Quit,
+}
+fn main() {
+    let f = Ev.Key
+}

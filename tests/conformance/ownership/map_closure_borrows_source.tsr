@@ -1,0 +1,8 @@
+// expect: error E3006
+// §8.12.3 条項 4：参照を返すクロージャで map した結果は元の値を借用する
+fn main() {
+    let names = Vec.from([String.from("a"), String.from("b")])
+    let strs: Vec[&str] = names.iter().map(|s| s.as_str()).collect()
+    std.mem.drop(names)
+    println("{:?}", strs)
+}

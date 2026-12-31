@@ -2075,7 +2075,7 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         let dst = self.place(dest);
         // 呼び出す関数が戻らない（`-> !`）なら、行き先の型が構造体でも sret にしない（宣言の ABI に合わせる）
         let callee_never = match fty.kind() {
-            TyKind::FnDef(d, _) => self.tcx().fn_sig(*d).output.is_never(),
+            TyKind::FnDef(d, _) => self.tcx().fn_sigs.get(d).is_some_and(|s| s.output.is_never()),
             TyKind::FnPtr(sig) => sig.output.is_never(),
             _ => false,
         };
@@ -2083,7 +2083,7 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         let rl = self.layout(&ret_ty);
         // C の呼出し規約：実引数の型で分類する（可変長引数の部分も同じ規則）
         let is_c = match fty.kind() {
-            TyKind::FnDef(d, _) => crate::cabi::item_is_c(self.tcx(), *d) && !self.tcx().fn_sig(*d).is_intrinsic,
+            TyKind::FnDef(d, _) => crate::cabi::item_is_c(self.tcx(), *d) && !self.tcx().fn_sigs.get(d).is_some_and(|s| s.is_intrinsic),
             TyKind::FnPtr(s) => s.abi_c,
             _ => false,
         };

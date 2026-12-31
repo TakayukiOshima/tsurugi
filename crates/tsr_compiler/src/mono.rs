@@ -126,6 +126,25 @@ impl Tcx {
     }
 
     /// CloneShim の本体：`fn clone(self: &C) -> C`。Copy の捕捉はそのまま複製し、それ以外は Clone.clone を呼ぶ
+    /// 構築子の本体：引数をフィールドとして値を組み立てて返す（型引数は型の型引数のまま。mono_body で置き換える）
+    fn ctor_shim_body(&self, d: DefId) -> Option<Body> {
+        let def = self.def(d);
+        let adt_def = if def.kind == DefKind::Struct { d } else { def.parent? };
+        let substs = self.identity_substs(adt_def);
+        let (inputs, output) = self.ctor_fn_sig(d, &substs)?;
+        let vi = self.adt(adt_def).variant_index(d).unwrap_or(0);
+        let span = def.span;
+        let decl = |ty: Ty| LocalDecl { ty, mutable: true, name: None, span, is_user: false };
+        let mut locals = vec![decl(output)];
+        locals.extend(inputs.iter().cloned().map(decl));
+        let ops = (1..=inputs.len()).map(|i| Operand::Move(Place::local(i as Local))).collect();
+        let stmts = vec![Statement { kind: StmtKind::Assign(Place::local(0), Rvalue::Aggregate(AggKind::Adt(adt_def, vi as u32, substs), ops)), span }];
+        let blocks = vec![BlockData { stmts, term: Some(Terminator { kind: TermKind::Return, span }), is_unsafe: false }];
+        let mut b = Body { owner: d, locals, blocks, arg_count: inputs.len(), span, kind: BodyKind::Fn, elaborated: true, caller_loc: None };
+        self.add_missing_locs(&mut b);
+        Some(b)
+    }
+
     fn clone_shim_body(&self, t: &Ty) -> Body {
         let span = tsr_diag::Span::DUMMY;
         let decl = |ty: Ty| LocalDecl { ty, mutable: true, name: None, span, is_user: false };
@@ -229,7 +248,11 @@ impl Tcx {
     /// 単相化した本体。クロージャ・Fn 境界を持つ値の呼出しは、具体的な型に応じた呼出しに置き換える
     pub fn instance_mir(&self, inst: &Instance) -> Option<Rc<Body>> {
         let raw = match &inst.kind {
-            InstKind::Item(d) => self.mir.get(d).cloned(),
+            InstKind::Item(d) => match self.mir.get(d).cloned() {
+                Some(b) => Some(b),
+                // 関数の値として使う構築子（`map(Some)`・`let f: fn(i32) -> E = E.A`）：値を組み立てて返す本体
+                None => Some(Rc::new(self.ctor_shim_body(*d)?)),
+            },
             InstKind::Closure(d, e) => self.mir_sub.get(&(*d, *e)).cloned(),
             InstKind::FnShim(c, dt) => {
                 if let Some(b) = self.mono_bodies.borrow().get(inst) {
@@ -669,7 +692,7 @@ pub fn collect(tcx: &Tcx, roots: Vec<Instance>) -> MonoItems {
         let s = inst.substs.clone();
         let mut visit_const = |c: &Constant, queue: &mut VecDeque<Instance>, seen: &mut HashSet<Instance>| match &c.kind {
             ConstKind::FnDef(d, cs) => {
-                if matches!(tcx.def(*d).kind, DefKind::Fn | DefKind::AssocFn) {
+                if matches!(tcx.def(*d).kind, DefKind::Fn | DefKind::AssocFn) || tcx.ctor_fn_sig(*d, cs).is_some() {
                     let cs = subst_substs(cs, &s);
                     let i = tcx.resolve_instance(*d, &cs);
                     if seen.insert(i.clone()) {
