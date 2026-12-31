@@ -1,0 +1,10 @@
+// expect: error E2020
+// §8.1.1 条項 4：列挙型のバリアントの構築も、型の境界を満たさなければならない
+enum Shown[T: std.fmt.Display] {
+    One(T),
+    Empty,
+}
+struct Opaque {}
+fn main() {
+    let _s = Shown.One(Opaque {})
+}

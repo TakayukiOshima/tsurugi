@@ -1,0 +1,56 @@
+// §8.1.1 条項 4a：構造体・列挙型の境界から、フィールドに置くクロージャの引数の型を推論する
+use std.collections.HashMap
+
+struct Cache[F: Fn(u64) -> u64] {
+    f: F,
+    memo: HashMap[u64, u64],
+}
+
+impl[F: Fn(u64) -> u64] Cache[F] {
+    fn get(&mut self, k: u64) -> u64 {
+        if let Some(v) = self.memo.get(&k) {
+            return *v
+        }
+        let v = (self.f)(k)
+        self.memo.insert(k, v)
+        v
+    }
+}
+
+struct Counter[F] where F: FnMut(&str) -> usize {
+    f: F,
+}
+
+struct Pair[F: Fn(i32) -> i32](F)
+
+enum Op[F: Fn(i32) -> i32] {
+    Map(F),
+    Keep,
+}
+
+fn apply[F: Fn(i32) -> i32](o: Op[F], x: i32) -> i32 {
+    match o {
+        Op.Map(f) => f(x),
+        Op.Keep => x,
+    }
+}
+
+fn main() {
+    let mut c = Cache { f: |x| x * x, memo: HashMap.new() }
+    println("{} {} {}", c.get(12), c.get(12), c.memo.len())
+
+    let mut total = 0
+    let mut w = Counter { f: |s| { total += s.len(); s.len() } }
+    println("{} {}", (w.f)("abc"), (w.f)("de"))
+    println("{}", total)
+
+    let p = Pair(|x| x.abs() + 1)
+    println("{}", (p.0)(-4))
+
+    println("{}", apply(Op.Map(|x| x.pow(2)), 5))
+    let mut o = Op.Keep
+    if total > 0 {
+        o = Op.Map(|x| x - total as i32)
+    }
+    println("{}", apply(o, 10))
+}
