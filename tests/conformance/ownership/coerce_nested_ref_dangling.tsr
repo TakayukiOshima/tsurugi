@@ -1,0 +1,12 @@
+// expect: error E3003
+// §5.8：参照の参照を外した結果の寿命は、参照先の値の寿命を超えない
+fn id(x: &i32) -> &i32 { x }
+fn main() {
+    let r: &i32
+    {
+        let x = 5
+        let rr = &&x
+        r = id(rr)
+    }
+    println("{}", r)
+}

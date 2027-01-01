@@ -36,6 +36,7 @@
 | §3.8 条項 2a | `pub(package)` の項目・フィールド・メソッド・定数・型別名（同じパッケージでは使え、依存する別のパッケージからは E1011・E1001・E1020・E1019 と注記）、`pub(crate)` などは E0010、`tsr fmt` が `pub(package)` を保つ | items/pub_package_ok、syntax/pub_crate_rejected、run/pub_package、suite pub_package_visibility、tsr_fmt pub_package |
 | §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion、conformance/modules/i32（組込みの型名と同じ名前のパッケージ） |
 | §3.12 | 条件付きコンパイル @cfg・std.target | run/cfg_target（Linux・Windows で別の項目が残る）、ui/cfg_errors、suite cfg_test_predicate |
+| §5.8 参照の参照 | `&&T` → `&T`（クロージャの引数・`max_by` の比較）、`&&String`・`&&&String` → `&str`、`&mut &mut T` → `&mut T`、`&&Vec[T]` → `&[]T`、`&&mut T` → `&mut T` は E2001、寿命の短い参照を外した結果は E3003（3 バックエンド） | run/coerce_nested_refs、types/coerce_shared_to_mut_nested、ownership/coerce_nested_ref_dangling |
 | §5.2 条項 3a | 複合代入の右辺が同じ `Vec` を読む（累積和・2 次元の DP・`VecDeque`・`HashMap` の値）、`Copy` な型の `a *= a`、右辺が参照のまま重なる `v[0] += &v[1]` は E3002（3 バックエンド） | run/compound_assign_index_rhs、ownership/compound_assign_rhs_ref_overlap |
 | §5.6 | for と範囲・配列・可変参照の反復 | run/numeric_casts、run/iter_mut、generics/for_over_copied |
 | §5.4.5 | DerefMut | run/deref_mut、conformance/types/deref_mut_user_type、deref_mut_generic_missing、rc_no_deref_mut、rc_no_deref_mut_coerce、ui/rc_deref_mut、borrowck-reject/deref_mut_immutable_box、deref_mut_while_shared、deref_mut_twice |

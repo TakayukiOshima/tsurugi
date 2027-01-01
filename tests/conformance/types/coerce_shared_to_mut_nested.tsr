@@ -1,0 +1,9 @@
+// expect: error E2001
+// §5.8：&mut T へは &mut だけを通って行ける（&&mut T → &mut T は型強制しない）
+fn inc(x: &mut i32) { *x += 1 }
+fn main() {
+    let mut a = 1
+    let r = &mut a
+    let rr = &r
+    inc(rr)
+}
