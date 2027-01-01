@@ -83,6 +83,7 @@ fn analyze(path: &Path, docs: &HashMap<PathBuf, String>) -> Analysis {
     let mut diags = pre.take();
     diags.extend(tcx.diags.take());
     diags.extend(tsr_compiler::lint::lints(&tcx));
+    let diags = tsr_diag::suppress_after_syntax_errors(diags);
     Analysis { tcx, diags }
 }
 

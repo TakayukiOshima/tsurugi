@@ -18,3 +18,5 @@ syntax-rest-pattern-here = `..` はタプル・構造体・配列のパターン
 syntax-bad-pattern-literal = このパターンにはリテラルと、値がリテラルの定数しか書けません
 syntax-let-not-in-cond = `let` 式は `if`・`while` の条件の中で、`&&` でつないだ項としてだけ書けます
 syntax-vis-only-package = Tsurugi の可視性は `pub`（どこからでも使える）と `pub(package)`（同じパッケージの中だけで使える）だけです。`pub(package)` と書いてください
+syntax-stmt-after-brace = `}` の後の同じ行に文を続けるには、間に `;` を書く（または改行する）
+syntax-stmt-after-brace.fix = `}` の後に `;` を加える

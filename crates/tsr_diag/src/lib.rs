@@ -193,6 +193,16 @@ pub struct Diags {
     list: RefCell<Vec<Diagnostic>>,
 }
 
+/// 構文の誤り（E0xxx）があれば、それ以外の診断を除く（§14.1）。構文の誤りから回復した残りの部分で起きる
+/// 型・借用の誤りや未使用の警告は、構文を直せば消えることが多く、本当の原因を見えにくくする
+pub fn suppress_after_syntax_errors(diags: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let is_syntax = |d: &Diagnostic| d.is_error() && d.code.len() == 5 && d.code.starts_with("E0");
+    if !diags.iter().any(is_syntax) {
+        return diags;
+    }
+    diags.into_iter().filter(|d| is_syntax(d)).collect()
+}
+
 impl Diags {
     pub fn emit(&self, d: Diagnostic) {
         self.list.borrow_mut().push(d);

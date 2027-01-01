@@ -20,6 +20,7 @@
 | §1.7 | 改行による文の終端 | conformance/syntax/newline_rules |
 | §2.3.1 | ビット演算子と比較の優先順位 | conformance/syntax/precedence_bitand |
 | §2.3.2 | 比較演算子の連鎖の禁止 | conformance/syntax/chained_comparison |
+| §2.10 条項 1・2 | 構文の誤りがあれば型の誤り・未使用の警告を出さない、`}` の後の同じ行の文（E0010、注記と `};` の修正案、英語・日本語） | ui/stmt_after_brace、syntax/stmt_after_brace_same_line |
 | §1.5.1 | 整数リテラルの範囲 | conformance/types/int_literal_range |
 | §1.5.4（生文字列の #） | `r#"…"#`・`r##"…"##`（中の `"`・`"#`、改行、空）、`br"…"`・`br#"…"#`、パターン・書式文字列での使用、生識別子 `r#名前` との区別、閉じていなければ E0002、整形で変わらない | run/raw_string_hashes、syntax/raw_string_hash_ok、syntax/raw_string_hash_unterminated |
 | §4.2 条項 4 | 整数の overflowing_*（add・sub・mul・neg・pow・div・rem・shl・shr）、wrapping_div/rem/shl/shr、checked_shl/shr、saturating_div、midpoint（丸めの向き・あふれない）、*_add_signed（全幅の型・3 バックエンド） | run/int_overflowing_ops、types/int_overflowing_ok |

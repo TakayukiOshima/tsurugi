@@ -76,7 +76,7 @@ pub fn render_diags(sm: &SourceMap, diags: Vec<tsr_diag::Diagnostic>, json: bool
     let r = Renderer { sm, lang: current_lang(), color: !json && std::env::var("NO_COLOR").is_err() && is_tty() };
     let mut errors = 0;
     let mut warnings = 0;
-    let mut sorted = diags;
+    let mut sorted = tsr_diag::suppress_after_syntax_errors(diags);
     sorted.sort_by_key(|d| (d.primary.map(|s| (s.file, s.lo)).unwrap_or((u32::MAX, 0))));
     let mut seen = std::collections::HashSet::new();
     for d in sorted {
