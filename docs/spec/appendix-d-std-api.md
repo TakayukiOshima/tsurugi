@@ -2775,6 +2775,18 @@ pub trait SliceIndex[T]
 - `fn get(self, s: &[]T) -> Option[&[]T]`
 - `fn get_mut(self, s: &mut []T) -> Option[&mut []T]`
 
+**`impl[] []u8`**
+
+- `pub fn is_ascii(&self) -> bool` — すべてのバイトが ASCII か
+- `pub fn eq_ignore_ascii_case(&self, other: &[]u8) -> bool` — ASCII の大文字・小文字を区別せずに等しいか（長さが違えば false）
+- `pub fn to_ascii_uppercase(&self) -> Vec[u8]` — ASCII の小文字を大文字にした新しい Vec
+- `pub fn to_ascii_lowercase(&self) -> Vec[u8]` — ASCII の大文字を小文字にした新しい Vec
+- `pub fn make_ascii_uppercase(&mut self)`
+- `pub fn make_ascii_lowercase(&mut self)`
+- `pub fn trim_ascii(&self) -> &[]u8` — 前後の ASCII の空白を除いた部分
+- `pub fn trim_ascii_start(&self) -> &[]u8`
+- `pub fn trim_ascii_end(&self) -> &[]u8`
+
 ## `std.str`
 
 文字列スライス（常に有効な UTF-8）

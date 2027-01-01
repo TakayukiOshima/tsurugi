@@ -353,6 +353,32 @@ fn main() {
 }
 ```
 
+### 13.5e バイトの ASCII（u8・[]u8）
+
+**条項 13.5e**（v1.159）：
+1. `u8` は `char` と同じ名前の ASCII の判定を持つ：`is_ascii`・`is_ascii_digit`・`is_ascii_uppercase`・`is_ascii_lowercase`・`is_ascii_alphabetic`・`is_ascii_alphanumeric`・`is_ascii_hexdigit`・`is_ascii_octdigit`・`is_ascii_whitespace`（空白・`\t`・`\n`・改ページ・`\r`。垂直タブは含まない）・`is_ascii_graphic`・`is_ascii_punctuation`・`is_ascii_control`。
+   - これらは `&self` を取る（Rust の `u8` と同じ）。そのため `bytes().filter(u8.is_ascii_digit)` と書ける。
+2. 変換は `to_ascii_uppercase`・`to_ascii_lowercase`（新しい `u8`）、`make_ascii_uppercase`・`make_ascii_lowercase`（その場で書き換える）。`eq_ignore_ascii_case(&other)` は大文字・小文字を区別せずに比べる。
+3. 128 以上のバイトはどの分類にも入らず、変換しても変わらない。
+4. `[]u8`（と `Vec[u8]`・`[N]u8`）の操作：
+   - `is_ascii`：すべてのバイトが ASCII か。
+   - `eq_ignore_ascii_case(other)`：長さが違えば `false`。
+   - `to_ascii_uppercase`・`to_ascii_lowercase`：変換した新しい `Vec[u8]` を返す。
+   - `make_ascii_uppercase`・`make_ascii_lowercase`：その場で書き換える。
+   - `trim_ascii`・`trim_ascii_start`・`trim_ascii_end`：前後の ASCII の空白を除いた部分を返す。
+
+```tsurugi
+fn main() {
+    let line = "  GET /Index.HTML  ".as_bytes().trim_ascii()
+    let (method, path) = line.split_at(3)
+    assert(method.eq_ignore_ascii_case(b"get"))
+    let lower = path.to_ascii_lowercase()
+    assert(lower.as_slice() == b" /index.html".as_slice())
+    let digits: u32 = "a1b2c3".bytes().filter(u8.is_ascii_digit).fold(0, |n, d| n * 10 + (d - b'0') as u32)
+    assert(digits == 123)
+}
+```
+
 ## 13.6 コレクション
 
 | 型 | 規範的な性質 |

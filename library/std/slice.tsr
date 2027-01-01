@@ -1648,3 +1648,50 @@ impl[T] SliceIndex[T] for std.ops.RangeFull {
     fn get(self, s: &[]T) -> Option[&[]T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&s[a..b]), None => None } }
     fn get_mut(self, s: &mut []T) -> Option[&mut []T] { match range_bounds(&self, s.len()) { Some((a, b)) => Some(&mut s[a..b]), None => None } }
 }
+
+/// バイト列の ASCII の判定と変換（§13.5e）
+impl[] []u8 {
+    /// すべてのバイトが ASCII か
+    pub fn is_ascii(&self) -> bool {
+        for b in self.iter() { if !b.is_ascii() { return false } }
+        true
+    }
+    /// ASCII の大文字・小文字を区別せずに等しいか（長さが違えば false）
+    pub fn eq_ignore_ascii_case(&self, other: &[]u8) -> bool {
+        if self.len() != other.len() { return false }
+        for i in 0..self.len() {
+            if !self[i].eq_ignore_ascii_case(&other[i]) { return false }
+        }
+        true
+    }
+    /// ASCII の小文字を大文字にした新しい Vec
+    pub fn to_ascii_uppercase(&self) -> Vec[u8] {
+        let mut v = Vec.with_capacity(self.len())
+        for b in self.iter() { v.push(b.to_ascii_uppercase()) }
+        v
+    }
+    /// ASCII の大文字を小文字にした新しい Vec
+    pub fn to_ascii_lowercase(&self) -> Vec[u8] {
+        let mut v = Vec.with_capacity(self.len())
+        for b in self.iter() { v.push(b.to_ascii_lowercase()) }
+        v
+    }
+    pub fn make_ascii_uppercase(&mut self) {
+        for b in self.iter_mut() { b.make_ascii_uppercase() }
+    }
+    pub fn make_ascii_lowercase(&mut self) {
+        for b in self.iter_mut() { b.make_ascii_lowercase() }
+    }
+    /// 前後の ASCII の空白を除いた部分
+    pub fn trim_ascii(&self) -> &[]u8 { self.trim_ascii_start().trim_ascii_end() }
+    pub fn trim_ascii_start(&self) -> &[]u8 {
+        let mut i = 0
+        while i < self.len() && self[i].is_ascii_whitespace() { i += 1 }
+        &self[i..]
+    }
+    pub fn trim_ascii_end(&self) -> &[]u8 {
+        let mut n = self.len()
+        while n > 0 && self[n - 1].is_ascii_whitespace() { n -= 1 }
+        &self[..n]
+    }
+}
