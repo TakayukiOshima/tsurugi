@@ -2863,8 +2863,16 @@ impl<'a> FnCtxt<'a> {
             if let Some(index_tr) = self.tcx.lang("Index") {
                 let trf = TraitRef { def: index_tr, substs: vec![GenericArg::Ty(s.clone()), GenericArg::Ty(it.clone())].into() };
                 let mut probe = self.inf.clone();
-                if let SelectResult::Ok(_) = self.tcx.select(&mut probe, &self.env, &trf) {
-                    self.inf = probe;
+                let sel = self.tcx.select(&mut probe, &self.env, &trf);
+                // 添字の型がまだ決まらず（`m[&1]` の整数・`grid[&(x, y)]` の組）に候補を1つに絞れないときは、
+                // 義務として残して後の推論で決める（メソッド呼出しの `m.get(&1)` と同じ。§5.4.6）
+                let deferred = matches!(sel, SelectResult::Ambiguous) && self.resolve(&it).has_infer() && !matches!(self.shallow(s).kind(), TyKind::Infer(_));
+                if matches!(sel, SelectResult::Ok(_)) || deferred {
+                    if deferred {
+                        self.register(trf.clone(), self.span(e));
+                    } else {
+                        self.inf = probe;
+                    }
                     for a in adj.clone() {
                         self.add_adjust(base, a);
                     }
@@ -2876,7 +2884,7 @@ impl<'a> FnCtxt<'a> {
                         let trm = TraitRef { def: im, substs: trf.substs.clone() };
                         let mut p2 = self.inf.clone();
                         match self.tcx.select(&mut p2, &self.env, &trm) {
-                            SelectResult::Ok(_) => {
+                            r if matches!(r, SelectResult::Ok(_)) || (deferred && matches!(r, SelectResult::Ambiguous)) => {
                                 let mm = self.tcx.traits[&im].methods.iter().find(|(n, _)| n == "index_mut").map(|x| x.1)?;
                                 Some((mm, trm.substs))
                             }

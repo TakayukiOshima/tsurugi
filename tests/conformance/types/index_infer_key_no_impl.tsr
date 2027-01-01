@@ -1,0 +1,7 @@
+// expect: error E2017
+// §5.4.6：推論で決まる添字でも、どの実装にも当てはまらなければエラー
+fn main() {
+    let mut m: std.collections.HashMap[String, i32] = std.collections.HashMap.new()
+    m.insert(String.from("a"), 1)
+    println("{}", m[&1])
+}
