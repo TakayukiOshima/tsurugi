@@ -994,6 +994,7 @@ trait TryInto[T] { type Error; fn try_into(self) -> Result[T, Self.Error] }
    - `&[]T` → `[N]T`（`T: Copy`）・`&[N]T`、`&mut []T` → `&mut [N]T`（長さが違えば `TryFromSliceError`）、`Vec[T]` → `[N]T`（長さが違えば元の `Vec` を `Err` で返す）。
    - 誤りの型はどれも `Debug`・`Display`・`Clone`・`Copy`・`Eq` を実装し、`?` で `std.error.Error` に変換できる（§9.2）。
 7. `AsRef[T]`（`fn as_ref(&self) -> &T`、プレリュードにある）は安価な参照の変換である。標準の実装：`str`・`String` → `str`・`[]u8`、`[]T`・`Vec[T]` → `[]T`、`Path`・`PathBuf`・`str`・`String` → `Path`（§13.9.3）、`Path`・`PathBuf` → `str`、`Box[T]`・`Rc[T]`・`Arc[T]` → `T`（v1.161。`Box[dyn Trait]` から `&dyn Trait` を得られる）。`T: AsRef[U]` なら `&T`・`&mut T` も `AsRef[U]` を実装する。
+7a. `AsMut[T]`（`fn as_mut(&mut self) -> &mut T`、プレリュードにある。v1.166）は `AsRef` の可変版である。標準の実装：`str`・`String` → `str`、`[]T`・`[N]T`・`Vec[T]` → `[]T`、`Vec[T]` → `Vec[T]`、`Box[T]` → `T`。`T: AsMut[U]` なら `&mut T` も `AsMut[U]` を実装する。`Rc`・`Arc` は中身を共有するので実装しない。型が同じ名前のメソッドを持てばそちらが先に選ばれる（`Option.as_mut` は `Option[&mut T]` を返す。§5.7）。
 
 ```tsurugi
 struct Meters { v: f64 }
