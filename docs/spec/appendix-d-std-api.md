@@ -999,6 +999,22 @@ pub struct RangeFull
 
 - `pub fn contains(&self, v: &T) -> bool`
 
+**`impl Range[f64]`**
+
+- `pub fn contains(&self, v: &f64) -> bool`
+
+**`impl RangeInclusive[f64]`**
+
+- `pub fn contains(&self, v: &f64) -> bool`
+
+**`impl Range[f32]`**
+
+- `pub fn contains(&self, v: &f32) -> bool`
+
+**`impl RangeInclusive[f32]`**
+
+- `pub fn contains(&self, v: &f32) -> bool`
+
 ```tsurugi
 @derive(Debug, Clone, Copy, Eq)
 pub enum Bound[T]
