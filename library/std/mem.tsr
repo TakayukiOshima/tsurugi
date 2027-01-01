@@ -2,6 +2,10 @@
 
 pub fn size_of[T]() -> usize { std.intrinsics.size_of[T]() }
 pub fn align_of[T]() -> usize { std.intrinsics.align_of[T]() }
+/// 参照先の値の大きさ（バイト）。スライス・`str` は要素数×要素の大きさ、`dyn Trait` は中身の具体型の大きさ（§13.8 条項 1）
+pub fn size_of_val[T: ?Sized](v: &T) -> usize { std.intrinsics.size_of_val(v as *const T) }
+/// 参照先の値の整列（バイト）。スライス・`str` は要素の整列、`dyn Trait` は中身の具体型の整列（§13.8 条項 1）
+pub fn align_of_val[T: ?Sized](v: &T) -> usize { std.intrinsics.align_of_val(v as *const T) }
 pub fn forget[T](v: T) { std.intrinsics.forget(v) }
 
 /// dest の値を v に置き換え、元の値を返す

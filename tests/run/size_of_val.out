@@ -1,0 +1,11 @@
+u16 2 2
+array 12 4
+slice 8 4 empty 0
+str 6 1
+zst 0 tuples 32
+vec 32 24 string 3 24
+dyn (8, 8) area 4
+dyn (40, 8) area 7
+shared 3 42
+deref
+[exit 0]
