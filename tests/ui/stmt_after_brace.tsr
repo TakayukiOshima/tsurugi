@@ -1,0 +1,9 @@
+// §2.5・§14.1：`}` の後の同じ行の文は構文の誤り。構文の誤りがあれば、型の誤りや未使用の警告は出さない
+fn total(xs: &[]i32) -> i32 {
+    let mut sum = 0
+    for x in xs { sum += *x } sum
+}
+fn main() {
+    let unused = 1
+    println("{}", total(&[1, 2]))
+}

@@ -1,0 +1,10 @@
+error[E0010]: expected newline or `;`, found `sum`
+ --> stmt_after_brace.tsr:4:31
+  |
+4 |     for x in xs { sum += *x } sum
+  |                               ^^^ 
+  |
+  = note: a statement after `}` on the same line needs `;` before it (or start it on a new line)
+  = help: add `;` after `}`
+
+aborting due to 1 previous error(s)

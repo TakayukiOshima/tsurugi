@@ -1,0 +1,6 @@
+// expect: error E0010
+// §2.5：`}` の後の同じ行に文を続けるには `;` が要る
+fn main() {
+    let mut n = 0
+    if n == 0 { n = 1 } println("{}", n)
+}

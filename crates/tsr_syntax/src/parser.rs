@@ -1786,6 +1786,14 @@ impl<'a> Parser<'a> {
             K::RBrace | K::Eof => Ok(false),
             _ => {
                 self.expected("newline or `;`");
+                // `}` の後の同じ行に次の文を書いた（§2.5）：`;` か改行が要る
+                if self.pos > 0 && self.toks[self.pos - 1].kind == K::RBrace {
+                    let rb = self.prev_span();
+                    if let Some(d) = self.errors.last_mut() {
+                        let d2 = std::mem::replace(d, Diagnostic::error("E0010", "syntax-expected"));
+                        *d = d2.note("syntax-stmt-after-brace").fix(rb, "};", "syntax-stmt-after-brace.fix");
+                    }
+                }
                 Err(())
             }
         }
