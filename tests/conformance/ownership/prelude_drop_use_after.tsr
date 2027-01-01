@@ -1,0 +1,7 @@
+// expect: error E3001
+// §13.2：プレリュードの drop は値をムーブする
+fn main() {
+    let s = String.from("x")
+    drop(s)
+    println("{}", s)
+}

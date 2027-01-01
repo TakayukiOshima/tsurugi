@@ -1,0 +1,7 @@
+drop 2
+after b
+5
+[0, 1, 2]
+end
+drop 1
+[exit 0]

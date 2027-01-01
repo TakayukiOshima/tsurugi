@@ -192,6 +192,7 @@
 | §11.1 | unsafe 操作 | conformance/unsafe/raw_deref_requires_unsafe、extern_call_requires_unsafe |
 | §11.5 | C FFI・`@repr(C)` | conformance/unsafe/ffi_ok、run/repr_c_enum |
 | §13.2.1 | Option と Result のメソッド | run/option_result_combinators、run/result_expect_err_panic、generics/option_copied_requires_copy、generics/option_flatten_requires_nested、ownership/option_get_or_insert_borrows |
+| §13.2 プレリュードの drop | `use` なしの `drop(v)`（Drop の順序、MutexGuard を早く外す、チャネルの送信側を閉じる）、ムーブ後の使用は E3001（3 バックエンド） | run/prelude_drop、ownership/prelude_drop_use_after |
 | §13.3 | 書式文字列と書式指定 | run/format_spec、conformance/format/positional_named_ok、unknown_type、minus_flag、unterminated、arg_index_out_of_range、arg_unused、arg_count、hex_needs_integer、exp_needs_numeric、width_arg_usize、named_unknown、ui/fmt_invalid |
 | §13.3 | assert_ne（等しければパニック、Debug の left / right）、assert_eq・assert_ne の書式のメッセージ（失敗したときだけ評価、名前で参照した変数）、引数の数の誤り E2030、3 バックエンド | run/assert_ne、run/assert_ne_fail、run/assert_eq_message_fail、errors/assert_ne_arity |
 | §13.3 | dbg（位置・式の文字列・`{:#?}` の値を標準エラー出力へ、値を返す、複数の引数は組、引数なし、参照、ムーブ、ジェネリックな関数、`dbg` という関数があれば普通の呼出し、3 バックエンド）、Debug がなければ E2020、ムーブ後の使用は E3001 | run/dbg_builtin、errors/dbg_no_debug、ownership/dbg_moves |

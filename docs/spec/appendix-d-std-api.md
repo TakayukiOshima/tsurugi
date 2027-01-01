@@ -28,6 +28,7 @@ pub use std.convert.{From, Into, AsRef, AsMut, TryFrom, TryInto}
 pub use std.str.FromStr
 pub use std.collections.HashMap
 pub use std.hash.Hash
+pub use std.mem.drop
 ```
 
 ## `std.option`
