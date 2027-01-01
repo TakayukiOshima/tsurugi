@@ -79,7 +79,7 @@ fn analyze(path: &Path, docs: &HashMap<PathBuf, String>) -> Analysis {
             pkgs.push(SourcePackage { name, is_std: false, is_user: true, layer: Default::default(), files: vec![(vec![], fid, ast)] });
         }
     }
-    let tcx = tsr_compiler::analyze(sm, Options { overflow_checks: true, ..Default::default() }, pkgs);
+    let tcx = tsr_compiler::analyze(sm, Options { overflow_checks: true, debug_assertions: true, ..Default::default() }, pkgs);
     let mut diags = pre.take();
     diags.extend(tcx.diags.take());
     diags.extend(tsr_compiler::lint::lints(&tcx));

@@ -1,0 +1,5 @@
+// expect: error E2001
+// §13.3 条項 13.3a：検査しないビルドでも引数の型は検査する
+fn main() {
+    debug_assert_eq(1, "one")
+}

@@ -175,6 +175,39 @@ fn reproducible() {
     assert!(failures.is_empty(), "builds differ between directories: {}", failures.join(", "));
 }
 
+/// debug_assert（§13.3 条項 13.3a）：デバッグビルドと `tsr test` では検査して引数を評価し、リリースビルドでは評価しない。
+/// `@cfg(debug_assertions)` も同じ。マニフェストの `[profile.*] debug-assertions` で入れ替えられる
+#[test]
+fn debug_assertions_profiles() {
+    let dir = std::env::temp_dir().join(format!("tsr-dbgassert-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let head = "[package]\nname = \"da\"\nversion = \"0.1.0\"\nedition = \"2031\"\n";
+    std::fs::write(
+        dir.join("src/main.tsr"),
+        "fn bump(n: &mut i32) -> bool { *n += 1; true }\n@cfg(debug_assertions)\nfn mode() -> &'static str { \"checked\" }\n@cfg(not(debug_assertions))\nfn mode() -> &'static str { \"unchecked\" }\nfn main() {\n    let mut n = 0\n    debug_assert(bump(&mut n))\n    println(\"{} {}\", mode(), n)\n    debug_assert_eq(n + 1, 3, \"n = {n}\")\n    println(\"end\")\n}\n@test\nfn t() { debug_assert(1 > 2, \"in test\") }\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let o = tsr().arg("run").args(args).current_dir(&dir).output().unwrap();
+        format!("{}[exit {}]", output_text(&o).replace(&dir.display().to_string(), ""), o.status.code().unwrap_or(134))
+    };
+    let checked = ["checked 1\n", "panic at <da>/src/main.tsr:10:5: assertion `left == right` failed: n = 1\n  left: 2\n right: 3\n"];
+    std::fs::write(dir.join("Tsurugi.toml"), head).unwrap();
+    for m in [&[][..], &["--interp"][..]] {
+        let got = run(m);
+        assert!(checked.iter().all(|c| got.contains(c)) && !got.contains("end") && got.ends_with("[exit 134]"), "debug {:?}:\n{}", m, got);
+    }
+    assert_eq!(run(&["--release"]), "unchecked 0\nend\n[exit 0]");
+    let o = tsr().arg("test").current_dir(&dir).output().unwrap();
+    assert!(!o.status.success() && output_text(&o).contains("in test"), "tsr test:\n{}", output_text(&o));
+    std::fs::write(dir.join("Tsurugi.toml"), format!("{}\n[profile.debug]\ndebug-assertions = false\n\n[profile.release]\ndebug-assertions = true\n", head)).unwrap();
+    assert_eq!(run(&[]), "unchecked 0\nend\n[exit 0]");
+    let got = run(&["--release"]);
+    assert!(checked.iter().all(|c| got.contains(c)) && !got.contains("end") && got.ends_with("[exit 134]"), "release with debug-assertions:\n{}", got);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// リリースビルドの分割（§15.4.2）：`TSR_CODEGEN_UNITS` でモジュールを分けて並列に最適化し、ThinLTO でリンクしても、
 /// 1 つのモジュールのときと同じ出力になり、ディレクトリとスレッドの数（`TSR_JOBS`）によらず実行ファイルがビット単位で一致する。
 /// 変更のない単位は次のビルドで最適化し直さない。llvm-split か ld.lld がなければ飛ばす

@@ -382,11 +382,14 @@ fn parse_flags(rest: &[String]) -> Flags {
 }
 
 pub fn options_for(m: Option<&Manifest>, release: bool, test: bool) -> Options {
-    let mut o = Options { overflow_checks: true, release, test_mode: test, ..Default::default() };
+    let mut o = Options { overflow_checks: true, debug_assertions: !release, release, test_mode: test, ..Default::default() };
     if let Some(m) = m {
         let prof = m.profiles.get(if release { "release" } else { "debug" });
         if let Some(p) = prof {
             o.debug_override = p.debug;
+            if let Some(d) = p.debug_assertions {
+                o.debug_assertions = d;
+            }
             if let Some(ov) = &p.overflow {
                 // 既定は trap（詳細設計書 1.1）。wrap を選んだ場合のみ検査を外す
                 o.overflow_checks = ov != "wrap";

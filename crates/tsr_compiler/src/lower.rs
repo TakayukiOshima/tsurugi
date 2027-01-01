@@ -996,7 +996,15 @@ impl<'t> Lowerer<'t> {
                         if id.name == "dbg" && !args.iter().any(|a| named_arg(a).is_some()) {
                             return self.lower_dbg(args, span);
                         }
-                        if let Some(b) = Builtin::from_name(&id.name) {
+                        // debug_assert 系（§13.3a）は `if <検査する> { assert…(…) }` にする。検査しないビルドでも
+                        // 引数の型は検査するが、評価はしない
+                        let (bname, debug) = match id.name.as_str() {
+                            "debug_assert" => ("assert", true),
+                            "debug_assert_eq" => ("assert_eq", true),
+                            "debug_assert_ne" => ("assert_ne", true),
+                            n => (n, false),
+                        };
+                        if let Some(b) = Builtin::from_name(bname) {
                             // 名前付きの引数（`x = 式`）は位置引数の後ろに並べる（§13.3）
                             let takes_fmt = !matches!(b, Builtin::SizeOf | Builtin::TypeName | Builtin::Asm);
                             let mut pos_args = vec![];
@@ -1026,7 +1034,12 @@ impl<'t> Lowerer<'t> {
                             }
                             let mut args: Vec<ExprId> = pos_args.iter().chain(named_exprs.iter()).map(|a| self.lower_expr(a)).collect();
                             self.capture_fmt_names(b, &mut args, &named);
-                            return self.add(ExprKind::Builtin { kind: b, args }, span);
+                            let call = self.add(ExprKind::Builtin { kind: b, args }, span);
+                            if debug {
+                                let on = self.add(ExprKind::Lit(ast::Lit::Bool(self.tcx.opts.debug_assertions)), span);
+                                return self.add(ExprKind::If(on, call, None), span);
+                            }
+                            return call;
                         }
                     }
                 }

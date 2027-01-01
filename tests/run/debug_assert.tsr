@@ -1,0 +1,21 @@
+// §13.3 条項 13.3a：debug_assert・debug_assert_eq・debug_assert_ne（成功する検査。出力はビルドによらない）
+fn mean(xs: &[]f64) -> f64 {
+    debug_assert(!xs.is_empty(), "mean of an empty slice")
+    let mut s = 0.0
+    for x in xs { s += *x }
+    s / xs.len() as f64
+}
+
+fn main() {
+    let v = Vec.from([3, 1, 2])
+    debug_assert(v.len() == 3)
+    debug_assert_eq(v.iter().sum[i32](), 6, "sum of {:?}", v)
+    debug_assert_ne(v[0], v[1])
+    let name = "tsurugi"
+    debug_assert(name.len() > 3, "short name {name}")
+    let m = mean(&[1.0, 2.0, 3.0])
+    debug_assert_eq(m, 2.0)
+    // 文としても式としても使える（型は ()）
+    let u: () = debug_assert(true)
+    println("{:?} {} {:?}", v, m, u)
+}
