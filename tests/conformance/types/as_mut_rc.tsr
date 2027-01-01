@@ -1,0 +1,6 @@
+// expect: error E2020
+// §13.10b 項目 7a：Rc は中身を共有するので AsMut を実装しない
+fn zero[T: AsMut[i32]](mut t: T) { *t.as_mut() = 0 }
+fn main() {
+    zero(std.rc.Rc.new(5))
+}

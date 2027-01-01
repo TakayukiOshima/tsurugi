@@ -179,6 +179,34 @@ impl[T] AsRef[[]T] for Vec[T] {
     fn as_ref(&self) -> &[]T { self.as_slice() }
 }
 
+/// 安価な可変参照の変換（§13.10b 項目 7a）。`AsRef` の可変版
+pub trait AsMut[T] {
+    fn as_mut(&mut self) -> &mut T
+}
+
+/// 可変参照を通しても同じものとして見られる
+impl['a, T: AsMut[U], U] AsMut[U] for &'a mut T {
+    fn as_mut(&mut self) -> &mut U { (**self).as_mut() }
+}
+impl AsMut[str] for str {
+    fn as_mut(&mut self) -> &mut str { self }
+}
+impl AsMut[str] for String {
+    fn as_mut(&mut self) -> &mut str { self.as_mut_str() }
+}
+impl[T] AsMut[[]T] for []T {
+    fn as_mut(&mut self) -> &mut []T { self }
+}
+impl[T, comptime N: usize] AsMut[[]T] for [N]T {
+    fn as_mut(&mut self) -> &mut []T { self.as_mut_slice() }
+}
+impl[T] AsMut[[]T] for Vec[T] {
+    fn as_mut(&mut self) -> &mut []T { self.as_mut_slice() }
+}
+impl[T] AsMut[Vec[T]] for Vec[T] {
+    fn as_mut(&mut self) -> &mut Vec[T] { self }
+}
+
 /// どの型も自分自身から変換できる（§13.10b）
 impl[T] From[T] for T {
     fn from(value: T) -> T { value }

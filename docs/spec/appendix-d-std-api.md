@@ -24,7 +24,7 @@ pub use std.cmp.{Eq, Ord, Ordering}
 pub use std.ops.{Drop, Fn, FnMut, FnOnce}
 pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, ExactSizeIterator, FromIterator}
 pub use std.fmt.{Display, Debug, ToString}
-pub use std.convert.{From, Into, AsRef, TryFrom, TryInto}
+pub use std.convert.{From, Into, AsRef, AsMut, TryFrom, TryInto}
 pub use std.str.FromStr
 pub use std.collections.HashMap
 pub use std.hash.Hash
@@ -702,6 +702,41 @@ pub trait AsRef[T]
 **`impl[T] AsRef[[]T] for Vec[T]`**
 
 - `fn as_ref(&self) -> &[]T`
+
+```tsurugi
+pub trait AsMut[T]
+```
+安価な可変参照の変換（§13.10b 項目 7a）。`AsRef` の可変版
+
+- `fn as_mut(&mut self) -> &mut T`
+
+**`impl['a, T: AsMut[U], U] AsMut[U] for &'a mut T`**
+
+- `fn as_mut(&mut self) -> &mut U`
+
+**`impl AsMut[str] for str`**
+
+- `fn as_mut(&mut self) -> &mut str`
+
+**`impl AsMut[str] for String`**
+
+- `fn as_mut(&mut self) -> &mut str`
+
+**`impl[T] AsMut[[]T] for []T`**
+
+- `fn as_mut(&mut self) -> &mut []T`
+
+**`impl[T, comptime N: usize] AsMut[[]T] for [N]T`**
+
+- `fn as_mut(&mut self) -> &mut []T`
+
+**`impl[T] AsMut[[]T] for Vec[T]`**
+
+- `fn as_mut(&mut self) -> &mut []T`
+
+**`impl[T] AsMut[Vec[T]] for Vec[T]`**
+
+- `fn as_mut(&mut self) -> &mut Vec[T]`
 
 **`impl[T] From[T] for T`**
 
@@ -3872,6 +3907,10 @@ pub unsafe fn box_free_moved[T](p: *mut T)
 **`impl[T] std.convert.AsRef[T] for Box[T]`**
 
 - `fn as_ref(&self) -> &T`
+
+**`impl[T] std.convert.AsMut[T] for Box[T]`**
+
+- `fn as_mut(&mut self) -> &mut T`
 
 ## `std.rc`
 

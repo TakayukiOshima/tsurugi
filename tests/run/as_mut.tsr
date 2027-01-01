@@ -1,0 +1,26 @@
+// §13.10b 項目 7a：AsMut
+fn zero_first[T: AsMut[[]i32]](mut t: T) -> T {
+    t.as_mut()[0] = 0
+    t
+}
+fn shout[S: AsMut[str]](s: &mut S) { s.as_mut().make_ascii_uppercase() }
+fn push_one[V: AsMut[Vec[i32]]](v: &mut V) { v.as_mut().push(1) }
+
+fn main() {
+    println("{:?} {:?}", zero_first(Vec.from([5, 6])), zero_first([7, 8]))
+    // &mut T も T の AsMut を持つ
+    let mut v = Vec.from([1, 2])
+    zero_first(&mut v)
+    push_one(&mut v)
+    let mut s = String.from("abc")
+    shout(&mut s)
+    let mut b = Box.new(41)
+    *b.as_mut() += 1
+    // 型の同じ名前のメソッドが先に選ばれる
+    let mut o = Some(3)
+    if let Some(x) = o.as_mut() { *x += 1 }
+    let mut arr = [3, 1, 2]
+    let sl: &mut []i32 = arr.as_mut()
+    sl.sort()
+    println("{:?} {} {} {:?} {:?}", v, s, b, o, arr)
+}

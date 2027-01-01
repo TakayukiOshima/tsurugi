@@ -162,3 +162,8 @@ impl[T] std.iter.FromIterator[T] for Box[[]T] {
 impl[T] std.convert.AsRef[T] for Box[T] {
     fn as_ref(&self) -> &T { &**self }
 }
+
+/// 中身への可変参照（§13.10b 項目 7a）
+impl[T] std.convert.AsMut[T] for Box[T] {
+    fn as_mut(&mut self) -> &mut T { &mut **self }
+}
