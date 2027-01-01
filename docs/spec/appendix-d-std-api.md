@@ -1797,6 +1797,16 @@ pub fn align_of[T]() -> usize
 ```
 
 ```tsurugi
+pub fn size_of_val[T: ?Sized](v: &T) -> usize
+```
+参照先の値の大きさ（バイト）。スライス・`str` は要素数×要素の大きさ、`dyn Trait` は中身の具体型の大きさ（§13.8 条項 1）
+
+```tsurugi
+pub fn align_of_val[T: ?Sized](v: &T) -> usize
+```
+参照先の値の整列（バイト）。スライス・`str` は要素の整列、`dyn Trait` は中身の具体型の整列（§13.8 条項 1）
+
+```tsurugi
 pub fn forget[T](v: T)
 ```
 
@@ -3859,6 +3869,10 @@ pub unsafe fn box_free_moved[T](p: *mut T)
 
 - `fn from_iter[I: std.iter.IntoIterator[Item = T]](it: I) -> Box[[]T]`
 
+**`impl[T] std.convert.AsRef[T] for Box[T]`**
+
+- `fn as_ref(&self) -> &T`
+
 ## `std.rc`
 
 単一スレッド用の参照カウント（L-M-08、§7.11）  `Rc[T]` は強参照（中身を生かす）、`Weak[T]` は弱参照（中身を生かさない）。 強参照が0になると中身を drop し、強参照・弱参照がともに0になると領域を解放する。
@@ -3965,6 +3979,10 @@ pub struct Weak[T]
 **`impl[T] std.iter.FromIterator[T] for Rc[[]T]`**
 
 - `fn from_iter[I: std.iter.IntoIterator[Item = T]](it: I) -> Rc[[]T]`
+
+**`impl[T] std.convert.AsRef[T] for Rc[T]`**
+
+- `fn as_ref(&self) -> &T`
 
 ## `std.cell`
 
@@ -6997,6 +7015,10 @@ pub struct Once
 **`impl[T] std.iter.FromIterator[T] for Arc[[]T]`**
 
 - `fn from_iter[I: std.iter.IntoIterator[Item = T]](it: I) -> Arc[[]T]`
+
+**`impl[T] std.convert.AsRef[T] for Arc[T]`**
+
+- `fn as_ref(&self) -> &T`
 
 ## `std.sys`
 

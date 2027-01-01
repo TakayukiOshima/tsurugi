@@ -293,3 +293,8 @@ impl[T] std.iter.FromIterator[T] for Rc[[]T] {
         Rc { ptr: rc_slice_from_vec(v) }
     }
 }
+
+/// 中身への参照（§13.10b。`Box[dyn Trait]` から `&dyn Trait` を得る）
+impl[T] std.convert.AsRef[T] for Rc[T] {
+    fn as_ref(&self) -> &T { &**self }
+}

@@ -1,0 +1,41 @@
+// §13.8 条項 13.8：size_of_val・align_of_val、§13.10b：Box・Rc・Arc の AsRef
+use std.mem.{size_of_val, align_of_val}
+
+trait Shape { fn area(&self) -> f64 }
+struct Sq { s: f64 }
+struct Big { a: [4]u64, tag: u8 }
+struct Zst
+impl Shape for Sq { fn area(&self) -> f64 { self.s * self.s } }
+impl Shape for Big { fn area(&self) -> f64 { self.tag as f64 } }
+
+fn bytes_of[T](xs: &[]T) -> usize { size_of_val(xs) }
+fn dyn_size(s: &dyn Shape) -> (usize, usize) { (size_of_val(s), align_of_val(s)) }
+
+fn main() {
+    let x = 5u16
+    println("u16 {} {}", size_of_val(&x), align_of_val(&x))
+    let arr = [1u32, 2, 3]
+    println("array {} {}", size_of_val(&arr), align_of_val(&arr))
+    let sl: &[]u32 = &arr[1..]
+    println("slice {} {} empty {}", size_of_val(sl), align_of_val(sl), size_of_val(&arr[..0]))
+    println("str {} {}", size_of_val("héllo"), align_of_val("héllo"))
+    println("zst {} tuples {}", size_of_val(&Zst), bytes_of(&[(1u8, 2u64), (3, 4)]))
+    let v = Vec.from([1i64, 2, 3, 4])
+    let s = String.from("abc")
+    println("vec {} {} string {} {}", size_of_val(v.as_slice()), size_of_val(&v), size_of_val(s.as_str()), size_of_val(&s))
+
+    let shapes: Vec[Box[dyn Shape]] = Vec.from([Box.new(Sq { s: 2.0 }) as Box[dyn Shape], Box.new(Big { a: [0; 4], tag: 7 })])
+    for b in shapes.iter() {
+        let r: &dyn Shape = b.as_ref()
+        println("dyn {:?} area {}", dyn_size(r), r.area())
+    }
+    let rc = std.rc.Rc.new(String.from("shared"))
+    let inner: &String = rc.as_ref()
+    let arc = std.sync.Arc.new(Vec.from([1, 2, 3]))
+    let bx = Box.new(41)
+    println("{} {} {}", inner, arc.as_ref().len(), *bx.as_ref() + 1)
+    // 期待される型が中身の AsRef なら、これまでどおり中身の実装を使う
+    let b2 = Box.new(String.from("deref"))
+    let t: &str = b2.as_ref()
+    println("{}", t)
+}

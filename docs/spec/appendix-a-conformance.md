@@ -241,6 +241,7 @@
 | §13.8b・§15.1.4 | Wrapping・Saturating（折り返し・張り付き・シフト・合計）、NonZero（new・解析・ParseIntError.Zero・非公開のフィールド）と Option[NonZero] の大きさ・drop | run/num_types、types/wrapping_mixed_width、items/nonzero_private_field |
 | §13.8b 条項 6 | `std.num` の `ParseIntError`・`ParseFloatError`・`TryFromIntError`（`?` の戻り値の型、`try_from`、`std.str` の名前と同じ型、3 バックエンド） | run/num_error_reexports |
 | §13.8 PhantomData | `std.marker.PhantomData[T]`（型で区別する ID と HashMap・HashSet・derive、生ポインタの窓の `PhantomData[&'a T]`、型状態、Default・Debug・Clone・大きさ 0、Send、std の Copied・Cloned、3 バックエンド）、`PhantomData[*mut u8]` を持つ型は Send でない（E2020）、借用先より長く生きる（E3003）、型引数の違う型の不一致（E2001） | run/phantom_data、concurrency/phantom_not_send、ownership/phantom_outlives、types/phantom_mismatch |
+| §13.8 条項 13.8・§13.10b | size_of_val・align_of_val（整数・配列・スライス・`str`・`dyn`（具体型ごと）・大きさ 0・ジェネリックな関数の中）、`Box`・`Rc`・`Arc` の `AsRef`（3 バックエンド） | run/size_of_val |
 | §14 | 診断の文面（日英） | ui/*.stderr.en・*.stderr.ja、tsr_diag の訳の欠落検出 |
 
 ## A.3 借用検査の反例集

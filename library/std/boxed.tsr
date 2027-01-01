@@ -157,3 +157,8 @@ impl[T] std.iter.FromIterator[T] for Box[[]T] {
         v.into_boxed_slice()
     }
 }
+
+/// 中身への参照（§13.10b。`Box[dyn Trait]` から `&dyn Trait` を得る）
+impl[T] std.convert.AsRef[T] for Box[T] {
+    fn as_ref(&self) -> &T { &**self }
+}

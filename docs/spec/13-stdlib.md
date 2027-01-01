@@ -588,8 +588,32 @@ fn main() {
 
 ## 13.8 メモリとポインタ
 
-- `std.mem`：`swap(&mut a, &mut b)`、`replace(&mut dst, v)`、`take(&mut v)`（`Default` で置き換える）、`drop(v)`、`size_of`・`align_of`・`forget`、`ManuallyDrop[T]`。`ManuallyDrop.new(v)` で包んだ値は、スコープを抜けても、構造体のフィールドや配列の要素として親が drop されても、中身の drop が呼ばれない（`needs_drop[ManuallyDrop[T]]()` は偽）。中身は `Deref`・`DerefMut` で使い、`ManuallyDrop.into_inner(m)` で取り出す（以後は普通に drop される）。`unsafe fn ManuallyDrop.drop(&mut m)` は中身をその場で drop し、`unsafe fn ManuallyDrop.take(&mut m)` は中身を読み出して返す（どちらも、その後に同じ中身を使うと未定義動作）。`T` に応じて `Clone`・`Default`・`Eq`・`Debug` を実装する。
+- `std.mem`：`swap(&mut a, &mut b)`、`replace(&mut dst, v)`、`take(&mut v)`（`Default` で置き換える）、`drop(v)`、`size_of`・`align_of`・`size_of_val`・`align_of_val`（条項 13.8）・`forget`、`ManuallyDrop[T]`。`ManuallyDrop.new(v)` で包んだ値は、スコープを抜けても、構造体のフィールドや配列の要素として親が drop されても、中身の drop が呼ばれない（`needs_drop[ManuallyDrop[T]]()` は偽）。中身は `Deref`・`DerefMut` で使い、`ManuallyDrop.into_inner(m)` で取り出す（以後は普通に drop される）。`unsafe fn ManuallyDrop.drop(&mut m)` は中身をその場で drop し、`unsafe fn ManuallyDrop.take(&mut m)` は中身を読み出して返す（どちらも、その後に同じ中身を使うと未定義動作）。`T` に応じて `Clone`・`Default`・`Eq`・`Debug` を実装する。
 - `std.ptr`：生ポインタのメソッド（`add`・`is_null`・`null`・`null_mut`）。
+
+**条項 13.8**（値の大きさ。v1.161）：
+1. `std.mem.size_of_val(&v)`・`std.mem.align_of_val(&v)` は参照先の値の大きさ・整列（バイト）を返す。大きさの決まらない型にも使える：
+   - 大きさの決まった型 `T` では `size_of[T]()`・`align_of[T]()` と同じ値になる。
+   - スライス `[]T` は要素数 × `size_of[T]()`、`str` はバイト数。整列は要素の整列。
+   - `dyn Trait` は中身の具体型の大きさ・整列（vtable から読む。§8.10）。
+   - 大きさ 0 の型は 0。
+
+```tsurugi
+trait Shape { fn area(&self) -> f64 }
+struct Sq { s: f64 }
+struct Big { a: [4]u64, tag: u8 }
+impl Shape for Sq { fn area(&self) -> f64 { self.s * self.s } }
+impl Shape for Big { fn area(&self) -> f64 { 0.0 } }
+
+fn main() {
+    let xs = [1u32, 2, 3]
+    assert(std.mem.size_of_val(&xs[1..]) == 8 && std.mem.align_of_val(&xs[1..]) == 4)
+    assert(std.mem.size_of_val("héllo") == 6)
+    let shapes: Vec[Box[dyn Shape]] = Vec.from([Box.new(Sq { s: 2.0 }) as Box[dyn Shape], Box.new(Big { a: [0; 4], tag: 1 })])
+    assert(std.mem.size_of_val(shapes[0].as_ref()) == 8)
+    assert(std.mem.size_of_val(shapes[1].as_ref()) == 40)
+}
+```
 - メモリ確保に失敗するとパニックする（`tsr_alloc_failed`）。
 - `std.marker.PhantomData[T]`（v1.148）：型引数 `T` を値を持たずに持つものとして扱う、大きさ 0 の単位構造体。値は `PhantomData`（型を明示するなら `PhantomData[T]`）。使わない型引数・ライフタイム引数の印に使う（型だけで区別する ID、生ポインタで借用先を指す型の `PhantomData[&'a T]`、型状態）。
   1. `T` によらず `Clone`・`Copy`・`Default`・`Debug`（`PhantomData[型名]`）・`Eq`（常に等しい）・`Ord`・`Hash` を実装する。`@derive` は型引数にも同じ境界を付けるので、`@derive(Debug)` した `Id[T]` が `Debug` になるには `T: Debug` が要る（Rust と同じ）。
@@ -969,7 +993,7 @@ trait TryInto[T] { type Error; fn try_into(self) -> Result[T, Self.Error] }
    - `u32` → `char`（サロゲート・範囲外は `CharTryFromError`）、`char` → `u8`・`u16`（`TryFromCharError`）。
    - `&[]T` → `[N]T`（`T: Copy`）・`&[N]T`、`&mut []T` → `&mut [N]T`（長さが違えば `TryFromSliceError`）、`Vec[T]` → `[N]T`（長さが違えば元の `Vec` を `Err` で返す）。
    - 誤りの型はどれも `Debug`・`Display`・`Clone`・`Copy`・`Eq` を実装し、`?` で `std.error.Error` に変換できる（§9.2）。
-7. `AsRef[T]`（`fn as_ref(&self) -> &T`、プレリュードにある）は安価な参照の変換である。標準の実装：`str`・`String` → `str`・`[]u8`、`[]T`・`Vec[T]` → `[]T`、`Path`・`PathBuf`・`str`・`String` → `Path`（§13.9.3）、`Path`・`PathBuf` → `str`。`T: AsRef[U]` なら `&T`・`&mut T` も `AsRef[U]` を実装する。
+7. `AsRef[T]`（`fn as_ref(&self) -> &T`、プレリュードにある）は安価な参照の変換である。標準の実装：`str`・`String` → `str`・`[]u8`、`[]T`・`Vec[T]` → `[]T`、`Path`・`PathBuf`・`str`・`String` → `Path`（§13.9.3）、`Path`・`PathBuf` → `str`、`Box[T]`・`Rc[T]`・`Arc[T]` → `T`（v1.161。`Box[dyn Trait]` から `&dyn Trait` を得られる）。`T: AsRef[U]` なら `&T`・`&mut T` も `AsRef[U]` を実装する。
 
 ```tsurugi
 struct Meters { v: f64 }

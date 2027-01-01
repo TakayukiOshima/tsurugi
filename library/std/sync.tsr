@@ -1291,3 +1291,8 @@ impl[T] std.iter.FromIterator[T] for Arc[[]T] {
         Arc { ptr: arc_slice_from_vec(v) }
     }
 }
+
+/// 中身への参照（§13.10b。`Box[dyn Trait]` から `&dyn Trait` を得る）
+impl[T] std.convert.AsRef[T] for Arc[T] {
+    fn as_ref(&self) -> &T { &**self }
+}
