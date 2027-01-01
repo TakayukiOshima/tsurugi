@@ -1,0 +1,25 @@
+ 48 dxong
+ 55 dxong
+ 56 dxng
+ 70 xUng
+103 lng
+ 90 Ung
+ 64 pg
+ 91 pg
+ 96 pg
+123 pg
+ 32 w
+  9 wc
+ 11 c
+127 c
+200 !
+65 122 53 233
+M true false
+Ok("Hello, World 42")
+Ok("Hello, World 42\t\n") Ok("  Hello, World 42")
+true false
+true false
+Ok("MIXED CASE 9")
+Ok("mixed case 9")
+123 3
+[exit 0]

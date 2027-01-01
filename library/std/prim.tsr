@@ -6602,3 +6602,28 @@ impl std.convert.TryFrom[isize] for i32 { type Error = std.convert.TryFromIntErr
 impl std.convert.TryFrom[isize] for i64 { type Error = std.convert.TryFromIntError; fn try_from(value: isize) -> Result[i64, std.convert.TryFromIntError] { if (value as i128) >= (i64.MIN as i128) && (value as i128) <= (i64.MAX as i128) { Ok(value as i64) } else { Err(std.convert.TryFromIntError {}) } } }
 impl std.convert.TryFrom[isize] for i128 { type Error = std.convert.TryFromIntError; fn try_from(value: isize) -> Result[i128, std.convert.TryFromIntError] { if (value as i128) >= (i128.MIN as i128) && (value as i128) <= (i128.MAX as i128) { Ok(value as i128) } else { Err(std.convert.TryFromIntError {}) } } }
 
+
+/// バイトの ASCII の判定と変換（§13.5e）。ASCII 以外のバイト（128 以上）はどの分類にも入らず、変換しても変わらない
+impl u8 {
+    /// ASCII（0〜127）か
+    pub fn is_ascii(&self) -> bool { *self < 128u8 }
+    pub fn is_ascii_digit(&self) -> bool { *self >= b'0' && *self <= b'9' }
+    pub fn is_ascii_uppercase(&self) -> bool { *self >= b'A' && *self <= b'Z' }
+    pub fn is_ascii_lowercase(&self) -> bool { *self >= b'a' && *self <= b'z' }
+    pub fn is_ascii_alphabetic(&self) -> bool { self.is_ascii_uppercase() || self.is_ascii_lowercase() }
+    pub fn is_ascii_alphanumeric(&self) -> bool { self.is_ascii_alphabetic() || self.is_ascii_digit() }
+    pub fn is_ascii_hexdigit(&self) -> bool { self.is_ascii_digit() || (*self >= b'a' && *self <= b'f') || (*self >= b'A' && *self <= b'F') }
+    pub fn is_ascii_octdigit(&self) -> bool { *self >= b'0' && *self <= b'7' }
+    /// 空白（空白・タブ・改行・改ページ・復帰。垂直タブは含まない）か
+    pub fn is_ascii_whitespace(&self) -> bool { *self == b' ' || *self == b'\t' || *self == b'\n' || *self == 12u8 || *self == b'\r' }
+    /// 図形文字（`!`〜`~`）か
+    pub fn is_ascii_graphic(&self) -> bool { *self >= b'!' && *self <= b'~' }
+    pub fn is_ascii_punctuation(&self) -> bool { self.is_ascii_graphic() && !self.is_ascii_alphanumeric() }
+    pub fn is_ascii_control(&self) -> bool { *self < 32u8 || *self == 127u8 }
+    pub fn to_ascii_uppercase(&self) -> u8 { if self.is_ascii_lowercase() { *self - 32u8 } else { *self } }
+    pub fn to_ascii_lowercase(&self) -> u8 { if self.is_ascii_uppercase() { *self + 32u8 } else { *self } }
+    pub fn make_ascii_uppercase(&mut self) { *self = self.to_ascii_uppercase() }
+    pub fn make_ascii_lowercase(&mut self) { *self = self.to_ascii_lowercase() }
+    /// ASCII の大文字・小文字を区別せずに等しいか
+    pub fn eq_ignore_ascii_case(&self, other: &u8) -> bool { self.to_ascii_lowercase() == other.to_ascii_lowercase() }
+}
