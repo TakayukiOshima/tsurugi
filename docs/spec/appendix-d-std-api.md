@@ -7121,6 +7121,7 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn rotate_left(self, n: u32) -> i32` — 左に n ビット回転する
 - `pub fn rotate_right(self, n: u32) -> i32`
 - `pub fn swap_bytes(self) -> i32` — バイトの順序を逆にする
+- `pub fn reverse_bits(self) -> i32` — ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
 - `pub fn to_le_bytes(self) -> [4]u8` — リトルエンディアンのバイト列
 - `pub fn to_be_bytes(self) -> [4]u8` — ビッグエンディアンのバイト列
 - `pub fn to_ne_bytes(self) -> [4]u8` — 実行環境のバイト順（対象はリトルエンディアン。§15.3）

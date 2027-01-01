@@ -36,7 +36,7 @@ Tsurugi は静的型付けの言語である。すべての式の型はコンパ
 3. 算術演算のオーバーフローは既定でパニックする（§7.10）。明示的な演算メソッド `wrapping_*`・`checked_*`・`saturating_*`・`overflowing_*` を持つ（[付録D](appendix-d-std-api.md) の `std.prim`）。
 4. 整数型はさらに次のメソッドを持つ。
    - 解析：`from_str_radix(s, radix)`（2〜36 進。範囲外の radix はパニック）。
-   - ビット操作：`count_ones`・`count_zeros`・`leading_zeros`・`trailing_zeros`・`leading_ones`・`trailing_ones`・`rotate_left`・`rotate_right`・`swap_bytes`。
+   - ビット操作：`count_ones`・`count_zeros`・`leading_zeros`・`trailing_zeros`・`leading_ones`・`trailing_ones`・`rotate_left`・`rotate_right`・`swap_bytes`・`reverse_bits`（ビットの順序を逆にする。符号付きの型はビット列として逆にする：`(1i8).reverse_bits() == -128`。v1.162）。
    - バイト列：`to_le_bytes`・`to_be_bytes`・`to_ne_bytes`、`from_le_bytes`・`from_be_bytes`・`from_ne_bytes`（`[N]u8`）。
    - 除算・べき乗：`div_euclid`・`rem_euclid`・`abs_diff`・`checked_pow`・`wrapping_pow`・`saturating_pow`・`checked_div`・`checked_rem`・`checked_neg`・`wrapping_neg`。
    - 対数・平方根：`ilog2`・`ilog10`・`isqrt`。
