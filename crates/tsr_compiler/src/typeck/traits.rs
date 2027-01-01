@@ -530,8 +530,13 @@ impl Tcx {
                 }
                 Ok(false) => {}
             }
-            // 入れ子の義務（impl の境界）
+            // 入れ子の義務（impl の境界）。後の境界で推論が進む（`Q: Ord` の後の `K: Borrow[Q]` が Q を決める）と
+            // 前の境界が決まることがあるので、あいまいなら進んだ推論でもう一度調べる（最大3回）
+            let amb0 = ambiguous;
             let mut ok = true;
+            for pass in 0..3 {
+            ambiguous = amb0;
+            let before: Vec<Ty> = fresh.iter().filter_map(|g| match g { GenericArg::Ty(t) => Some(probe.resolve(t)), _ => None }).collect();
             for p in self.all_predicates(*imp) {
                 match p {
                     Predicate::Trait(ptr) => {
@@ -594,6 +599,11 @@ impl Tcx {
                     }
                     Predicate::Outlives(..) | Predicate::TypeOutlives(..) => {}
                 }
+            }
+            let after: Vec<Ty> = fresh.iter().filter_map(|g| match g { GenericArg::Ty(t) => Some(probe.resolve(t)), _ => None }).collect();
+            if !ok || !ambiguous || pass == 2 || before == after {
+                break;
+            }
             }
             if ok {
                 cands.push((*imp, fresh, probe, ambiguous));
