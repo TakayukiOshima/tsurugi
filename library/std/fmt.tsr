@@ -691,6 +691,62 @@ pub fn fmt_exp(v: f64, upper: bool, is_f32: bool, f: &mut Formatter) -> Result {
     fmt_float_spec(v, mode, p, f)
 }
 
+/// 整数の指数表記（`{:e}`・`{:E}`。§13.3）。末尾の 0 は指数に回し（1500 → `1.5e3`）、精度で桁を落とすときは
+/// 最も近い値に丸める（ちょうど中間なら偶数へ。落とす桁に 0 以外が続けば切り上げ）。Rust の整数の LowerExp と同じ
+pub fn fmt_int_exp(is_nonnegative: bool, mag: u128, upper: bool, f: &mut Formatter) -> Result {
+    let mut n = mag
+    let mut exponent = 0u32
+    while n >= 10 && n % 10 == 0 {
+        n = n / 10
+        exponent += 1
+    }
+    let mut added = 0usize
+    let mut subtracted = 0usize
+    if let Some(fp) = f.precision() {
+        let mut tmp = n
+        let mut prec = 0usize
+        while tmp >= 10 {
+            tmp = tmp / 10
+            prec += 1
+        }
+        added = fp.saturating_sub(prec)
+        subtracted = prec.saturating_sub(fp)
+    }
+    let mut i = 1usize
+    while i < subtracted {
+        n = n / 10
+        exponent += 1
+        i += 1
+    }
+    if subtracted != 0 {
+        let rem = n % 10
+        n = n / 10
+        exponent += 1
+        if rem > 5 || (rem == 5 && (n % 2 != 0 || subtracted > 1)) {
+            // 残る桁は精度 + 1 桁（先頭は 0 でない）なので before >= 1。繰り上がって桁が増えたら指数に回す（9.99 → 1.00e+1）
+            let before = n
+            n += 1
+            if n.ilog10() > before.ilog10() {
+                n = n / 10
+                exponent += 1
+            }
+        }
+    }
+    let digits = n.to_string()
+    let bytes = digits.as_bytes()
+    exponent += (bytes.len() - 1) as u32
+    let mut s = String.new()
+    s.push(bytes[0] as char)
+    if bytes.len() > 1 || added > 0 {
+        s.push('.')
+        s.push_str(&digits[1..])
+        for _ in 0..added { s.push('0') }
+    }
+    s.push(if upper { 'E' } else { 'e' })
+    s.push_str(&exponent.to_string())
+    f.pad_integral(is_nonnegative, "", &s)
+}
+
 /// `{:x}`：小文字の16進表記
 @lang("LowerHex")
 pub trait LowerHex {

@@ -2038,6 +2038,7 @@ pub enum Alignment
 - `pub fn fmt_f32(d: f64, f: &mut Formatter) -> Result` — f32 を書く（§13.3）。f64 の fmt_f64 と同じ形（整数値は整数で、それ以外は C の `%g` の形）で、 桁数は f32 として往復で同じ値に戻る最短のもの（`0.1f32` は `0.1`。f64 に広げた値の桁は出さない） d は f32 の値を f64 に広げたもの（f32 の値は f64 で正確に表せる）
 - `fn fmt_float_spec(v: f64, mode: u64, prec: u64, f: &mut Formatter) -> Result` — mode：0 固定小数点、1 指数（e）、2 指数（E）、+4 で f32。prec が u64 の最大値なら最短表現
 - `pub fn fmt_exp(v: f64, upper: bool, is_f32: bool, f: &mut Formatter) -> Result` — 指数表記（`{:e}`・`{:E}`）。精度がなければ最短表現
+- `pub fn fmt_int_exp(is_nonnegative: bool, mag: u128, upper: bool, f: &mut Formatter) -> Result` — 整数の指数表記（`{:e}`・`{:E}`。§13.3）。末尾の 0 は指数に回し（1500 → `1.5e3`）、精度で桁を落とすときは 最も近い値に丸める（ちょうど中間なら偶数へ。落とす桁に 0 以外が続けば切り上げ）。Rust の整数の LowerExp と同じ
 - `pub trait LowerHex` — `{:x}`：小文字の16進表記
 - `pub trait UpperHex` — `{:X}`：大文字の16進表記
 - `pub trait Binary` — `{:b}`：2進表記
@@ -7078,6 +7079,14 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 **`impl std.fmt.Octal for i32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.LowerExp for i32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.UpperExp for i32`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 

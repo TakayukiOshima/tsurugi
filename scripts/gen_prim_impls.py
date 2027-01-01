@@ -371,6 +371,12 @@ for t, (lo, hi) in INTS.items():
         out.append(f"""impl std.fmt.{tr} for {t} {{
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {{ std.fmt.fmt_radix(*self as {ut} as u128, {radix}, {upper}, f) }}
 }}""")
+    neg = "*self >= 0" if t.startswith("i") else "true"
+    mag = f"(*self as i128).unsigned_abs()" if t.startswith("i") else f"*self as u128"
+    for tr, upper in (("LowerExp", "false"), ("UpperExp", "true")):
+        out.append(f"""impl std.fmt.{tr} for {t} {{
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {{ std.fmt.fmt_int_exp({neg}, {mag}, {upper}, f) }}
+}}""")
     out.append(f"""impl std.fmt.Display for {t} {{
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {{ {fmt} }}
 }}
