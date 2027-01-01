@@ -1,0 +1,11 @@
+// §5.6 項目 6b：浮動小数点数の範囲の contains（NaN は含まれない）
+fn main() {
+    let r = 0.0..1.0
+    let nan = f64.NAN
+    println("{} {} {} {} {}", r.contains(&0.0), r.contains(&0.5), r.contains(&1.0), r.contains(&-0.0), r.contains(&nan))
+    let ri = -1.5f32..=2.5f32
+    println("{} {} {}", ri.contains(&2.5), ri.contains(&2.6), (0.0..=nan).contains(&0.0))
+    println("{} {}", (1..5).contains(&4), (1..=5).contains(&5))
+    let x = 0.25
+    if (0.0..0.5).contains(&x) { println("low") }
+}

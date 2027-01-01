@@ -2519,6 +2519,9 @@ impl<'a> FnCtxt<'a> {
         };
         if let Some(st) = simplify_ty(s_default.as_ref().unwrap_or(s)) {
             let imps = self.tcx.inherent_impls.get(&st).cloned().unwrap_or_default();
+            // 同じ名前のメソッドを持つ impl が複数ある（`impl[T: Ord] Range[T]` と `impl Range[f64]` の contains）ときは、
+            // 境界が確かに満たされない impl を飛ばす。どれも満たさなければ最初のもの（境界のエラーはそこで報告する。§5.7）
+            let mut fallback: Option<(DefId, Substs, InferTables)> = None;
             for imp in imps {
                 let Some(m) = self.tcx.impls[&imp].items.get(name).copied() else { continue };
                 if !ok_kind(self.tcx, m) {
@@ -2528,9 +2531,30 @@ impl<'a> FnCtxt<'a> {
                 let fresh = self.tcx.fresh_substs_for(&mut probe, imp);
                 let ist = subst(&self.tcx.impls[&imp].self_ty, &fresh);
                 if probe.unify(&ist, s).is_ok() {
+                    let mut bounds_fail = false;
+                    for p in self.tcx.all_predicates(imp) {
+                        if let Predicate::Trait(ptr) = p {
+                            let tr = TraitRef { def: ptr.def, substs: subst_substs(&ptr.substs, &fresh) };
+                            let mut chk = probe.clone();
+                            if matches!(self.tcx.select(&mut chk, &self.env, &tr), SelectResult::NoImpl) {
+                                bounds_fail = true;
+                                break;
+                            }
+                        }
+                    }
+                    if bounds_fail {
+                        if fallback.is_none() {
+                            fallback = Some((m, fresh, probe));
+                        }
+                        continue;
+                    }
                     self.inf = probe;
                     return Some((m, fresh));
                 }
+            }
+            if let Some((m, fresh, probe)) = fallback {
+                self.inf = probe;
+                return Some((m, fresh));
             }
         }
         // 2. トレイトオブジェクト：トレイトと上位トレイトのメソッド

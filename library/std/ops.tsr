@@ -207,6 +207,21 @@ impl[T: std.cmp.Ord] RangeInclusive[T] {
     pub fn contains(&self, v: &T) -> bool { v.ge(&self.start) && v.le(&self.end) }
 }
 
+/// 浮動小数点数の範囲（§13.2 項目 9）。浮動小数点数は Ord を持たないので別に定める。組込みの比較を使うので、
+/// NaN はどの範囲にも含まれず、端が NaN の範囲は何も含まない
+impl Range[f64] {
+    pub fn contains(&self, v: &f64) -> bool { *v >= self.start && *v < self.end }
+}
+impl RangeInclusive[f64] {
+    pub fn contains(&self, v: &f64) -> bool { *v >= self.start && *v <= self.end }
+}
+impl Range[f32] {
+    pub fn contains(&self, v: &f32) -> bool { *v >= self.start && *v < self.end }
+}
+impl RangeInclusive[f32] {
+    pub fn contains(&self, v: &f32) -> bool { *v >= self.start && *v <= self.end }
+}
+
 /// 範囲の端（BTreeMap.range などで使う）
 @derive(Debug, Clone, Copy, Eq)
 pub enum Bound[T] {
