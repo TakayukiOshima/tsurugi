@@ -22,7 +22,8 @@
 | 分類 | 名前 |
 |---|---|
 | 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
-| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `ToString` `From` `Into` `AsRef` `TryFrom` `TryInto` `FromStr` `Hash` |
+| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `ToString` `From` `Into` `AsRef` `AsMut` `TryFrom` `TryInto` `FromStr` `Hash` |
+| 関数 | `drop`（`std.mem.drop`。値をムーブして捨て、その場でデストラクタを呼ぶ。v1.169） |
 | 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `assert_ne` `debug_assert` `debug_assert_eq` `debug_assert_ne` `dbg` `matches` `unreachable` `todo` |
 
 利用者の定義はプレリュードの名前を隠す（§3.10）。

@@ -1,0 +1,31 @@
+// §13.2：drop はプレリュードにある
+struct D(i32)
+impl Drop for D {
+    fn drop(&mut self) { println("drop {}", self.0) }
+}
+
+fn main() {
+    let _a = D(1)
+    let b = D(2)
+    drop(b)
+    println("after b")
+    // ロックを早く外す
+    let m = std.sync.Arc.new(std.sync.Mutex.new(0))
+    let g = m.lock()
+    drop(g)
+    *m.lock() += 5
+    println("{}", *m.lock())
+    // 送信側をすべて閉じると受信の反復が終わる
+    let (tx, rx) = std.sync.channel()
+    let mut hs = Vec.new()
+    for i in 0..3 {
+        let t = tx.clone()
+        hs.push(std.thread.spawn(move || t.send(i).unwrap()))
+    }
+    drop(tx)
+    let mut v: Vec[i32] = rx.iter().collect()
+    for h in hs { h.join() }
+    v.sort()
+    println("{:?}", v)
+    println("end")
+}
