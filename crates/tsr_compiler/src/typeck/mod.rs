@@ -1196,10 +1196,29 @@ impl<'a> FnCtxt<'a> {
                         return;
                     }
                 }
-                // 参照外しによる変換：&String → &str、&Vec[T] → &[]T
+                // 参照外しによる変換：&String → &str、&Vec[T] → &[]T。参照の参照も外す（&&T → &T、
+                // &&String → &str、&mut &mut T → &mut T。§5.8）。&mut へは &mut だけを通って行ける
                 let mut cur = a_s.clone();
                 let mut adjs = vec![Adjust::Deref(None)];
-                for _ in 0..4 {
+                for _ in 0..8 {
+                    let cur_s = self.shallow(&cur);
+                    if let TyKind::Ref(_, m, inner) = cur_s.kind() {
+                        if *mt == Mutbl::Mut && *m == Mutbl::Not {
+                            break;
+                        }
+                        adjs.push(Adjust::Deref(None));
+                        let mut probe = self.inf.clone();
+                        if probe.unify(inner, b).is_ok() {
+                            self.inf = probe;
+                            adjs.push(Adjust::Borrow(*mt));
+                            for a in adjs {
+                                self.add_adjust(e, a);
+                            }
+                            return;
+                        }
+                        cur = inner.clone();
+                        continue;
+                    }
                     match self.overloaded_deref_target(&cur) {
                         Some((target_ty, m)) => {
                             adjs.push(Adjust::Deref(Some((m.0, m.1, target_ty.clone()))));
