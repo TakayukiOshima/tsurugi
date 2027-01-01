@@ -251,8 +251,8 @@ fn compute_outline(tcx: &Tcx) -> Outline {
     let o = &tcx.opts;
     h.update(
         format!(
-            "opts {} {} {} {} {} {} {} {} {} {};",
-            o.overflow_checks, o.release, o.comptime_max_steps, o.comptime_max_memory, o.comptime_max_depth, o.test_mode, o.freestanding, o.core_only, o.target_triple, tcx.sm.files.len()
+            "opts {} {} {} {} {} {} {} {} {} {} {};",
+            o.overflow_checks, o.debug_assertions, o.release, o.comptime_max_steps, o.comptime_max_memory, o.comptime_max_depth, o.test_mode, o.freestanding, o.core_only, o.target_triple, tcx.sm.files.len()
         )
         .as_bytes(),
     );

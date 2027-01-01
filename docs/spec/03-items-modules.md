@@ -332,6 +332,7 @@ fn main() {
 | `arch = "x86_64"`・`"aarch64"`・`"riscv64"` | 対象のアーキテクチャ |
 | `family = "unix"`・`"windows"`・`"none"` | OS の系統。`unix`・`windows` は `family = "unix"`・`family = "windows"` の短縮形 |
 | `test` | `tsr test` のビルド |
+| `debug_assertions` | `debug_assert` を検査するビルド（既定ではデバッグビルド。§13.3 条項 13.3a、v1.160） |
 | `not(p)`・`all(p, …)`・`any(p, …)` | 否定・すべて真（空なら真）・どれか真（空なら偽） |
 
 `@cfg` には述語を1つだけ書く（複数の条件は `all` か `any` でまとめる）。項目に `@cfg` を複数付けると、すべてが真のときだけ含める。知らないキー・述語・演算子、文字列でない値は E1022 とする。

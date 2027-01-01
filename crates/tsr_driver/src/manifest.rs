@@ -217,6 +217,8 @@ pub struct Profile {
     pub opt: Option<i64>,
     pub overflow: Option<String>,
     pub debug: Option<bool>,
+    /// `debug-assertions`：debug_assert 系を検査するか（§13.3a。None ならデバッグビルドだけ）
+    pub debug_assertions: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -315,6 +317,7 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
                         opt: tb.get("opt").and_then(|x| x.as_int()),
                         overflow: tb.get("overflow").and_then(|x| x.as_str()).map(|s| s.to_string()),
                         debug: tb.get("debug").and_then(|x| if let TomlValue::Bool(b) = x { Some(*b) } else { None }),
+                        debug_assertions: tb.get("debug-assertions").and_then(|x| if let TomlValue::Bool(b) = x { Some(*b) } else { None }),
                     },
                 );
             }

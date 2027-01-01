@@ -4,7 +4,7 @@
 //! 条件が偽の項目は、構文解析の直後（名前解決の前）に取り除くので、名前解決・型検査・コード生成のどれにも現れない。
 //!
 //! 述語：`os = "linux" | "windows" | "none" | "uefi"`、`arch = "x86_64" | "aarch64" | "riscv64"`、
-//! `family = "unix" | "windows"`、短縮形の `unix`・`windows`、`test`（`tsr test` のビルド）、
+//! `family = "unix" | "windows"`、短縮形の `unix`・`windows`、`test`（`tsr test` のビルド）、`debug_assertions`（debug_assert を検査するビルド。§13.3a）、
 //! `not(p)`・`all(p, …)`・`any(p, …)`。
 
 use crate::ctx::Options;
@@ -19,6 +19,7 @@ pub struct CfgEnv {
     pub arch: String,
     pub family: String,
     pub test: bool,
+    pub debug_assertions: bool,
 }
 
 impl CfgEnv {
@@ -42,11 +43,11 @@ impl CfgEnv {
             "windows" => "windows",
             _ => "none",
         };
-        CfgEnv { os: os.into(), arch, family: family.into(), test }
+        CfgEnv { os: os.into(), arch, family: family.into(), test, debug_assertions: false }
     }
 
     pub fn from_opts(o: &Options) -> CfgEnv {
-        CfgEnv::from_triple(&o.target_triple, o.test_mode)
+        CfgEnv { debug_assertions: o.debug_assertions, ..CfgEnv::from_triple(&o.target_triple, o.test_mode) }
     }
 
     /// 述語を1つ評価する。形が正しくなければ診断を出して偽とする
@@ -74,6 +75,7 @@ impl CfgEnv {
                 "unix" => self.family == "unix",
                 "windows" => self.family == "windows",
                 "test" => self.test,
+                "debug_assertions" => self.debug_assertions,
                 _ => {
                     bad(diags, i.span, "resolve-cfg-predicate", &i.name);
                     false

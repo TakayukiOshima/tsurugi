@@ -432,6 +432,9 @@ pub fn simplify_ty(t: &Ty) -> Option<SimpleTy> {
 pub struct Options {
     pub overflow_checks: bool,
     pub release: bool,
+    /// debug_assert・debug_assert_eq・debug_assert_ne を検査するか、`@cfg(debug_assertions)` が真か（§13.3a。
+    /// 既定はデバッグビルドで真、リリースビルドで偽。`[profile.*] debug-assertions` で変える）
+    pub debug_assertions: bool,
     pub comptime_max_steps: u64,
     pub comptime_max_memory: u64,
     pub comptime_max_depth: u32,

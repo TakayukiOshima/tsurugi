@@ -23,7 +23,7 @@
 |---|---|
 | 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
 | トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `ToString` `From` `Into` `AsRef` `TryFrom` `TryInto` `FromStr` `Hash` |
-| 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `assert_ne` `dbg` `matches` `unreachable` `todo` |
+| 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `assert_ne` `debug_assert` `debug_assert_eq` `debug_assert_ne` `dbg` `matches` `unreachable` `todo` |
 
 利用者の定義はプレリュードの名前を隠す（§3.10）。
 
@@ -57,9 +57,31 @@
 | `assert(cond)` / `assert(cond, fmt, args…)` | `()` | `cond` が `false` ならパニックする |
 | `assert_eq(a, b)` / `assert_eq(a, b, fmt, args…)` | `()` | `a != b` ならパニックし、両方の値を `Debug` で示す。書式があれば、失敗したときだけ評価して `assertion `left == right` failed: メッセージ` の形で示す（v1.131） |
 | `assert_ne(a, b)` / `assert_ne(a, b, fmt, args…)` | `()` | `a == b` ならパニックする。表示は `assert_eq` と同じで、見出しが `assertion `left != right` failed` になる（v1.131） |
+| `debug_assert(…)` / `debug_assert_eq(…)` / `debug_assert_ne(…)` | `()` | 検査するビルドでだけ `assert`・`assert_eq`・`assert_ne` と同じに働く（条項 13.3a、v1.160） |
 | `dbg(e)` / `dbg(e1, e2, …)` / `dbg()` | `e` の型（複数なら組、なしなら `()`） | 値を評価し、`[ファイル:行:列] 式 = 値` を標準エラー出力に書いて値をそのまま返す（値は `{:#?}` で示し、`Debug` が要る）。値は移るので、残したければ `dbg(&x)` と書く。引数ごとに1行書き、引数がなければ位置だけを書く。`dbg` という名前の関数・変数が見えていれば普通の呼出しになる（v1.132） |
 | `matches(e, P)` / `matches(e, P if g)` | `bool` | `e` がパターン `P` に一致し、ガード `g` が真なら `true`（§6.3.1） |
 | `unreachable()` / `todo()` | `!` | 到達しないはずの箇所・未実装の箇所でパニックする |
+
+**条項 13.3a（debug_assert）**（v1.160）：
+1. `debug_assert(…)`・`debug_assert_eq(…)`・`debug_assert_ne(…)` は、引数の形・型の規則・失敗したときの表示が `assert`・`assert_eq`・`assert_ne` と同じで、`if <検査するか> { assert…(…) }` と同じ意味を持つ。
+2. 検査するのは既定でデバッグビルド（`tsr build`・`tsr run`・`tsr run --interp`・`tsr test`）で、リリースビルド（`--release`）では検査しない。マニフェストの `[profile.debug]`・`[profile.release]` の `debug-assertions = true | false` で変えられる（§12.1）。
+3. 検査しないビルドでも引数の型は検査する（型の誤りはどちらのビルドでも報告する）が、引数は評価しない。そのため引数の副作用は起こらない。
+4. 借用検査は `if` の中の式として扱うので、引数で値をムーブすると、検査しないビルドでも後で使えない（Rust の `debug_assert!` と同じ）。
+5. `@cfg(debug_assertions)` は検査するビルドで真になる（§3.12）。検査のための補助の関数や、デバッグビルドだけで行う重い検証に使う。
+
+```tsurugi
+fn mean(xs: &[]f64) -> f64 {
+    debug_assert(!xs.is_empty(), "mean of an empty slice")
+    let mut s = 0.0
+    for x in xs { s += *x }
+    s / xs.len() as f64
+}
+
+fn main() {
+    debug_assert_eq(mean(&[1.0, 2.0, 3.0]), 2.0)
+    debug_assert_ne(mean(&[4.0]), 0.0)
+}
+```
 
 **条項 13.3（書式文字列）**：
 1. 書式文字列は文字列リテラルでなければならない（E2060）。`println()` のように引数なしで呼べるものもある。

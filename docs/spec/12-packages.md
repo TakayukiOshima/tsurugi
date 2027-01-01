@@ -36,6 +36,7 @@ other = { version = "=0.3.1", registry = "internal" }
 
 [profile.debug]
 overflow = "trap"       # trap（既定）| wrap
+debug-assertions = true # debug_assert を検査するか（既定：debug は true、release は false。§13.3a）
 
 [profile.release]
 opt = 2                 # 最適化の段階
