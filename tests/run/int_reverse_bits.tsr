@@ -1,0 +1,20 @@
+// §4.2：整数の reverse_bits（ビットの順序を逆にする）
+fn main() {
+    println("{} {} {} {}", 0u8.reverse_bits(), 1u8.reverse_bits(), 0b1011_0000u8.reverse_bits(), u8.MAX.reverse_bits())
+    println("{:#06x} {:#x}", 0x1234u16.reverse_bits(), 1u32.reverse_bits())
+    println("{:#x}", 0x0123_4567_89ab_cdefu64.reverse_bits())
+    println("{}", 1u128.reverse_bits() == 1u128 << 127u32)
+    println("{} {} {}", 6usize.reverse_bits() == 0x6000_0000_0000_0000usize, (1u64 << 63u32).reverse_bits(), 0x8000u16.reverse_bits())
+    // 符号付きの型はビット列として逆にする
+    println("{} {} {}", (-1i8).reverse_bits(), 1i8.reverse_bits(), 2i16.reverse_bits())
+    println("{} {} {}", 1i32.reverse_bits(), i64.MIN.reverse_bits(), (-2isize).reverse_bits())
+    println("{}", (1i128 << 1u32).reverse_bits() == 1i128 << 126u32)
+    // 2 回で元に戻る
+    let mut ok = true
+    let mut x = 0x9e37_79b9u32
+    for _ in 0..100 {
+        ok = ok && x.reverse_bits().reverse_bits() == x && (x as i32).reverse_bits() as u32 == x.reverse_bits()
+        x = x.wrapping_mul(2654435761u32).wrapping_add(12345u32)
+    }
+    println("{}", ok)
+}

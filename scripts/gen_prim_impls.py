@@ -85,6 +85,18 @@ def int_extra(t, signed, ut):
     pub fn rotate_right(self, n: u32) -> {t} {{ self.rotate_left(({bits}u32 - n % {bits}u32) % {bits}u32) }}
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> {t} {{ {t}.from_le_bytes(self.to_be_bytes()) }}
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> {t} {{
+        let mut x = self as {ut}
+        let mut r: {ut} = 0
+        let mut i = 0u32
+        while i < {bits}u32 {{
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }}
+        r as {t}
+    }}
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [{nb}]u8 {{
         let mut b = [0u8; {nb}]
@@ -296,6 +308,8 @@ def int_extra(t, signed, ut):
         r += f"""    /// 絶対値（符号なしの型で返すので MIN でもあふれない）
     pub fn unsigned_abs(self) -> {ut} {{ if self < 0 {{ (0 as {ut}).wrapping_sub(self as {ut}) }} else {{ self as {ut} }} }}
     pub fn is_positive(self) -> bool {{ self > 0 }}
+    /// 符号：負なら -1、0 なら 0、正なら 1（§4.2）
+    pub fn signum(self) -> {t} {{ if self < 0 {{ -1 }} else if self > 0 {{ 1 }} else {{ 0 }} }}
     pub fn is_negative(self) -> bool {{ self < 0 }}
 """
     else:
@@ -975,3 +989,32 @@ def try_from_impls():
     return "\n".join(r) + "\n"
 out.append(try_from_impls())
 print("\n".join(out))
+
+# u8 の ASCII の判定と変換（§13.5e）
+U8_ASCII = r'''
+/// バイトの ASCII の判定と変換（§13.5e）。ASCII 以外のバイト（128 以上）はどの分類にも入らず、変換しても変わらない
+impl u8 {
+    /// ASCII（0〜127）か
+    pub fn is_ascii(&self) -> bool { *self < 128u8 }
+    pub fn is_ascii_digit(&self) -> bool { *self >= b'0' && *self <= b'9' }
+    pub fn is_ascii_uppercase(&self) -> bool { *self >= b'A' && *self <= b'Z' }
+    pub fn is_ascii_lowercase(&self) -> bool { *self >= b'a' && *self <= b'z' }
+    pub fn is_ascii_alphabetic(&self) -> bool { self.is_ascii_uppercase() || self.is_ascii_lowercase() }
+    pub fn is_ascii_alphanumeric(&self) -> bool { self.is_ascii_alphabetic() || self.is_ascii_digit() }
+    pub fn is_ascii_hexdigit(&self) -> bool { self.is_ascii_digit() || (*self >= b'a' && *self <= b'f') || (*self >= b'A' && *self <= b'F') }
+    pub fn is_ascii_octdigit(&self) -> bool { *self >= b'0' && *self <= b'7' }
+    /// 空白（空白・タブ・改行・改ページ・復帰。垂直タブは含まない）か
+    pub fn is_ascii_whitespace(&self) -> bool { *self == b' ' || *self == b'\t' || *self == b'\n' || *self == 12u8 || *self == b'\r' }
+    /// 図形文字（`!`〜`~`）か
+    pub fn is_ascii_graphic(&self) -> bool { *self >= b'!' && *self <= b'~' }
+    pub fn is_ascii_punctuation(&self) -> bool { self.is_ascii_graphic() && !self.is_ascii_alphanumeric() }
+    pub fn is_ascii_control(&self) -> bool { *self < 32u8 || *self == 127u8 }
+    pub fn to_ascii_uppercase(&self) -> u8 { if self.is_ascii_lowercase() { *self - 32u8 } else { *self } }
+    pub fn to_ascii_lowercase(&self) -> u8 { if self.is_ascii_uppercase() { *self + 32u8 } else { *self } }
+    pub fn make_ascii_uppercase(&mut self) { *self = self.to_ascii_uppercase() }
+    pub fn make_ascii_lowercase(&mut self) { *self = self.to_ascii_lowercase() }
+    /// ASCII の大文字・小文字を区別せずに等しいか
+    pub fn eq_ignore_ascii_case(&self, other: &u8) -> bool { self.to_ascii_lowercase() == other.to_ascii_lowercase() }
+}
+'''
+print(U8_ASCII, end="")

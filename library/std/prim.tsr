@@ -256,6 +256,18 @@ impl i8 {
     pub fn rotate_right(self, n: u32) -> i8 { self.rotate_left((8u32 - n % 8u32) % 8u32) }
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> i8 { i8.from_le_bytes(self.to_be_bytes()) }
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> i8 {
+        let mut x = self as u8
+        let mut r: u8 = 0
+        let mut i = 0u32
+        while i < 8u32 {
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }
+        r as i8
+    }
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [1]u8 {
         let mut b = [0u8; 1]
@@ -705,6 +717,18 @@ impl i16 {
     pub fn rotate_right(self, n: u32) -> i16 { self.rotate_left((16u32 - n % 16u32) % 16u32) }
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> i16 { i16.from_le_bytes(self.to_be_bytes()) }
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> i16 {
+        let mut x = self as u16
+        let mut r: u16 = 0
+        let mut i = 0u32
+        while i < 16u32 {
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }
+        r as i16
+    }
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [2]u8 {
         let mut b = [0u8; 2]
@@ -1154,6 +1178,18 @@ impl i32 {
     pub fn rotate_right(self, n: u32) -> i32 { self.rotate_left((32u32 - n % 32u32) % 32u32) }
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> i32 { i32.from_le_bytes(self.to_be_bytes()) }
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> i32 {
+        let mut x = self as u32
+        let mut r: u32 = 0
+        let mut i = 0u32
+        while i < 32u32 {
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }
+        r as i32
+    }
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [4]u8 {
         let mut b = [0u8; 4]
@@ -1600,6 +1636,18 @@ impl i64 {
     pub fn rotate_right(self, n: u32) -> i64 { self.rotate_left((64u32 - n % 64u32) % 64u32) }
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> i64 { i64.from_le_bytes(self.to_be_bytes()) }
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> i64 {
+        let mut x = self as u64
+        let mut r: u64 = 0
+        let mut i = 0u32
+        while i < 64u32 {
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }
+        r as i64
+    }
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [8]u8 {
         let mut b = [0u8; 8]
@@ -2043,6 +2091,18 @@ impl i128 {
     pub fn rotate_right(self, n: u32) -> i128 { self.rotate_left((128u32 - n % 128u32) % 128u32) }
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> i128 { i128.from_le_bytes(self.to_be_bytes()) }
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> i128 {
+        let mut x = self as u128
+        let mut r: u128 = 0
+        let mut i = 0u32
+        while i < 128u32 {
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }
+        r as i128
+    }
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [16]u8 {
         let mut b = [0u8; 16]
@@ -2489,6 +2549,18 @@ impl isize {
     pub fn rotate_right(self, n: u32) -> isize { self.rotate_left((64u32 - n % 64u32) % 64u32) }
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> isize { isize.from_le_bytes(self.to_be_bytes()) }
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> isize {
+        let mut x = self as usize
+        let mut r: usize = 0
+        let mut i = 0u32
+        while i < 64u32 {
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }
+        r as isize
+    }
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [8]u8 {
         let mut b = [0u8; 8]
@@ -2938,6 +3010,18 @@ impl u8 {
     pub fn rotate_right(self, n: u32) -> u8 { self.rotate_left((8u32 - n % 8u32) % 8u32) }
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> u8 { u8.from_le_bytes(self.to_be_bytes()) }
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> u8 {
+        let mut x = self as u8
+        let mut r: u8 = 0
+        let mut i = 0u32
+        while i < 8u32 {
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }
+        r as u8
+    }
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [1]u8 {
         let mut b = [0u8; 1]
@@ -3407,6 +3491,18 @@ impl u16 {
     pub fn rotate_right(self, n: u32) -> u16 { self.rotate_left((16u32 - n % 16u32) % 16u32) }
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> u16 { u16.from_le_bytes(self.to_be_bytes()) }
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> u16 {
+        let mut x = self as u16
+        let mut r: u16 = 0
+        let mut i = 0u32
+        while i < 16u32 {
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }
+        r as u16
+    }
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [2]u8 {
         let mut b = [0u8; 2]
@@ -3876,6 +3972,18 @@ impl u32 {
     pub fn rotate_right(self, n: u32) -> u32 { self.rotate_left((32u32 - n % 32u32) % 32u32) }
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> u32 { u32.from_le_bytes(self.to_be_bytes()) }
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> u32 {
+        let mut x = self as u32
+        let mut r: u32 = 0
+        let mut i = 0u32
+        while i < 32u32 {
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }
+        r as u32
+    }
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [4]u8 {
         let mut b = [0u8; 4]
@@ -4342,6 +4450,18 @@ impl u64 {
     pub fn rotate_right(self, n: u32) -> u64 { self.rotate_left((64u32 - n % 64u32) % 64u32) }
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> u64 { u64.from_le_bytes(self.to_be_bytes()) }
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> u64 {
+        let mut x = self as u64
+        let mut r: u64 = 0
+        let mut i = 0u32
+        while i < 64u32 {
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }
+        r as u64
+    }
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [8]u8 {
         let mut b = [0u8; 8]
@@ -4805,6 +4925,18 @@ impl u128 {
     pub fn rotate_right(self, n: u32) -> u128 { self.rotate_left((128u32 - n % 128u32) % 128u32) }
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> u128 { u128.from_le_bytes(self.to_be_bytes()) }
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> u128 {
+        let mut x = self as u128
+        let mut r: u128 = 0
+        let mut i = 0u32
+        while i < 128u32 {
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }
+        r as u128
+    }
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [16]u8 {
         let mut b = [0u8; 16]
@@ -5271,6 +5403,18 @@ impl usize {
     pub fn rotate_right(self, n: u32) -> usize { self.rotate_left((64u32 - n % 64u32) % 64u32) }
     /// バイトの順序を逆にする
     pub fn swap_bytes(self) -> usize { usize.from_le_bytes(self.to_be_bytes()) }
+    /// ビットの順序を逆にする（最下位のビットが最上位になる。§4.2）
+    pub fn reverse_bits(self) -> usize {
+        let mut x = self as usize
+        let mut r: usize = 0
+        let mut i = 0u32
+        while i < 64u32 {
+            r = (r << 1u32) | (x & 1)
+            x = x >> 1u32
+            i += 1u32
+        }
+        r as usize
+    }
     /// リトルエンディアンのバイト列
     pub fn to_le_bytes(self) -> [8]u8 {
         let mut b = [0u8; 8]
