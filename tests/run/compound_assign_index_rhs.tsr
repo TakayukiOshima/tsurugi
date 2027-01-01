@@ -1,0 +1,35 @@
+// §5.2 条項 3a：複合代入の右辺は左辺の場所より先に値として読み終える
+@derive(Clone, Copy, Debug)
+struct M(i64)
+impl std.ops.MulAssign for M { fn mul_assign(&mut self, o: M) { self.0 *= o.0 } }
+
+fn main() {
+    // 累積和（Vec の添字は IndexMut を通る）
+    let mut v = Vec.from([1, 2, 3, 4])
+    for i in 1..v.len() { v[i] += v[i - 1] }
+    println("{:?}", v)
+    // 2 次元の DP
+    let mut dp = Vec.repeat_value(Vec.repeat_value(0u64, 4), 4)
+    for i in 0..4 { dp[i][0] = 1; dp[0][i] = 1 }
+    for i in 1..4 {
+        for j in 1..4 { dp[i][j] += dp[i - 1][j] + dp[i][j - 1] }
+    }
+    println("{}", dp[3][3])
+    // VecDeque・HashMap の値
+    let mut d = std.collections.VecDeque.from([5, 7])
+    d[0] *= d[1]
+    let mut m = std.collections.HashMap.new()
+    m.insert("a", 2)
+    *m.get_mut("a").unwrap() += m["a"]
+    println("{:?} {}", d, m["a"])
+    // Copy な型の演算子の実装
+    let mut a = M(3)
+    a *= a
+    a *= a
+    println("{:?}", a)
+    // 右辺の値は左辺を書き換える前のもの
+    let mut w = Vec.from([10, 1])
+    w[1] -= w[0] * 2
+    w[0] += w[0]
+    println("{:?}", w)
+}

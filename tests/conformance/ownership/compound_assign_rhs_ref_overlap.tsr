@@ -1,0 +1,7 @@
+// expect: error E3002
+// §5.2 条項 3a：右辺が参照のまま左辺の可変の借用と重なる複合代入は誤り
+fn main() {
+    let mut v = Vec.from([String.from("a"), String.from("b")])
+    v[0] += &v[1]
+    println("{:?}", v)
+}

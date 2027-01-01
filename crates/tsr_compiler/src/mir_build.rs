@@ -1577,9 +1577,23 @@ impl<'a> Builder<'a> {
             }
             ExprKind::AssignOp(op, l, r) => {
                 let lt = self.tr.expr_ty_adjusted(*l);
+                // 右辺は左辺の場所を求める前に値として取り出しておく（§5.2 条項 3a）。場所のままだと、右辺の借用
+                // （`v[i - 1]` の Index::index(&v)）や右辺の変数の読み出し（`a *= a`）が、左辺の可変の借用
+                // （`v[i]` の IndexMut::index_mut(&mut v)・`&mut a`）より後まで残る
+                let spill = |this: &mut Self, y: Operand| -> Operand {
+                    match y {
+                        Operand::Copy(_) | Operand::Move(_) => {
+                            let t = this.temp(this.tr.expr_ty_adjusted(*r), span);
+                            this.assign(Place::local(t), Rvalue::Use(y), span);
+                            Operand::Move(Place::local(t))
+                        }
+                        c => c,
+                    }
+                };
                 if let Some(OpKind::Overloaded { method, substs, by_ref: true, .. }) = self.tr.op_kinds.get(&e).cloned() {
                     // 複合代入のトレイト（AddAssign など。§8.7）：op_assign(&mut a, b)
                     let y = self.expr_operand(*r);
+                    let y = spill(self, y);
                     let p = self.expr_place(*l, true);
                     let rt = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, lt.clone()), span);
                     self.assign(Place::local(rt), Rvalue::Ref(BorrowKind::Mut, p), span);
@@ -1588,6 +1602,7 @@ impl<'a> Builder<'a> {
                     self.call(f, vec![Operand::Move(Place::local(rt)), y], Place::local(t), false, span);
                 } else if let Some(OpKind::Overloaded { method, substs, .. }) = self.tr.op_kinds.get(&e).cloned() {
                     let y = self.expr_operand(*r);
+                    let y = spill(self, y);
                     let p = self.expr_place(*l, true);
                     let x = if self.is_copy(&lt) { Operand::Copy(p.clone()) } else { Operand::Move(p.clone()) };
                     let t = self.temp(lt.clone(), span);
@@ -1596,6 +1611,7 @@ impl<'a> Builder<'a> {
                     self.assign(p, Rvalue::Use(Operand::Move(Place::local(t))), span);
                 } else {
                     let y = self.expr_operand(*r);
+                    let y = spill(self, y);
                     let p = self.expr_place(*l, true);
                     let v = self.checked_op(*op, Operand::Copy(p.clone()), y, &lt, span);
                     let rv = match v {
