@@ -1820,7 +1820,22 @@ impl<'a> Checker<'a> {
                     if let GenericArg::Ty(t) = a {
                         t.walk(&mut |x| match x.kind() {
                             TyKind::Closure(cd, ce, _) => {
-                                if !tcx.mir_sub.get(&(*cd, *ce)).is_some_and(|b| plain_ty(&b.locals[0].ty)) {
+                                // 本体を調べて、戻り値が引数から作られうるときだけ（`|_| "x"` は引数を返さない。
+                                // 捕捉した参照を返すものは上の cap_rs で扱う。§8.12.3 条項 4）
+                                let ret = tcx.mir_sub.get(&(*cd, *ce)).map(|b| b.locals[0].ty.clone());
+                                let plain = ret.as_ref().is_some_and(plain_ty);
+                                // 戻り値にクロージャ・dyn・不透明な型などを含むなら、本体の調べでは参照の流れを追い切れない
+                                // （`|x| move || *x` は引数の参照を捕捉したクロージャを返す）
+                                let mut opaque = ret.is_none();
+                                if let Some(r) = &ret {
+                                    r.walk(&mut |x| {
+                                        opaque |= matches!(
+                                            x.kind(),
+                                            TyKind::Closure(..) | TyKind::Dyn(..) | TyKind::Opaque(..) | TyKind::FnPtr(_) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Infer(_)
+                                        )
+                                    });
+                                }
+                                if !plain && (opaque || closure_flow(tcx, (*cd, *ce)).is_none_or(|m| m.iter().any(|&f| f))) {
                                     producer = true;
                                 }
                             }
@@ -3823,10 +3838,16 @@ fn region_pair(p: Region, a: Region, out: &mut HashMap<u32, Vec<Region>>, static
     }
 }
 
-/// 型の中の領域のうち、関数項目・クロージャ・関数ポインタの型の中にないもの
+/// 型の中の領域のうち、関数項目・関数ポインタの型の中にないもの。クロージャは捕捉した値の型の領域を含める
+/// （`|x| move || *x` が返すクロージャは参照を捕捉している）
 fn data_regions(t: &Ty, out: &mut Vec<Region>) {
     match t.kind() {
-        TyKind::FnDef(..) | TyKind::Closure(..) | TyKind::FnPtr(_) => {}
+        TyKind::FnDef(..) | TyKind::FnPtr(_) => {}
+        TyKind::Closure(..) => {
+            for u in t.closure_upvars().unwrap_or_default() {
+                data_regions(&u, out);
+            }
+        }
         TyKind::Ref(r, _, x) => {
             out.push(*r);
             data_regions(x, out)

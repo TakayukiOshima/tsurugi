@@ -1,0 +1,18 @@
+// §8.12.3 条項 5：戻り値が引数から作られないクロージャで map した結果は、元の値を借用しない
+static NAMES: [3]&str = ["zero", "one", "two"]
+
+fn main() {
+    let v = Vec.from([1, 2, 0])
+    let sizes: Vec[&str] = v.iter().map(|x| if *x > 1 { "big" } else { "small" }).collect()
+    let names: Vec[&str] = v.iter().map(|i| NAMES[*i as usize]).collect()
+    let tagged: Vec[(i32, &str)] = v.iter().map(|x| (*x * 10, "k")).collect()
+    std.mem.drop(v)
+    println("{:?}", sizes)
+    println("{:?}", names)
+    println("{:?}", tagged)
+    // 引数を返すクロージャの結果は借用する：使い終わってから手放す
+    let w = Vec.from([String.from("a"), String.from("b")])
+    let strs: Vec[&str] = w.iter().map(|s| s.as_str()).collect()
+    println("{:?}", strs)
+    std.mem.drop(w)
+}
