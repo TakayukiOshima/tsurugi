@@ -191,7 +191,7 @@
 | §11.1 | unsafe 操作 | conformance/unsafe/raw_deref_requires_unsafe、extern_call_requires_unsafe |
 | §11.5 | C FFI・`@repr(C)` | conformance/unsafe/ffi_ok、run/repr_c_enum |
 | §13.2.1 | Option と Result のメソッド | run/option_result_combinators、run/result_expect_err_panic、generics/option_copied_requires_copy、generics/option_flatten_requires_nested、ownership/option_get_or_insert_borrows |
-| §13.3 | 書式文字列と書式指定 | run/format_spec、conformance/format/positional_named_ok、unknown_type、minus_flag、unterminated、arg_index_out_of_range、arg_unused、arg_count、hex_needs_integer、exp_needs_float、width_arg_usize、named_unknown、ui/fmt_invalid |
+| §13.3 | 書式文字列と書式指定 | run/format_spec、conformance/format/positional_named_ok、unknown_type、minus_flag、unterminated、arg_index_out_of_range、arg_unused、arg_count、hex_needs_integer、exp_needs_numeric、width_arg_usize、named_unknown、ui/fmt_invalid |
 | §13.3 | assert_ne（等しければパニック、Debug の left / right）、assert_eq・assert_ne の書式のメッセージ（失敗したときだけ評価、名前で参照した変数）、引数の数の誤り E2030、3 バックエンド | run/assert_ne、run/assert_ne_fail、run/assert_eq_message_fail、errors/assert_ne_arity |
 | §13.3 | dbg（位置・式の文字列・`{:#?}` の値を標準エラー出力へ、値を返す、複数の引数は組、引数なし、参照、ムーブ、ジェネリックな関数、`dbg` という関数があれば普通の呼出し、3 バックエンド）、Debug がなければ E2020、ムーブ後の使用は E3001 | run/dbg_builtin、errors/dbg_no_debug、ownership/dbg_moves |
 | §13.3.1 | 組込み関数 write と std.fmt.Write（Formatter・String・利用者の型、入れ子の穴の指定、名前付きの引数） | run/fmt_write、format/write_ok |
@@ -200,6 +200,7 @@
 | §13.3.2 | Debug の組み立て（構造体・組・リスト・集合・マップ、finish_non_exhaustive、{:#?}、汎用の型）と pad_integral、Formatter の借用・Debug のない値・組でない要素・引数の型、DebugMap の誤用のパニック | run/fmt_builders、run/fmt_debug_map_value_first_panic、generics/debug_builders_ok、ownership/debug_builder_borrows_formatter、generics/debug_field_not_debug、generics/debug_map_entries_not_pairs、types/pad_integral_wrong_arg |
 | §13.3 条項 11 | 書式の引数は評価した直後に借りて書式化が終わるまで保つ：前の引数を後の引数で可変に借りる（E3002）・代入する（E3018）、値を作る式の後の書換え・ブロックの副作用の順序はよい（format・write・assert・panic。3 バックエンド） | run/format_arg_borrow_order、ownership/format_arg_mutated_later、ownership/format_arg_assigned_later |
 | §13.3 条項 13.3a | debug_assert・debug_assert_eq・debug_assert_ne（成功・書式の引数、`@cfg(debug_assertions)`、デバッグビルドの失敗の表示、リリースでは引数を評価しない、リリースでも型の誤り） | run/debug_assert、types/debug_assert_type_bad、suite の debug_assertions_profiles |
+| §13.3 整数の e・E | 12 の整数型の `{:e}`・`{:E}`（0・末尾の 0・負・MIN・u128.MAX、精度と偶数への丸め・繰り上がり、幅・0 埋め・`+`、参照、3 バックエンド） | run/int_exp_fmt |
 | §13.5 | 文字列のパターン・分割・検索、String・char のメソッド | run/str_char_methods、run/string_remove_panic、generics/str_pattern_required、ownership/split_borrows_string |
 | §13.5 | f64・f32・bool・char の FromStr（構文、丸め、無限大・NaN、誤りの型と表示、std.error.Error への変換） | run/parse_float_bool_char, conformance/types/parse_float_ok |
 | §13.5・§9.2 | 解析の誤りの型の食い違い（ParseFloatError と ParseIntError、注釈した String） | conformance/types/parse_float_err_type, conformance/types/parse_err_type_mismatch |

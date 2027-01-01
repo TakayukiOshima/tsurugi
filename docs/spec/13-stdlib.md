@@ -111,7 +111,7 @@ fn main() {
 | `x`・`X` | `LowerHex`・`UpperHex` | 整数 | `255` → `ff`・`FF` |
 | `b` | `Binary` | 整数 | `5` → `101` |
 | `o` | `Octal` | 整数 | `8` → `10` |
-| `e`・`E` | `LowerExp`・`UpperExp` | 浮動小数点数 | `1234.5` → `1.2345e3`・`1.2345E3` |
+| `e`・`E` | `LowerExp`・`UpperExp` | 浮動小数点数・整数（v1.167） | `1234.5` → `1.2345e3`・`1.2345E3`。整数は末尾の 0 を指数に回す（`1500` → `1.5e3`、`0` → `0e0`）。精度で桁を落とすときは最も近い値に丸め、ちょうど中間なら偶数へ（`{:.2e}` で `1245` → `1.24e3`、`1255` → `1.26e3`）、落とす桁に 0 以外が続けば切り上げる（`{:.1e}` で `1251` → `1.3e3`）。繰り上がりは指数に回す（`{:.2e}` で `9999` → `1.00e4`） |
 
    負の整数の `x`・`b`・`o` は、その型の幅の2の補数のビット列を表す（`-1i8` → `ff`）。`e` は、精度がなければ読み戻したときに同じ値になる最短の仮数で、指数に `+` や先頭の `0` を付けない（`0.00012` → `1.2e-4`）。
 
@@ -227,7 +227,7 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 ```
 - `Display` は利用者向けの表示、`Debug` は開発者向けの表示である。`@derive(Debug)` で生成できる。
 - `ToString`（`fn to_string(&self) -> String`）は、`Display` を実装するすべての型が実装する（`impl[T: Display] ToString for T`）。値は `format("{}", x)` と同じ。`dyn Display` にも使える。整数・浮動小数点数・`bool`・`char`・`str` は同じ名前の固有のメソッドも持ち、それが優先する（結果は同じ）。
-- `LowerHex`・`UpperHex`・`Binary`・`Octal`・`LowerExp`・`UpperExp`（§13.3 の種類 `x`・`X`・`b`・`o`・`e`・`E`）も同じ形のトレイトで、標準ライブラリは整数（前の4つ）・浮動小数点数（後の2つ）に実装する。
+- `LowerHex`・`UpperHex`・`Binary`・`Octal`・`LowerExp`・`UpperExp`（§13.3 の種類 `x`・`X`・`b`・`o`・`e`・`E`）も同じ形のトレイトで、標準ライブラリは整数（6つすべて。v1.167 から後の2つも）・浮動小数点数（後の2つ）に実装する。
 - `Formatter` は、実装から書式の指定を参照するメソッドを持つ：`width()`・`precision()`（`Option[usize]`）、`fill()`、`align()`（`Option[Alignment]`）、`sign_plus()`・`sign_minus()`・`alternate()`・`sign_aware_zero_pad()`、`{:x?}`・`{:X?}` を示す `debug_lower_hex()`・`debug_upper_hex()`（標準の整数の Debug はこれを見て16進で書く）、精度で切り詰めて書く `pad(s)`、符号と接頭辞を付けて整数を書く `pad_integral`（§13.3.2）。幅の埋めは処理系が穴の出力全体に対して行うので、実装が幅を扱う必要はない。
 - 基本型の表示：
 
