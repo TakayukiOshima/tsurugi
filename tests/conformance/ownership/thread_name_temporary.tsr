@@ -1,0 +1,6 @@
+// expect: error E3003
+// §7.12.12：name() は Thread から借りるので、一時的な current() より長く使えない
+fn main() {
+    let n = std.thread.current().name()
+    println("{:?}", n)
+}

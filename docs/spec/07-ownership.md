@@ -604,6 +604,25 @@ fn main() {
 }
 ```
 
+**条項 7.12.12（スレッドの取っ手・一時停止）**：`std.thread.Thread` はスレッドへの共有の取っ手で（複製は参照数を増やすだけ。`Send`・`Share`）、`id()`・`name()`・`unpark()` を持つ（v1.172）。
+
+1. `std.thread.current()` は今のスレッドの `Thread` を返す。`spawn`・`Scope.spawn`・`Builder` で作ったスレッドでは作るときに決めたもの（`JoinHandle.thread()`・`ScopedJoinHandle.thread()` と同じもの）、最初のスレッドでは識別子 1・名前 `"main"` のもの。スレッドごとの値（条項 7.12.11）の後始末の最中に呼ぶと、名前のない新しい取っ手を返す。
+2. `ThreadId` はプロセスの中で一意で再利用しない（`Debug`・`Clone`・`Copy`・`Eq`・`Hash`・`Ord`）。最初のスレッドは `ThreadId(1)` で、作ったスレッドは 2 から順に振る。
+3. `name()` は `Option[&str]` で、`Builder.name(s)` で付けた名前（付けなければ None）。`Thread` から借りるので、`let n = current().name()` は一時値の借用で E3003。
+4. `std.thread.Builder.new()` に `name(String)`・`stack_size(usize)`（希望。今の処理系は記録するだけ）を付け、`spawn(f)` は `Result[JoinHandle[T], io.Error]`、`spawn_scoped(s, f)` は `Result[ScopedJoinHandle[T], io.Error]` を返す（スレッドを作れなければ `Err`。`std.thread.spawn` はパニックする）。
+5. 一時停止：各スレッドは許可を高々1つ持つ。`park()` は許可があればそれを使ってすぐ戻り、なければ `unpark()` されるまで止まる。`t.unpark()` は t に許可を与え、止まっていれば起こす（重ねても許可は1つ）。`park_timeout(d)` は d が過ぎれば許可がなくても戻る。理由なく戻ることもあるので、条件を確かめながら繰り返し呼ぶ（`while !ready { park() }`）。
+6. MIR インタプリタはスレッドを協調的に動かすので、`park` で止まったスレッドを起こせるのは、その時点でまだ動いていないスレッド（`park` した側が後から起動を待つスレッド）だけである。起こせるものがなければ行き詰まりとして停止する（`Mutex`・`Condvar` と同じ）。
+
+```tsurugi
+use std.thread
+fn main() {
+    let h = thread.Builder.new().name(String.from("worker")).spawn(|| thread.current().name().unwrap().len()).unwrap()
+    let me = thread.current()
+    assert(h.thread().id() != me.id() && me.name() == Some("main"))
+    assert(h.join() == 6)
+}
+```
+
 > **[v1.96 実装]** ランタイムはスレッドごとにポインタ1つと後始末の関数を持ち（`tsr_tls_get`・`tsr_tls_set`。C の `_Thread_local`、Kura はワーカーごとの欄、MIR インタプリタは実行中のスレッドの入れ子ごと）、std がその先に (キー, 値, drop の関数) の表を作る。キーは `static` の番地である。
 
 > **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。同じスレッドが `Barrier` で何回も待ち合わせる処理も同じである（1回だけの待ち合わせは動く）。`OnceLock`・`LazyLock` の初期化の途中で `sleep` などによりほかのスレッドへ切り替わり、そのスレッドが同じ値を待つ場合も同じである。時間切れつきの待機（`wait_timeout`・`recv_timeout`）で起こせるスレッドがなければ、待つ時間だけ単調時計を進めて時間切れにする。コンパイル時実行（§10）ではスレッドを作れない。容量に上限のあるチャネルで、送り手がいっぱいのチャネルを待つ処理もインタプリタではデッドロックとして報告される。

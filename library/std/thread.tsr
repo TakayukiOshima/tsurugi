@@ -21,6 +21,7 @@ struct Slot[T] {
 struct Start[F, T] {
     f: F
     slot: *mut Slot[T]
+    thread: Thread
 }
 
 /// 領域への参照を1つ手放し、最後の参照なら解放する
@@ -42,6 +43,9 @@ fn thread_main[F: FnOnce() -> T, T](arg: *mut u8) {
     let start = unsafe { Box.from_raw(arg as *mut Start[F, T]) }.into_inner()
     let slot = start.slot
     let f = start.f
+    // current() がこのスレッドの Thread を返すように覚える
+    let th = start.thread
+    CURRENT.with(|c| *c.borrow_mut() = Some(th))
     let v = f()
     // スレッドごとの値を、join から戻り値が見える前に後始末する（§7.12.10）
     run_locals_now()
@@ -59,6 +63,7 @@ fn thread_main[F: FnOnce() -> T, T](arg: *mut u8) {
 pub struct JoinHandle[T] {
     handle: u64
     slot: *mut Slot[T]
+    thread: Thread
 }
 
 // SAFETY: JoinHandle は戻り値 T を受け取る権利だけを持つ。T が Send なら別のスレッドで join してよい
@@ -67,10 +72,10 @@ unsafe impl[T: Send] Share for JoinHandle[T] {}
 
 /// f を新しいスレッドで実行する。スレッドを作れなければパニックする
 /// f を実行する新しいスレッドを作り、(スレッドの識別子, 戻り値の領域) を返す。f と戻り値の生存期間は呼出し側が保証する
-@track_caller
-fn spawn_raw[F: FnOnce() -> T + Send, T: Send](f: F) -> (u64, *mut Slot[T]) {
+/// スレッドを作れなければ None
+fn try_spawn_raw[F: FnOnce() -> T + Send, T: Send](f: F, thread: Thread) -> Option[(u64, *mut Slot[T])] {
     let slot = Box.into_raw(Box.new(Slot { refs: AtomicU64.new(2), done: AtomicU32.new(0), value: None }))
-    let start = Box.into_raw(Box.new(Start { f: f, slot: slot })) as *mut u8
+    let start = Box.into_raw(Box.new(Start { f: f, slot: slot, thread: thread })) as *mut u8
     let entry: fn(*mut u8) = thread_main[F, T]
     // SAFETY: entry は *mut u8 を1つ受け取る関数で、start の所有権は新しいスレッドに移る
     let h = unsafe { std.sys.tsr_thread_spawn(std.intrinsics.transmute[fn(*mut u8), *const u8](entry), start) }
@@ -80,18 +85,166 @@ fn spawn_raw[F: FnOnce() -> T + Send, T: Send](f: F) -> (u64, *mut Slot[T]) {
             std.mem.drop(Box.from_raw(start as *mut Start[F, T]))
             std.mem.drop(Box.from_raw(slot))
         }
-        panic("failed to spawn a thread")
+        return None
     }
-    (h, slot)
+    Some((h, slot))
+}
+
+@track_caller
+fn spawn_raw[F: FnOnce() -> T + Send, T: Send](f: F, thread: Thread) -> (u64, *mut Slot[T]) {
+    match try_spawn_raw(f, thread) {
+        Some(r) => r
+        None => panic("failed to spawn a thread")
+    }
 }
 
 @track_caller
 pub fn spawn[F: FnOnce() -> T + Send + 'static, T: Send + 'static](f: F) -> JoinHandle[T] {
-    let (h, slot) = spawn_raw(f)
-    JoinHandle { handle: h, slot: slot }
+    let th = Thread.new_unnamed()
+    let (h, slot) = spawn_raw(f, th.clone())
+    JoinHandle { handle: h, slot: slot, thread: th }
+}
+
+// ---- スレッドの識別子・名前・一時停止（§7.12.12） ----
+
+/// スレッドの識別子。プロセスの中で一意で、再利用しない。最初のスレッド（main）は 1
+@derive(Debug, Clone, Copy, Eq, Hash, Ord)
+pub struct ThreadId(u64)
+
+/// 次に作るスレッドの識別子（1 は最初のスレッドのもの）
+static NEXT_ID: AtomicU64 = AtomicU64.new(2)
+
+/// park の状態：EMPTY（許可なし）・NOTIFIED（unpark 済みで、次の park はすぐ戻る）・PARKED（park で止まっている）
+const PARK_PARKED: u32 = 0
+const PARK_EMPTY: u32 = 1
+const PARK_NOTIFIED: u32 = 2
+
+struct ThreadInner {
+    id: ThreadId
+    name: Option[String]
+    park: AtomicU32
+}
+
+/// スレッドへの共有の取っ手。`current()`・`JoinHandle.thread()` で得て、`id`・`name`・`unpark` を使う。複製は安い（参照数）
+@derive(Clone)
+pub struct Thread {
+    inner: Arc[ThreadInner]
+}
+
+impl Thread {
+    fn new_inner(id: ThreadId, name: Option[String]) -> Thread {
+        Thread { inner: Arc.new(ThreadInner { id: id, name: name, park: AtomicU32.new(PARK_EMPTY) }) }
+    }
+    fn new_named(name: Option[String]) -> Thread {
+        Thread.new_inner(ThreadId(NEXT_ID.fetch_add(1, Ordering.Relaxed)), name)
+    }
+    fn new_unnamed() -> Thread { Thread.new_named(None) }
+    /// スレッドの識別子
+    pub fn id(&self) -> ThreadId { self.inner.id }
+    /// `Builder.name` で付けた名前。最初のスレッドは `"main"`、名前のないスレッドは None
+    pub fn name(&self) -> Option[&str] {
+        match &self.inner.name {
+            Some(n) => Some(n.as_str())
+            None => None
+        }
+    }
+    /// このスレッドの `park` を起こす。止まっていなければ、次の `park` がすぐ戻る（許可は1つまでで、重ねても増えない）
+    pub fn unpark(&self) {
+        if self.inner.park.swap(PARK_NOTIFIED, Ordering.Release) == PARK_PARKED {
+            // SAFETY: park は ThreadInner の中にあり、Arc が生かしている
+            unsafe { std.sys.tsr_futex_wake(self.inner.park.as_ptr(), 1) }
+        }
+    }
+}
+
+impl std.fmt.Debug for Thread {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.debug_struct("Thread").field("id", &self.inner.id).field("name", &self.inner.name).finish()
+    }
+}
+
+/// 今のスレッドの Thread（std.thread で作ったスレッドは spawn が作ったもの。まだなければ最初のスレッド）
+static CURRENT: LocalKey[std.cell.RefCell[Option[Thread]]] = LocalKey.new(|| std.cell.RefCell.new(None))
+
+/// 今のスレッドへの取っ手
+pub fn current() -> Thread {
+    let r = CURRENT.try_with(|c| {
+        let mut b = c.borrow_mut()
+        if b.is_none() {
+            // spawn を通らずに始まったスレッドは最初のスレッド
+            *b = Some(Thread.new_inner(ThreadId(1), Some(String.from("main"))))
+        }
+        b.as_ref().unwrap().clone()
+    })
+    match r {
+        Ok(t) => t
+        // スレッドごとの値の後始末の最中：名前のない取っ手を返す
+        Err(_) => Thread.new_unnamed()
+    }
+}
+
+/// 許可（`unpark`）があるまで今のスレッドを止める。許可があればそれを使ってすぐ戻る。
+/// 理由なく戻ることもあるので、条件を確かめながら繰り返し呼ぶ
+pub fn park() {
+    let t = current()
+    let st = &t.inner.park
+    // NOTIFIED → EMPTY ならすぐ戻る。EMPTY → PARKED なら待つ
+    if st.fetch_sub(1, Ordering.Acquire) == PARK_NOTIFIED { return }
+    loop {
+        // SAFETY: st は t が生かしている
+        unsafe { std.sys.tsr_futex_wait(st.as_ptr(), PARK_PARKED) }
+        if st.compare_exchange(PARK_NOTIFIED, PARK_EMPTY, Ordering.Acquire, Ordering.Acquire).is_ok() { return }
+    }
+}
+
+/// `park` と同じだが、d が過ぎれば許可がなくても戻る
+pub fn park_timeout(d: std.time.Duration) {
+    let t = current()
+    let st = &t.inner.park
+    if st.fetch_sub(1, Ordering.Acquire) == PARK_NOTIFIED { return }
+    let ns = d.as_nanos()
+    let ns = if ns > 18446744073709551615u128 { 18446744073709551615u64 } else { ns as u64 }
+    // SAFETY: 同上
+    unsafe { std.sys.tsr_futex_wait_ns(st.as_ptr(), PARK_PARKED, ns) }
+    st.swap(PARK_EMPTY, Ordering.Acquire)
+}
+
+/// スレッドの作り方を指定する。`Builder.new().name(String.from("w")).spawn(f)`
+pub struct Builder {
+    name: Option[String]
+    stack_size: Option[usize]
+}
+
+impl Builder {
+    pub fn new() -> Builder { Builder { name: None, stack_size: None } }
+    /// スレッドの名前（`Thread.name()` で見える）
+    pub fn name(self, name: String) -> Builder { Builder { name: Some(name), stack_size: self.stack_size } }
+    /// スタックの大きさの希望（バイト）。今の処理系は記録するだけで、既定の大きさを使う
+    pub fn stack_size(self, size: usize) -> Builder { Builder { name: self.name, stack_size: Some(size) } }
+    /// f を新しいスレッドで実行する。スレッドを作れなければ Err（`spawn` はパニックする）
+    pub fn spawn[F: FnOnce() -> T + Send + 'static, T: Send + 'static](self, f: F) -> Result[JoinHandle[T], std.io.Error] {
+        let th = Thread.new_named(self.name)
+        match try_spawn_raw(f, th.clone()) {
+            Some((h, slot)) => Ok(JoinHandle { handle: h, slot: slot, thread: th })
+            None => Err(std.io.Error.other("failed to spawn a thread"))
+        }
+    }
+    /// スコープ付きスレッドとして f を実行する（§7.12.9）
+    pub fn spawn_scoped['scope, 'env, F: FnOnce() -> T + Send + 'env, T: Send + 'env](self, s: &'scope Scope['env], f: F) -> Result[ScopedJoinHandle[T], std.io.Error] {
+        let th = Thread.new_named(self.name)
+        match try_spawn_raw(f, th.clone()) {
+            Some((h, slot)) => {
+                s.data.handles.lock().push(h)
+                Ok(ScopedJoinHandle { slot: slot, thread: th })
+            }
+            None => Err(std.io.Error.other("failed to spawn a thread"))
+        }
+    }
 }
 
 impl[T] JoinHandle[T] {
+    /// このスレッドへの取っ手
+    pub fn thread(&self) -> &Thread { &self.thread }
     /// スレッドが終わったか（待たずに確かめる）
     pub fn is_finished(&self) -> bool {
         // SAFETY: slot は参照数を持っているので有効
@@ -101,7 +254,10 @@ impl[T] JoinHandle[T] {
     pub fn join(self) -> T {
         let h = self.handle
         let slot = self.slot
+        // SAFETY: thread を取り出してから self を忘れる（thread は一度だけ drop される）
+        let th = unsafe { (&self.thread as *const Thread).read() }
         std.mem.forget(self)
+        drop(th)
         // SAFETY: h は spawn が作ったスレッドで、join は一度だけ（self を消費する）
         if unsafe { std.sys.tsr_thread_join(h) } != 0 {
             panic("failed to join a thread")
@@ -192,6 +348,7 @@ unsafe impl['env] Share for Scope['env] {}
 /// スコープ付きスレッドの終了を待ち、戻り値を受け取るもの。join しなくても、scope が戻る前にスレッドは終わる
 pub struct ScopedJoinHandle[T] {
     slot: *mut Slot[T]
+    thread: Thread
 }
 
 // SAFETY: 戻り値 T を受け取る権利だけを持つ（JoinHandle と同じ）
@@ -232,13 +389,16 @@ impl['env] Scope['env] {
     @lang("thread_scope_spawn")
     pub fn spawn[F: FnOnce() -> T + Send + 'env, T: Send + 'env](&self, f: F) -> ScopedJoinHandle[T] {
         // f が借用するデータは 'env の間有効で、scope は戻る前にこのスレッドの終了を待つ
-        let (h, slot) = spawn_raw(f)
+        let th = Thread.new_unnamed()
+        let (h, slot) = spawn_raw(f, th.clone())
         self.data.handles.lock().push(h)
-        ScopedJoinHandle { slot: slot }
+        ScopedJoinHandle { slot: slot, thread: th }
     }
 }
 
 impl[T] ScopedJoinHandle[T] {
+    /// このスレッドへの取っ手
+    pub fn thread(&self) -> &Thread { &self.thread }
     /// スレッドが終わったか
     pub fn is_finished(&self) -> bool {
         // SAFETY: slot は参照数を持っているので有効
@@ -247,7 +407,10 @@ impl[T] ScopedJoinHandle[T] {
     /// スレッドの終了を待ち、戻り値を返す
     pub fn join(self) -> T {
         let slot = self.slot
+        // SAFETY: thread を取り出してから self を忘れる
+        let th = unsafe { (&self.thread as *const Thread).read() }
         std.mem.forget(self)
+        drop(th)
         unsafe {
             // SAFETY: slot は参照数を持っているので有効。done が 1 になった後は value を書くスレッドはない
             while (*slot).done.load(Ordering.Acquire) == 0 {
