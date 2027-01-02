@@ -157,6 +157,7 @@ fn main() {
 | `needs_drop[T]()` | 安全 | `T` の drop に処理が要るか |
 | `forget(v)` | 安全 | drop せずに所有権を放棄する |
 | `black_box(v)` | 安全 | 最適化を妨げる（ベンチマーク用） |
+| `spin_loop()` | 安全 | スピン待ちのヒント（§13.8c） |
 | `wrapping_add` など、`add_with_overflow` など | 安全 | 折り返し演算・オーバーフロー検出付き演算 |
 | `abort()` | 安全 | プロセスを直ちに停止する |
 | `is_comptime()` | 安全 | コンパイル時の評価中か（§10.2） |

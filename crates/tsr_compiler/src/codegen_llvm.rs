@@ -2307,6 +2307,18 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     }
                     (V::Zst, _) => {}
                 }
+                // black_box：値の置き場所を中身の見えない asm に渡し、メモリを書き換えうるとみなさせる（§13.8c）
+                if name == "black_box" && dl.size > 0 {
+                    self.emit(&format!("call void asm sideeffect \"\", \"r,~{{memory}}\"(ptr {})", dst.ptr));
+                }
+            }
+            // spin_loop：スピン待ちのヒント（x86_64 は pause、AArch64 は yield。ほかの対象では何もしない）
+            "spin_loop" => {
+                let tt = self.g.tcx.opts.target_triple.as_str();
+                let ins = if tt.is_empty() || tt.starts_with("x86_64") { "pause" } else if tt.starts_with("aarch64") { "yield" } else { "" };
+                if !ins.is_empty() {
+                    self.emit(&format!("call void asm sideeffect \"{}\", \"~{{memory}}\"()", ins));
+                }
             }
             "forget" => {}
             // 書き込み先（dst）を何もしないまま残す

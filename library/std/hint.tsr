@@ -1,0 +1,21 @@
+//! 最適化とスピン待ちのヒント（§13.8c）
+
+/// v をそのまま返すが、コンパイラには中身が見えない値として扱わせる（ベンチマークで計算が消されないようにする）。
+/// 最適化を妨げるだけで、正しさの保証には使えない
+pub fn black_box[T](v: T) -> T { std.intrinsics.black_box(v) }
+
+/// スピン待ちの繰り返しの中で呼ぶ。x86_64 では pause、AArch64 では yield 命令になり、
+/// インタプリタ（--interp）ではほかのスレッドに順番を譲る
+pub fn spin_loop() { std.intrinsics.spin_loop() }
+
+/// ここには到達しないと約束する。到達すると未定義動作（デバッグ時の安全なビルドではパニックする）
+@track_caller
+pub unsafe fn unreachable_unchecked() -> ! {
+    panic("std.hint.unreachable_unchecked に到達した")
+}
+
+/// 条件 c が成り立つと約束する。成り立たなければ未定義動作（v0.1 では確かめてパニックする）
+@track_caller
+pub unsafe fn assert_unchecked(c: bool) {
+    if !c { panic("std.hint.assert_unchecked の条件が成り立たない") }
+}

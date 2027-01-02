@@ -1621,6 +1621,13 @@ impl<'a> Interp<'a> {
             "uninit" => Bytes::zeroed(n),
             "abort" => return self.err("program aborted", span),
             "is_comptime" => Bytes::from_u128((self.mode == Mode::Comptime) as u128, 1),
+            // spin_loop：インタプリタはスレッドを協調的に動かすので、ほかのスレッドに順番を譲る（スピン待ちが終わるように）
+            "spin_loop" => {
+                if let Some(i) = self.threads.iter().position(|t| t.is_some()) {
+                    self.run_thread(i, span)?;
+                }
+                Bytes::default()
+            }
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
                 let op = if name.contains("add") { BinOp::Add } else if name.contains("sub") { BinOp::Sub } else { BinOp::Mul };
                 let at = arg_tys[0].clone();
