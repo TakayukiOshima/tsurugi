@@ -1,0 +1,8 @@
+// expect: error E2024
+// §9.2 条項 1：ControlFlow の ? は Option を返す関数では使えない
+use std.ops.ControlFlow
+fn f(c: ControlFlow[i32]) -> Option[i32] {
+    c?
+    Some(1)
+}
+fn main() {}

@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：184 コード、224 種類のメッセージ。
+収録数：184 コード、225 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -88,7 +88,7 @@
 | E2022 | 型 `{ $ty }` にフィールド `{ $name }` がありません | no field `{ $name }` on type `{ $ty }` |  |
 | E2023 | 代入の左辺が正しくありません | invalid left-hand side of assignment |  |
 | E2024 | `?` は型 `{ $ty }` に使えません | `?` cannot be applied to type `{ $ty }` |  |
-| E2024 | `?` は `Result` か `Option` を返す関数の中でのみ使えます（この関数の戻り値は `{ $ty }`） | `?` can only be used in a function returning `Result` or `Option` (this returns `{ $ty }`) |  |
+| E2024 | `?` は `Result`・`Option`・`ControlFlow` を返す関数の中でのみ使えます（この関数の戻り値は `{ $ty }`） | `?` can only be used in a function returning `Result`, `Option` or `ControlFlow` (this returns `{ $ty }`) |  |
 | E2025 | 演算子 `{ $op }` は型 `{ $ty }` に使えません | operator `{ $op }` cannot be applied to type `{ $ty }` |  |
 | E2025 | 演算子 `{ $op }` は型 `{ $ty }` に使えません | operator `{ $op }` cannot be applied to type `{ $ty }` |  |
 | E2026 | 値付きの `break` は `loop` の中でのみ使えます | `break` with a value is only allowed inside `loop` |  |
@@ -109,6 +109,7 @@
 | E2038 | パターンに `{ $ty }` のフィールド { $fields } がありません | pattern does not mention field(s) { $fields } of `{ $ty }` |  |
 | E2039 | `{ $ty }` は反復子ではなく、`IntoIterator` も実装していません | `{ $ty }` is not an iterator and does not implement `IntoIterator` |  |
 | E2040 | 変数 `{ $name }` がこのパターンのすべての選択肢で束縛されていません | variable `{ $name }` is not bound in all alternatives of this pattern |  |
+| E2041 | `ControlFlow` の `?` は中断の値 `{ $from }` を `{ $to }` に変換できません（中断の型は同じでなければなりません） | `?` on `ControlFlow` cannot convert the break value `{ $from }` into `{ $to }` (the break types must be the same) | ✓ |
 | E2041 | `?` はエラー型 `{ $from }` を `{ $to }` に変換できません | `?` cannot convert error type `{ $from }` into `{ $to }` | ✓ |
 | E2042 | `let` のパターンが値を網羅していません: `{ $pat }` が漏れています | refutable pattern in `let`: `{ $pat }` not covered |  |
 | E2043 | 範囲パターンは整数と `char` にのみ使えます（`{ $ty }` には使えません） | range patterns are only allowed for integers and `char`, not `{ $ty }` |  |

@@ -2451,6 +2451,8 @@ impl<'a> Builder<'a> {
         let TyKind::Adt(adt, _) = xt.kind() else { return };
         let (ok_idx, err_idx) = if ti.is_option {
             (self.tcx.variant_index_by_name(*adt, "Some"), self.tcx.variant_index_by_name(*adt, "None"))
+        } else if ti.is_cf {
+            (self.tcx.variant_index_by_name(*adt, "Continue"), self.tcx.variant_index_by_name(*adt, "Break"))
         } else {
             (self.tcx.variant_index_by_name(*adt, "Ok"), self.tcx.variant_index_by_name(*adt, "Err"))
         };
@@ -2477,7 +2479,7 @@ impl<'a> Builder<'a> {
                 self.call(f, vec![eop], Place::local(conv), false, span);
                 eop = Operand::Move(Place::local(conv));
             }
-            let rerr = self.tcx.variant_index_by_name(*radt, "Err");
+            let rerr = self.tcx.variant_index_by_name(*radt, if ti.is_cf { "Break" } else { "Err" });
             self.assign(Place::local(RETURN_PLACE), Rvalue::Aggregate(AggKind::Adt(*radt, rerr, rsubsts.clone()), vec![eop]), span);
         }
         self.exit_scopes(0, span);

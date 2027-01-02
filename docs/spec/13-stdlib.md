@@ -510,6 +510,7 @@ trait ExactSizeIterator: Iterator {
 }
 trait Extend[A] { fn extend[I: IntoIterator[Item = A]](&mut self, items: I); fn extend_one(&mut self, item: A) }  // 片方を実装する。partition・unzip の集め先
 trait std.ops.Try { type Output; fn from_output(v: Self.Output) -> Self; fn branch(self) -> Result[Self.Output, Self] }
+enum std.ops.ControlFlow[B, C = ()] { Continue(C), Break(B) }   // Try を実装する
 trait FromIterator[A] { fn from_iter[I: IntoIterator[Item = A]](items: I) -> Self }
 trait Sum[A = Self] { fn sum[I: Iterator[Item = A]](it: I) -> Self }
 trait Product[A = Self] { fn product[I: Iterator[Item = A]](it: I) -> Self }
@@ -526,6 +527,7 @@ trait Product[A = Self] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 8. `chain(other)` は自分の要素を返し終えたら `other`（`IntoIterator[Item = Self.Item]`）の要素を返す適合子 `Chain[A, B]` を返す。要素の型が違えば E2065。
 9. `sum[S: Sum[Self.Item]]()`・`product[P: Product[Self.Item]]()` は要素の合計・積を返す。結果の型は受け取る側の型か `sum[S]()` で決める。`Sum`・`Product` はすべての整数型・浮動小数点型について、値の反復子と参照（`&T`）の反復子の両方で実装する。空なら 0・1。整数のオーバーフローは `+`・`*` と同じく検査する（§4.2）。
 8a. `Extend[A]` はプレリュードにある（v1.173）。`extend`（反復子の要素をすべて加える）と `extend_one`（1つ加える）は既定の実装で互いを呼ぶので、実装は少なくとも一方を定義する（Rust と同じく `extend` だけでもよい）。どちらも定義しなければ E2033。
+8b. `std.ops.ControlFlow[B, C = ()]`（v1.176）は続ける（`Continue(c)`）か値 b を持ってやめる（`Break(b)`）かを表し、`Try` を実装する（`Output` は `C`）。`try_for_each`・`try_fold` の f が返せば、最初の `Break` で反復をやめてそれを返す。`ControlFlow` を返す関数の中では `?` が使える（§9.2）。`is_break`・`is_continue`・`break_value`・`continue_value`（`Option` を返す）・`map_break`・`map_continue` を持ち、`Debug`・`Clone`・`Copy`・`Eq` を導出する。プレリュードにはない（`use std.ops.ControlFlow`）。
 9a. `Option[T]` は `Sum[Option[A]]`・`Product[Option[A]]`（`T: Sum[A]`・`T: Product[A]`）を、`Result[T, E]` は `Sum[Result[A, E]]`・`Product[Result[A, E]]` を実装する（v1.121 で追加）。すべて `Some`・`Ok` なら中身の合計・積を `Some`・`Ok` で包んで返し、`None`・`Err` があれば `None`・最初の `Err` を返す。そこで反復をやめ、それ以降の要素は取り出さない。空なら `Some(0)`・`Ok(0)`（積は 1）。`A` は `T` の `Sum` が受け取る型で、参照（`Option[&i32]` の合計を `Option[i32]` に）でもよい。
 9b. `Sum`・`Product` の型引数 `A` の既定は `Self` である（v1.134）。自分の型の要素を集める実装は `impl Sum for M`、境界は `T: Sum`（`T: Sum[T]` と同じ）と書ける。参照の要素を集める実装は `impl['a] Sum[&'a M] for M` のように型引数を明示する。
 

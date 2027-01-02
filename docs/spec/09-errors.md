@@ -25,8 +25,10 @@ enum Option[T]    { Some(T), None }
 |---|---|---|
 | `Result[T, E]` | `Result[U, F]` | `Ok(x)` なら `x`。`Err(e)` なら `return Err(From.from(e))` |
 | `Option[T]` | `Option[U]` | `Some(x)` なら `x`。`None` なら `return None` |
+| `std.ops.ControlFlow[B, C]` | `ControlFlow[B, D]` | `Continue(x)` なら `x`。`Break(b)` なら `return Break(b)`（v1.176） |
 
-1. `?` は `Result` か `Option` を返す関数（またはクロージャ）の中でのみ使える（E2024）。`Result` と `Option` を混ぜることはできない。
+1. `?` は `Result`・`Option`・`ControlFlow` を返す関数（またはクロージャ）の中でのみ使える（E2024）。この3つを混ぜることはできない。
+1a. `ControlFlow` の `?` は中断の値 `B` を変換しない。戻り値の `ControlFlow` の中断の型が `B` と異なれば E2041（§13.7 項目 8b）。
 2. エラー型が同じ（`E` = `F`）なら変換しない。異なる場合は `F: From[E]` の実装で変換する。実装がなければエラー（E2041）。`?` を検査する時点で `E` がまだ決まっていなければ（`let x: f64 = s.parse()?` の `E` は `f64` の `FromStr.Err` で、後から決まる）、`E` を `F` と同じとは決めず、決まった後に `F: From[E]` で変換する（同じ型なら自分自身からの `From`、§13.10b）。
    - `F` が `std.error.Error` で `F: From[E]` の実装がなければ、`E: Display` のとき `std.error.Error.from_display` で変換する（`E` の表示がメッセージになる）。自作のエラー型は `Display` を実装するだけで、`std.error.Error` を返す関数の中で `?` を使える。`From` の実装があればそちらを優先する。どちらもなければ E2041。
 3. `?` で関数を抜けるとき、その時点で生きている局所変数は drop される（§7.3）。

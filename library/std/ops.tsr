@@ -321,6 +321,43 @@ impl[T] Try for Option[T] {
     }
 }
 
+/// 反復や探索を続けるか、値を持って途中でやめるかを表す（§13.7 項目 8b）。`try_for_each`・`try_fold` の f が返せ、
+/// `?` は `Continue(c)` から c を取り出し、`Break(b)` ならそのまま返す（戻り値も同じ B の ControlFlow であること）
+@lang("ControlFlow")
+@derive(Debug, Clone, Copy, Eq)
+pub enum ControlFlow[B, C = ()] {
+    /// 続ける
+    Continue(C)
+    /// 値 B を持ってやめる
+    Break(B)
+}
+
+impl[B, C] ControlFlow[B, C] {
+    pub fn is_break(&self) -> bool { match self { ControlFlow.Break(_) => true, ControlFlow.Continue(_) => false } }
+    pub fn is_continue(&self) -> bool { !self.is_break() }
+    /// `Break(b)` なら Some(b)
+    pub fn break_value(self) -> Option[B] { match self { ControlFlow.Break(b) => Some(b), ControlFlow.Continue(_) => None } }
+    /// `Continue(c)` なら Some(c)
+    pub fn continue_value(self) -> Option[C] { match self { ControlFlow.Continue(c) => Some(c), ControlFlow.Break(_) => None } }
+    pub fn map_break[T, F: FnOnce(B) -> T](self, f: F) -> ControlFlow[T, C] {
+        match self { ControlFlow.Break(b) => ControlFlow.Break(f(b)), ControlFlow.Continue(c) => ControlFlow.Continue(c) }
+    }
+    pub fn map_continue[T, F: FnOnce(C) -> T](self, f: F) -> ControlFlow[B, T] {
+        match self { ControlFlow.Continue(c) => ControlFlow.Continue(f(c)), ControlFlow.Break(b) => ControlFlow.Break(b) }
+    }
+}
+
+impl[B, C] Try for ControlFlow[B, C] {
+    type Output = C
+    fn from_output(v: C) -> ControlFlow[B, C] { ControlFlow.Continue(v) }
+    fn branch(self) -> Result[C, ControlFlow[B, C]] {
+        match self {
+            ControlFlow.Continue(c) => Ok(c)
+            ControlFlow.Break(b) => Err(ControlFlow.Break(b))
+        }
+    }
+}
+
 impl[T, E] Try for Result[T, E] {
     type Output = T
     fn from_output(v: T) -> Result[T, E] { Ok(v) }
