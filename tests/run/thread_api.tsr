@@ -1,0 +1,53 @@
+// §7.12.12：current・ThreadId・名前・Builder・park/unpark
+use std.thread
+use std.sync.Arc
+use std.atomic.{AtomicBool, Ordering}
+use std.time.Duration
+
+fn main() {
+    // 最初のスレッド
+    let me = thread.current()
+    println("{:?} {:?}", me.id(), me.name())
+    // spawn のスレッドの識別子は最初のスレッドと違い、JoinHandle.thread() と current() は同じもの
+    let h = thread.spawn(|| thread.current().id())
+    let hid = h.thread().id()
+    let inner = h.join()
+    println("{} {} {:?}", inner == hid, inner != me.id(), thread.current().id() == me.id())
+    // Builder で名前を付ける
+    let names: Vec[String] = (0..3)
+        .map(|i| thread.Builder.new().name(format("w{}", i)).stack_size(65536).spawn(move || thread.current().name().unwrap().to_string()).unwrap())
+        .collect[Vec[_]]()
+        .into_iter()
+        .map(|h| h.join())
+        .collect()
+    println("{:?} {:?}", names, thread.spawn(|| thread.current().name().map(|s| s.to_string())).join())
+    // park/unpark：unpark が先でも、次の park はすぐ戻る
+    thread.current().unpark()
+    thread.park()
+    println("parked once")
+    // 別のスレッドが条件を満たしてから最初のスレッドを unpark する
+    let flag = Arc.new(AtomicBool.new(false))
+    let f2 = flag.clone()
+    let main_t = thread.current()
+    let waker = thread.spawn(move || {
+        thread.sleep(Duration.from_millis(5))
+        f2.store(true, Ordering.Release)
+        main_t.unpark()
+        "woken"
+    })
+    while !flag.load(Ordering.Acquire) { thread.park() }
+    println("{}", waker.join())
+    // park_timeout は許可がなくても戻る
+    thread.park_timeout(Duration.from_millis(5))
+    println("timeout ok")
+    // スコープ付きスレッドにも識別子と名前がある
+    let v = Vec.from([1, 2, 3])
+    thread.scope(|s| {
+        let a = s.spawn(|| v.len())
+        let b = thread.Builder.new().name(String.from("sc")).spawn_scoped(s, || thread.current().name().unwrap().len() + v[0]).unwrap()
+        println("{} {} {}", a.thread().id() != b.thread().id(), a.join(), b.join())
+    })
+    let mut ids = Vec.from([me.id(), hid])
+    ids.sort()
+    println("{}", ids[0] == me.id())
+}

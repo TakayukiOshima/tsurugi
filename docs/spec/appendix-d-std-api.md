@@ -6513,8 +6513,62 @@ pub struct JoinHandle[T]
 pub fn spawn[F: FnOnce() -> T + Send + 'static, T: Send + 'static](f: F) -> JoinHandle[T]
 ```
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq, Hash, Ord)
+pub struct ThreadId(u64)
+```
+スレッドの識別子。プロセスの中で一意で、再利用しない。最初のスレッド（main）は 1
+
+```tsurugi
+@derive(Clone)
+pub struct Thread
+```
+スレッドへの共有の取っ手。`current()`・`JoinHandle.thread()` で得て、`id`・`name`・`unpark` を使う。複製は安い（参照数）
+
+**`impl Thread`**
+
+- `fn new_inner(id: ThreadId, name: Option[String]) -> Thread`
+- `fn new_named(name: Option[String]) -> Thread`
+- `fn new_unnamed() -> Thread`
+- `pub fn id(&self) -> ThreadId` — スレッドの識別子
+- `pub fn name(&self) -> Option[&str]` — `Builder.name` で付けた名前。最初のスレッドは `"main"`、名前のないスレッドは None
+- `pub fn unpark(&self)` — このスレッドの `park` を起こす。止まっていなければ、次の `park` がすぐ戻る（許可は1つまでで、重ねても増えない）
+
+**`impl std.fmt.Debug for Thread`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub fn current() -> Thread
+```
+今のスレッドへの取っ手
+
+```tsurugi
+pub fn park()
+```
+許可（`unpark`）があるまで今のスレッドを止める。許可があればそれを使ってすぐ戻る。 理由なく戻ることもあるので、条件を確かめながら繰り返し呼ぶ
+
+```tsurugi
+pub fn park_timeout(d: std.time.Duration)
+```
+`park` と同じだが、d が過ぎれば許可がなくても戻る
+
+```tsurugi
+pub struct Builder
+```
+スレッドの作り方を指定する。`Builder.new().name(String.from("w")).spawn(f)`
+
+**`impl Builder`**
+
+- `pub fn new() -> Builder`
+- `pub fn name(self, name: String) -> Builder` — スレッドの名前（`Thread.name()` で見える）
+- `pub fn stack_size(self, size: usize) -> Builder` — スタックの大きさの希望（バイト）。今の処理系は記録するだけで、既定の大きさを使う
+- `pub fn spawn[F: FnOnce() -> T + Send + 'static, T: Send + 'static](self, f: F) -> Result[JoinHandle[T], std.io.Error]` — f を新しいスレッドで実行する。スレッドを作れなければ Err（`spawn` はパニックする）
+- `pub fn spawn_scoped['scope, 'env, F: FnOnce() -> T + Send + 'env, T: Send + 'env](self, s: &'scope Scope['env], f: F) -> Result[ScopedJoinHandle[T], std.io.Error]` — スコープ付きスレッドとして f を実行する（§7.12.9）
+
 **`impl[T] JoinHandle[T]`**
 
+- `pub fn thread(&self) -> &Thread` — このスレッドへの取っ手
 - `pub fn is_finished(&self) -> bool` — スレッドが終わったか（待たずに確かめる）
 - `pub fn join(self) -> T` — スレッドの終了を待ち、戻り値を返す
 
@@ -6573,6 +6627,7 @@ pub fn scope['env, T, F: FnOnce(&'env Scope['env]) -> T](f: F) -> T
 
 **`impl[T] ScopedJoinHandle[T]`**
 
+- `pub fn thread(&self) -> &Thread` — このスレッドへの取っ手
 - `pub fn is_finished(&self) -> bool` — スレッドが終わったか
 - `pub fn join(self) -> T` — スレッドの終了を待ち、戻り値を返す
 

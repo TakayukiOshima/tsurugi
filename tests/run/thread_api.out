@@ -1,0 +1,9 @@
+ThreadId(1) Some("main")
+true true true
+["w0", "w1", "w2"] None
+parked once
+woken
+timeout ok
+true 3 3
+true
+[exit 0]
