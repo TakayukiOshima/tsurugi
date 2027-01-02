@@ -22,7 +22,7 @@
 | 分類 | 名前 |
 |---|---|
 | 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
-| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `ToString` `From` `Into` `AsRef` `AsMut` `TryFrom` `TryInto` `FromStr` `Hash` |
+| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Extend` `Display` `Debug` `ToString` `From` `Into` `AsRef` `AsMut` `TryFrom` `TryInto` `FromStr` `Hash` |
 | 関数 | `drop`（`std.mem.drop`。値をムーブして捨て、その場でデストラクタを呼ぶ。v1.169） |
 | 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `assert_ne` `debug_assert` `debug_assert_eq` `debug_assert_ne` `dbg` `matches` `unreachable` `todo` |
 
@@ -508,7 +508,7 @@ trait DoubleEndedIterator: Iterator {
 trait ExactSizeIterator: Iterator {
     fn len(&self) -> usize                          // 残りの要素の数。既定メソッド：is_empty
 }
-trait Extend[A] { fn extend_one(&mut self, item: A) }     // partition・unzip の集め先
+trait Extend[A] { fn extend[I: IntoIterator[Item = A]](&mut self, items: I); fn extend_one(&mut self, item: A) }  // 片方を実装する。partition・unzip の集め先
 trait std.ops.Try { type Output; fn from_output(v: Self.Output) -> Self; fn branch(self) -> Result[Self.Output, Self] }
 trait FromIterator[A] { fn from_iter[I: IntoIterator[Item = A]](items: I) -> Self }
 trait Sum[A = Self] { fn sum[I: Iterator[Item = A]](it: I) -> Self }
@@ -525,6 +525,7 @@ trait Product[A = Self] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 7. `DoubleEndedIterator` は末尾からも取り出せる反復子で、`next` と `next_back` は同じ並びの両端から取り、出会ったら両方とも `None` を返す。`rev()` は逆順に返す適合子 `Rev[I]` を返す。実装するのは、整数の範囲 `a..b`・`a..=b`、スライスの `iter`・`iter_mut`、`Vec.into_iter`、`str.chars()`・`bytes()`、`VecDeque` の `iter`・`iter_mut`・`into_iter`・`drain`、`BTreeMap` の `iter`・`keys`・`values`・`into_iter`、`BTreeSet` の `iter`・`into_iter`、適合子 `map`・`filter`・`rev`・`chain`（元の反復子が実装するとき）。順序のない `HashMap`・`HashSet` の反復子は実装しない。
 8. `chain(other)` は自分の要素を返し終えたら `other`（`IntoIterator[Item = Self.Item]`）の要素を返す適合子 `Chain[A, B]` を返す。要素の型が違えば E2065。
 9. `sum[S: Sum[Self.Item]]()`・`product[P: Product[Self.Item]]()` は要素の合計・積を返す。結果の型は受け取る側の型か `sum[S]()` で決める。`Sum`・`Product` はすべての整数型・浮動小数点型について、値の反復子と参照（`&T`）の反復子の両方で実装する。空なら 0・1。整数のオーバーフローは `+`・`*` と同じく検査する（§4.2）。
+8a. `Extend[A]` はプレリュードにある（v1.173）。`extend`（反復子の要素をすべて加える）と `extend_one`（1つ加える）は既定の実装で互いを呼ぶので、実装は少なくとも一方を定義する（Rust と同じく `extend` だけでもよい）。どちらも定義しなければ E2033。
 9a. `Option[T]` は `Sum[Option[A]]`・`Product[Option[A]]`（`T: Sum[A]`・`T: Product[A]`）を、`Result[T, E]` は `Sum[Result[A, E]]`・`Product[Result[A, E]]` を実装する（v1.121 で追加）。すべて `Some`・`Ok` なら中身の合計・積を `Some`・`Ok` で包んで返し、`None`・`Err` があれば `None`・最初の `Err` を返す。そこで反復をやめ、それ以降の要素は取り出さない。空なら `Some(0)`・`Ok(0)`（積は 1）。`A` は `T` の `Sum` が受け取る型で、参照（`Option[&i32]` の合計を `Option[i32]` に）でもよい。
 9b. `Sum`・`Product` の型引数 `A` の既定は `Self` である（v1.134）。自分の型の要素を集める実装は `impl Sum for M`、境界は `T: Sum`（`T: Sum[T]` と同じ）と書ける。参照の要素を集める実装は `impl['a] Sum[&'a M] for M` のように型引数を明示する。
 

@@ -2298,7 +2298,7 @@ impl Tcx {
             for a in &def.attrs {
                 let n = a.name.name.as_str();
                 // @nonnull は標準ライブラリの中だけで使う（ポインタが null にならないことを表す。§15.1.4）
-                let std_only = n == "nonnull" && self.packages[def.package as usize].is_std;
+                let std_only = (n == "nonnull" || n == "implement_one_of") && self.packages[def.package as usize].is_std;
                 if KNOWN.contains(&n) || std_only || !seen.insert(a.span) {
                     continue;
                 }
@@ -2649,6 +2649,22 @@ impl Tcx {
                                         .span(id.span),
                                 );
                             }
+                        }
+                    }
+                }
+                // `@implement_one_of("a", "b")`（標準ライブラリのトレイト）：互いの既定の実装で呼び合うメソッドのうち、
+                // 少なくとも1つは実装しなければならない（Extend の extend・extend_one。§13.7）
+                if !specializes {
+                    if let Some(a) = self.def(*tr).attr("implement_one_of") {
+                        let names: Vec<String> = a.args.iter().filter_map(|x| if let ast::AttrArg::Str(v, _) = x { Some(v.clone()) } else { None }).collect();
+                        if !names.is_empty() && !names.iter().any(|n| id.items.contains_key(n.as_str())) {
+                            let list = names.iter().map(|n| format!("`{}`", n)).collect::<Vec<_>>().join(", ");
+                            self.emit(
+                                Diagnostic::error("E2033", "typeck-missing-one-of")
+                                    .arg("names", &list)
+                                    .arg("trait", self.def_name(*tr))
+                                    .span(id.span),
+                            );
                         }
                     }
                 }

@@ -13,6 +13,7 @@ typeck-inherent-impl-foreign = cannot define inherent methods for `{ $ty }` outs
 typeck-orphan-impl = `impl { $trait } for { $ty }` is not allowed here
     .note = a trait can only be implemented in the package that defines either the trait or the type (coherence rule)
 typeck-missing-trait-item = missing `{ $name }` in implementation of trait `{ $trait }`
+typeck-missing-one-of = missing an implementation of one of { $names } in implementation of trait `{ $trait }` (each default calls the other)
 typeck-not-member-of-trait = `{ $name }` is not a member of trait `{ $trait }`
 typeck-impl-sig-mismatch = method `{ $name }` has a signature incompatible with the trait
     .trait = the trait declares it here
