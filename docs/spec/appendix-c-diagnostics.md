@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：184 コード、223 種類のメッセージ。
+収録数：184 コード、224 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -98,6 +98,7 @@
 | E2030 | `{ $name }` の引数は { $expected } 個ですが、{ $found } 個渡されています | `{ $name }` takes { $expected } argument(s) but { $found } were given |  |
 | E2031 | `{ $ty }` を定義したパッケージの外では固有メソッドを定義できません | cannot define inherent methods for `{ $ty }` outside the package that defines it |  |
 | E2032 | ここでは `impl { $trait } for { $ty }` を書けません | `impl { $trait } for { $ty }` is not allowed here |  |
+| E2033 | トレイト `{ $trait }` の実装に { $names } のどれもありません（既定の実装が互いを呼ぶので、少なくとも1つ必要です） | missing an implementation of one of { $names } in implementation of trait `{ $trait }` (each default calls the other) |  |
 | E2033 | トレイト `{ $trait }` の実装に `{ $name }` がありません | missing `{ $name }` in implementation of trait `{ $trait }` |  |
 | E2034 | `{ $name }` はトレイト `{ $trait }` のメンバーではありません | `{ $name }` is not a member of trait `{ $trait }` |  |
 | E2035 | 関連定数 `{ $name }` の型がトレイトと違います: `{ $expected }` が必要ですが `{ $found }` です | the type of the associated constant `{ $name }` differs from the trait: expected `{ $expected }`, found `{ $found }` |  |

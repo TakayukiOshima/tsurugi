@@ -1,0 +1,5 @@
+// expect: error E2033
+// §13.7 項目 8a：extend と extend_one は互いを呼ぶので、どちらかは実装しなければならない
+struct C
+impl Extend[i32] for C {}
+fn main() {}

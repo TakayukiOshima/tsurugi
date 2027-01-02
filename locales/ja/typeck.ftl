@@ -13,6 +13,7 @@ typeck-inherent-impl-foreign = `{ $ty }` を定義したパッケージの外で
 typeck-orphan-impl = ここでは `impl { $trait } for { $ty }` を書けません
     .note = トレイトの実装は、トレイトか型のどちらかを定義したパッケージでのみ可能です（一貫性規則）
 typeck-missing-trait-item = トレイト `{ $trait }` の実装に `{ $name }` がありません
+typeck-missing-one-of = トレイト `{ $trait }` の実装に { $names } のどれもありません（既定の実装が互いを呼ぶので、少なくとも1つ必要です）
 typeck-not-member-of-trait = `{ $name }` はトレイト `{ $trait }` のメンバーではありません
 typeck-impl-sig-mismatch = メソッド `{ $name }` のシグネチャがトレイトの宣言と一致しません
     .trait = トレイトの宣言はここです

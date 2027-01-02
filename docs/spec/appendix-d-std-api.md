@@ -22,7 +22,7 @@ pub use std.marker.{Copy, Send, Share, Sized}
 pub use std.default.Default
 pub use std.cmp.{Eq, Ord, Ordering}
 pub use std.ops.{Drop, Fn, FnMut, FnOnce}
-pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, ExactSizeIterator, FromIterator}
+pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, ExactSizeIterator, FromIterator, Extend}
 pub use std.fmt.{Display, Debug, ToString}
 pub use std.convert.{From, Into, AsRef, AsMut, TryFrom, TryInto}
 pub use std.str.FromStr
@@ -1178,9 +1178,9 @@ pub trait Iterator
 ```tsurugi
 pub trait Extend[A]
 ```
-反復子の要素を1つずつ足して集まりを広げる（`partition`・`unzip` が使う）
+反復子の要素を足して集まりを広げる（プレリュードにある。`partition`・`unzip` も使う）。 `extend` と `extend_one` は既定の実装で互いを呼ぶので、少なくとも一方を実装する（§13.7）
 
-- `fn extend_one(&mut self, item: A)`
+- `fn extend_one(&mut self, item: A)` — 要素を1つ加える
 - `fn extend[I: IntoIterator[Item = A]](&mut self, items: I)` — 反復子の要素をすべて加える
 
 ```tsurugi

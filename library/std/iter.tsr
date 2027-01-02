@@ -459,9 +459,12 @@ impl[I: DoubleEndedIterator] DoubleEndedIterator for Box[I] {
     fn next_back(&mut self) -> Option[I.Item] { (**self).next_back() }
 }
 
-/// 反復子の要素を1つずつ足して集まりを広げる（`partition`・`unzip` が使う）
+/// 反復子の要素を足して集まりを広げる（プレリュードにある。`partition`・`unzip` も使う）。
+/// `extend` と `extend_one` は既定の実装で互いを呼ぶので、少なくとも一方を実装する（§13.7）
+@implement_one_of("extend", "extend_one")
 pub trait Extend[A] {
-    fn extend_one(&mut self, item: A)
+    /// 要素を1つ加える
+    fn extend_one(&mut self, item: A) { self.extend(Some(item)) }
     /// 反復子の要素をすべて加える
     fn extend[I: IntoIterator[Item = A]](&mut self, items: I) {
         for x in items { self.extend_one(x) }
