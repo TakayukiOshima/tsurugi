@@ -137,6 +137,7 @@
 | §4.2、§13.2.1、§13.5、§13.7 | 標準ライブラリの追加（as_deref、size_hint・rposition、整数の from_str_radix・ビット操作・バイト列・ユークリッド除算・対数・平方根、split_inclusive・get） | run/std_additions |
 | §4.2 | 符号付き整数の `signum`（6 つの型、MIN・MAX・0、`map` の中、3 バックエンド）、符号なし整数にはない（E2036） | run/int_signum、types/unsigned_no_signum |
 | §4.2 reverse_bits | 12 の整数型の `reverse_bits`（境界の値・符号付き・MIN・2 回で元に戻る、3 バックエンド） | run/int_reverse_bits |
+| §4.2 BITS・長さの as | 12 の整数型の `BITS`、`u32.BITS - x.leading_zeros()`、`const` の初期化式・配列の長さ・型の長さでの `u16.BITS as usize`・`u8.MAX as usize`・`A.N * 2`・`300 as u8`（44）、符号付きの型への越え（`u8.MAX as i8`）は E4005（3 バックエンド） | run/int_bits、types/array_len_cast_overflow |
 | §8.4.1 | トレイトの関連定数（既定値、実装の値、型引数・Self からの参照、ジェネリックな実装） | run/trait_assoc_const, conformance/generics/trait_const_ok |
 | §8.4.2 | ジェネリックな関連型（型引数の族、貸し出し反復子、境界と where 節、引数の数、借用） | run/gats, conformance/generics/gat_family_ok, conformance/generics/gat_bound_ok, conformance/generics/gat_arg_count, conformance/generics/gat_impl_generics, conformance/generics/gat_distinct_args, conformance/generics/gat_bound_unmet, conformance/generics/gat_lending_twice, conformance/generics/gat_lending_static, ui/gat_impl_generics |
 | §8.1 | 型引数の既定値（宣言・省略・置き換え）と、書けない位置・順序の誤り | conformance/generics/param_default_ok, conformance/generics/param_default_fn, conformance/generics/param_default_order |

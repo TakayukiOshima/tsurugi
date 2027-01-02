@@ -1,0 +1,21 @@
+// §4.2・§4.7：整数の BITS と、配列の長さの固有の関連定数・as
+struct A
+impl A {
+    const N: usize = 4
+}
+const M: usize = A.N * 2
+const W: usize = (u64.BITS / 8) as usize
+const FULL: usize = u8.MAX as usize
+
+fn main() {
+    println("{} {} {} {} {} {}", i8.BITS, u16.BITS, i32.BITS, u64.BITS, i128.BITS, usize.BITS)
+    let x = 6u32
+    println("{} {}", u32.BITS - x.leading_zeros(), (i64.BITS as usize) / 8 == std.mem.size_of[i64]())
+    let a = [0u8; u16.BITS as usize]
+    let b: [A.N as usize]i32 = [1; 4]
+    let c = [0u8; M]
+    let d: [u32.BITS as usize]bool = [false; 32]
+    let e = [0u8; 300 as u8]
+    let f = [0u8; FULL]
+    println("{} {} {} {} {} {} {}", a.len(), b.len(), c.len(), d.len(), e.len(), f.len(), W)
+}
