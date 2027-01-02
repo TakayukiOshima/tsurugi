@@ -202,24 +202,45 @@ pub struct RangeFull
 
 impl[T: std.cmp.Ord] Range[T] {
     pub fn contains(&self, v: &T) -> bool { v.ge(&self.start) && v.lt(&self.end) }
+    /// 値を1つも含まない（`start >= end`）
+    pub fn is_empty(&self) -> bool { !self.start.lt(&self.end) }
 }
 impl[T: std.cmp.Ord] RangeInclusive[T] {
     pub fn contains(&self, v: &T) -> bool { v.ge(&self.start) && v.le(&self.end) }
+    /// 値を1つも含まない（`start > end`。反復し終えた範囲も空）
+    pub fn is_empty(&self) -> bool { !self.start.le(&self.end) }
 }
 
-/// 浮動小数点数の範囲（§13.2 項目 9）。浮動小数点数は Ord を持たないので別に定める。組込みの比較を使うので、
+/// `start..=end` と同じ範囲を作る（§5.6 項目 6c）
+impl[T] RangeInclusive[T] {
+    pub fn new(start: T, end: T) -> RangeInclusive[T] { RangeInclusive { start: start, end: end } }
+    /// 始まりの値（反復した後は次に返す値）
+    pub fn start(&self) -> &T { &self.start }
+    /// 終わりの値
+    pub fn end(&self) -> &T { &self.end }
+    /// (始まり, 終わり) に分ける
+    pub fn into_inner(self) -> (T, T) { (self.start, self.end) }
+}
+
+/// 浮動小数点数の範囲（§5.6 項目 6b）。浮動小数点数は Ord を持たないので別に定める。組込みの比較を使うので、
 /// NaN はどの範囲にも含まれず、端が NaN の範囲は何も含まない
 impl Range[f64] {
     pub fn contains(&self, v: &f64) -> bool { *v >= self.start && *v < self.end }
+    /// 端が NaN なら空
+    pub fn is_empty(&self) -> bool { !(self.start < self.end) }
 }
 impl RangeInclusive[f64] {
     pub fn contains(&self, v: &f64) -> bool { *v >= self.start && *v <= self.end }
+    pub fn is_empty(&self) -> bool { !(self.start <= self.end) }
 }
 impl Range[f32] {
     pub fn contains(&self, v: &f32) -> bool { *v >= self.start && *v < self.end }
+    /// 端が NaN なら空
+    pub fn is_empty(&self) -> bool { !(self.start < self.end) }
 }
 impl RangeInclusive[f32] {
     pub fn contains(&self, v: &f32) -> bool { *v >= self.start && *v <= self.end }
+    pub fn is_empty(&self) -> bool { !(self.start <= self.end) }
 }
 
 /// 範囲の端（BTreeMap.range などで使う）

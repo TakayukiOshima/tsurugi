@@ -995,26 +995,39 @@ pub struct RangeFull
 **`impl[T: std.cmp.Ord] Range[T]`**
 
 - `pub fn contains(&self, v: &T) -> bool`
+- `pub fn is_empty(&self) -> bool` — 値を1つも含まない（`start >= end`）
 
 **`impl[T: std.cmp.Ord] RangeInclusive[T]`**
 
 - `pub fn contains(&self, v: &T) -> bool`
+- `pub fn is_empty(&self) -> bool` — 値を1つも含まない（`start > end`。反復し終えた範囲も空）
+
+**`impl[T] RangeInclusive[T]`**
+
+- `pub fn new(start: T, end: T) -> RangeInclusive[T]`
+- `pub fn start(&self) -> &T` — 始まりの値（反復した後は次に返す値）
+- `pub fn end(&self) -> &T` — 終わりの値
+- `pub fn into_inner(self) -> (T, T)` — (始まり, 終わり) に分ける
 
 **`impl Range[f64]`**
 
 - `pub fn contains(&self, v: &f64) -> bool`
+- `pub fn is_empty(&self) -> bool` — 端が NaN なら空
 
 **`impl RangeInclusive[f64]`**
 
 - `pub fn contains(&self, v: &f64) -> bool`
+- `pub fn is_empty(&self) -> bool`
 
 **`impl Range[f32]`**
 
 - `pub fn contains(&self, v: &f32) -> bool`
+- `pub fn is_empty(&self) -> bool` — 端が NaN なら空
 
 **`impl RangeInclusive[f32]`**
 
 - `pub fn contains(&self, v: &f32) -> bool`
+- `pub fn is_empty(&self) -> bool`
 
 ```tsurugi
 @derive(Debug, Clone, Copy, Eq)
