@@ -1,0 +1,5 @@
+// expect: error E5001
+// §13.8c：unreachable_unchecked は unsafe 関数
+fn main() {
+    std.hint.unreachable_unchecked()
+}

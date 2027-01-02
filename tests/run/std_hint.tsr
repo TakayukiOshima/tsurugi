@@ -1,0 +1,31 @@
+// §13.8c：std.hint の black_box・spin_loop・assert_unchecked・unreachable_unchecked
+use std.hint.{black_box, spin_loop}
+use std.atomic.{AtomicBool, AtomicU32, Ordering}
+use std.sync.Arc
+
+fn fib(n: u64) -> u64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+
+fn main() {
+    // black_box は値をそのまま返す
+    let x = black_box(41) + 1
+    let s = black_box(String.from("hi"))
+    let v = black_box(vec_of())
+    println("{} {} {:?} {}", x, s, v, fib(black_box(20)))
+    black_box(())
+    // スピン待ち：ほかのスレッドが旗を立てるまで回る
+    let ready = Arc.new(AtomicBool.new(false))
+    let n = Arc.new(AtomicU32.new(0))
+    let (r2, n2) = (ready.clone(), n.clone())
+    let h = std.thread.spawn(move || {
+        n2.store(7, Ordering.Relaxed)
+        r2.store(true, Ordering.Release)
+    })
+    while !ready.load(Ordering.Acquire) { spin_loop() }
+    println("{}", n.load(Ordering.Relaxed))
+    h.join()
+    let k = 3
+    unsafe { std.hint.assert_unchecked(k > 2) }
+    let r = match k % 2 { 0 => "even", 1 => "odd", _ => unsafe { std.hint.unreachable_unchecked() } }
+    println("{}", r)
+}
+fn vec_of() -> Vec[i32] { let mut v = Vec.new(); v.push(1); v.push(2); v }

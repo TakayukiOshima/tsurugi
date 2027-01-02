@@ -38,6 +38,7 @@
 @intrinsic pub fn mul_with_overflow[T](a: T, b: T) -> (T, bool)
 @intrinsic pub fn black_box[T](v: T) -> T
 @intrinsic pub fn is_comptime() -> bool
+@intrinsic pub fn spin_loop()
 @intrinsic pub fn sqrt_f64(x: f64) -> f64
 @intrinsic pub fn floor_f64(x: f64) -> f64
 @intrinsic pub fn type_info[T]() -> std.meta.TypeInfo

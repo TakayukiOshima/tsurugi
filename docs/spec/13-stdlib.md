@@ -8,7 +8,7 @@
 
 | 層 | 前提 | モジュール |
 |---|---|---|
-| core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt`（トレイトのみ） `hash` `slice` `array` `str` `prim` `atomic` `alloc`（`Layout`・`Allocator`・`Arena.from_buffer`・`Counting`） |
+| core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt`（トレイトのみ） `hash` `slice` `array` `str` `prim` `atomic` `hint` `alloc`（`Layout`・`Allocator`・`Arena.from_buffer`・`Counting`） |
 | alloc | ヒープあり | `vec` `string` `boxed` `rc` `collections` `error` |
 | std | OS あり | `panic` `process` `env` `fs` `net` `io` `time` `thread` `sync` `task` `sys`、および出力の組込み関数 |
 
@@ -719,6 +719,22 @@ fn main() {
 4. `Option[NonZero[T]]` は 0 を `None` に使い、`T` と同じ大きさになる（§15.1.4。128 ビットの型を除く）。
 5. 整数型には `saturating_mul`・`saturating_neg` と、符号付きの `checked_abs`・`wrapping_abs`・`saturating_abs` もある。
 6. 数値の変換の誤りの型 `ParseIntError`・`ParseFloatError`（定義は `std.str`）と `TryFromIntError`（定義は `std.convert`）は `std.num` からも使える（`use std.num.ParseIntError`。v1.143）。どちらの名前も同じ型を指す。
+
+## 13.8c 最適化のヒント（std.hint、core 層）
+
+```tsurugi
+use std.hint.{black_box, spin_loop}
+fn main() {
+    let n = black_box(40) + 2              // コンパイラには 40 が見えない
+    let ready = std.atomic.AtomicBool.new(true)
+    while !ready.load(std.atomic.Ordering.Acquire) { spin_loop() }
+    println("{}", n)
+}
+```
+
+1. `black_box(v)` は v をそのまま返す。LLVM バックエンドでは値の置き場所を中身の見えない asm に渡すので、最適化は値を定数とみなせず、計算を消せない（ベンチマーク用）。最適化を妨げるだけで、正しさの保証（定数時間など）には使えない。
+2. `spin_loop()` はスピン待ちの繰り返しの中で呼ぶヒントで、x86_64 では `pause`、AArch64 では `yield` 命令になる（ほかの対象と Cranelift では何もしない）。インタプリタ（`--interp`）はスレッドを協調的に動かすので、`spin_loop` でほかのスレッドに順番を譲る。これでほかのスレッドが立てる旗を待つスピン待ちも終わる（`spin_loop` を呼ばない空のスピン待ちはインタプリタでは終わらない）。
+3. `unsafe fn unreachable_unchecked() -> !` は到達しないことを、`unsafe fn assert_unchecked(c: bool)` は c が真であることを約束する。約束が破られると未定義動作であり、v0.1 ではどちらも確かめてパニックする（最適化には使わない）。`unsafe` ブロックの外で呼ぶと E5001。
 
 ## 13.9 OS とのやり取り
 

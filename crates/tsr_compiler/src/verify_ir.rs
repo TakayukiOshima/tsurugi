@@ -840,6 +840,7 @@ impl<'a> Tr<'a> {
             "wrapping_sub" | "sub_with_overflow" => BinOp::Sub,
             "wrapping_mul" | "mul_with_overflow" => BinOp::Mul,
             "black_box" if av.len() == 1 => return Ok(av[0].clone()),
+            "spin_loop" => return Ok(V::Agg(vec![])),
             _ => return Err(format!("call to {} (no body)", path)),
         };
         let (a, b, w, s) = ints().ok_or_else(|| format!("{} on non-integers", path))?;

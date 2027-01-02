@@ -8599,6 +8599,32 @@ pub struct DecodeUtf16Error
 - `type Item = Result[char, DecodeUtf16Error]`
 - `fn next(&mut self) -> Option[Result[char, DecodeUtf16Error]]`
 
+## `std.hint`
+
+最適化とスピン待ちのヒント（§13.8c）
+
+```tsurugi
+pub fn black_box[T](v: T) -> T
+```
+v をそのまま返すが、コンパイラには中身が見えない値として扱わせる（ベンチマークで計算が消されないようにする）。 最適化を妨げるだけで、正しさの保証には使えない
+
+```tsurugi
+pub fn spin_loop()
+```
+スピン待ちの繰り返しの中で呼ぶ。x86_64 では pause、AArch64 では yield 命令になり、 インタプリタ（--interp）ではほかのスレッドに順番を譲る
+
+```tsurugi
+@track_caller
+pub unsafe fn unreachable_unchecked() -> !
+```
+ここには到達しないと約束する。到達すると未定義動作（デバッグ時の安全なビルドではパニックする）
+
+```tsurugi
+@track_caller
+pub unsafe fn assert_unchecked(c: bool)
+```
+条件 c が成り立つと約束する。成り立たなければ未定義動作（v0.1 では確かめてパニックする）
+
 ## `std.io`
 
 標準入出力（§13.9.1）：標準入力の読込み（`stdin()`・`read_line()`・`lines()`）、 標準出力・標準エラー出力への書込み（`stdout()`・`stderr()`）、読み書きのトレイト `Read`・`Write`

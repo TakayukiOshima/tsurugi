@@ -2336,6 +2336,8 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 let fr = self.fref(f);
                 self.b.ins().call(fr, &[]);
             }
+            // Cranelift には pause に当たる命令がないので、何もしない
+            "spin_loop" => {}
             "is_comptime" => {
                 let z = self.b.ins().iconst(types::I8, 0);
                 self.store(z, dst.ptr, 0);
