@@ -3410,6 +3410,26 @@ pub struct String
 
 - `fn deref_mut(&mut self) -> &mut str`
 
+**`impl std.convert.From[char] for String`**
+
+- `fn from(c: char) -> String`
+
+**`impl['a] std.convert.From[&'a String] for String`**
+
+- `fn from(s: &String) -> String`
+
+**`impl['a] std.convert.From[&'a mut str] for String`**
+
+- `fn from(s: &mut str) -> String`
+
+**`impl std.convert.From[String] for Vec[u8]`**
+
+- `fn from(s: String) -> Vec[u8]`
+
+**`impl['a] std.convert.From[&'a str] for Vec[u8]`**
+
+- `fn from(s: &str) -> Vec[u8]`
+
 **`impl['a] std.convert.From[&'a str] for String`**
 
 - `fn from(s: &str) -> String`
@@ -3821,6 +3841,18 @@ Vec.splice が返す、取り除いた要素の反復子（先頭から値で返
 **`impl[T] std.iter.ExactSizeIterator for Splice[T]`**
 
 - `fn len(&self) -> usize`
+
+**`impl['a, T: Clone] std.convert.From[&'a []T] for Vec[T]`**
+
+- `fn from(s: &[]T) -> Vec[T]`
+
+**`impl['a, T: Clone] std.convert.From[&'a mut []T] for Vec[T]`**
+
+- `fn from(s: &mut []T) -> Vec[T]`
+
+**`impl['a, T: Clone, comptime N: usize] std.convert.From[&'a [N]T] for Vec[T]`**
+
+- `fn from(s: &[N]T) -> Vec[T]`
 
 ## `std.boxed`
 
@@ -4726,6 +4758,10 @@ pub struct VecDeque[T]
 
 - `fn from(a: [N]T) -> VecDeque[T]`
 
+**`impl[T] std.convert.From[VecDeque[T]] for Vec[T]`**
+
+- `fn from(d: VecDeque[T]) -> Vec[T]`
+
 **`impl[T] std.convert.From[Vec[T]] for VecDeque[T]`**
 
 - `fn from(v: Vec[T]) -> VecDeque[T]`
@@ -5307,6 +5343,10 @@ pub struct BinaryHeap[T: Ord]
 **`impl[T: Ord, comptime N: usize] std.convert.From[[N]T] for BinaryHeap[T]`**
 
 - `fn from(a: [N]T) -> BinaryHeap[T]`
+
+**`impl[T: Ord] std.convert.From[BinaryHeap[T]] for Vec[T]`**
+
+- `fn from(h: BinaryHeap[T]) -> Vec[T]`
 
 **`impl[T: Ord] std.convert.From[Vec[T]] for BinaryHeap[T]`**
 

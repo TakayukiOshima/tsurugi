@@ -1,0 +1,8 @@
+// expect: error E2020
+// §13.10b 項目 3a：スライスからの Vec は要素を複製するので T: Clone が要る
+struct N
+fn main() {
+    let a = [N, N]
+    let v = Vec.from(&a[..])
+    println("{}", v.len())
+}

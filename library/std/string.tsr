@@ -226,6 +226,28 @@ impl std.ops.DerefMut for String {
     fn deref_mut(&mut self) -> &mut str { self.as_mut_str() }
 }
 
+/// 文字1つからなる文字列（§13.10b 項目 3a）
+impl std.convert.From[char] for String {
+    fn from(c: char) -> String {
+        let mut r = String.new()
+        r.push(c)
+        r
+    }
+}
+/// 複製する
+impl['a] std.convert.From[&'a String] for String {
+    fn from(s: &String) -> String { s.clone() }
+}
+impl['a] std.convert.From[&'a mut str] for String {
+    fn from(s: &mut str) -> String { String.from(&*s) }
+}
+/// UTF-8 のバイト列としての中身
+impl std.convert.From[String] for Vec[u8] {
+    fn from(s: String) -> Vec[u8] { s.into_bytes() }
+}
+impl['a] std.convert.From[&'a str] for Vec[u8] {
+    fn from(s: &str) -> Vec[u8] { s.as_bytes().to_vec() }
+}
 impl['a] std.convert.From[&'a str] for String {
     fn from(s: &str) -> String {
         let mut r = String.with_capacity(s.len())

@@ -1523,6 +1523,10 @@ impl[T, comptime N: usize] std.convert.From[[N]T] for VecDeque[T] {
     fn from(a: [N]T) -> VecDeque[T] { VecDeque.from_iter(a) }
 }
 
+/// 先頭から順に並べる（§13.10b 項目 3a）
+impl[T] std.convert.From[VecDeque[T]] for Vec[T] {
+    fn from(d: VecDeque[T]) -> Vec[T] { d.into_vec() }
+}
 impl[T] std.convert.From[Vec[T]] for VecDeque[T] {
     fn from(v: Vec[T]) -> VecDeque[T] {
         let mut d = VecDeque.with_capacity(v.len())
@@ -3151,6 +3155,10 @@ impl[T: Ord, comptime N: usize] std.convert.From[[N]T] for BinaryHeap[T] {
     fn from(a: [N]T) -> BinaryHeap[T] { BinaryHeap.from(Vec.from(a)) }
 }
 
+/// 中の並び（ヒープの順。整列はしない。§13.10b 項目 3a）
+impl[T: Ord] std.convert.From[BinaryHeap[T]] for Vec[T] {
+    fn from(h: BinaryHeap[T]) -> Vec[T] { h.into_vec() }
+}
 impl[T: Ord] std.convert.From[Vec[T]] for BinaryHeap[T] {
     /// Vec をそのままヒープの順に並べ直す。O(n)
     fn from(v: Vec[T]) -> BinaryHeap[T] {
