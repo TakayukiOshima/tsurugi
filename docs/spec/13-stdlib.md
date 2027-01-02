@@ -984,6 +984,7 @@ trait TryInto[T] { type Error; fn try_into(self) -> Result[T, Self.Error] }
 1. `From` を実装すれば `Into` も使える（`impl[T, U: From[T]] Into[U] for T`）。ふつうは `From` を実装する。`Into` を直接実装してもよいが、同じ組の `From` も実装すると実装が重なりエラー（E2052）。`x.into()` の変換先は期待される型から決める（`let m: M = 5.into()`）。
 2. どの型も自分自身から変換できる（`impl[T] From[T] for T`）。`T: Into[U]` を境界にした関数に `U` そのものも渡せる。
 3. 値を包む変換：`Box[T]`・`Option[T]` は `From[T]`（`Box.new(v)`・`Some(v)`）。
+3a. コレクション・文字列の変換（v1.170）：`Vec[T]` は `From[&[]T]`・`From[&mut []T]`・`From[&[N]T]`（`T: Clone`、要素を複製する）、`From[VecDeque[T]]`（先頭から順に）、`From[BinaryHeap[T]]`（ヒープの中の並びのまま。整列はしない）。`Vec[u8]` は `From[&str]`・`From[String]`（UTF-8 のバイト列）。`String` は `From[char]`（1文字の文字列）・`From[&String]`（複製）・`From[&mut str]`。
 4. 数値・文字の変換は、情報を失わないものだけを `From` で与える（失いうるものは `as`、§5.9）。
    - 整数の拡大：符号なし `uN` → `uM`・`iM`（M > N）、符号付き `iN` → `iM`（M > N）。`usize` は `u8`・`u16` から、`isize` は `u8`・`i8`・`i16` から。
    - 浮動小数点数へ：`i8`・`i16`・`u8`・`u16` → `f32`、それに `i32`・`u32`・`f32` を加えたもの → `f64`。

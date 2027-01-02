@@ -724,3 +724,15 @@ impl['a, T] std.iter.ExactSizeIterator for Drain['a, T] {
 impl[T] std.iter.ExactSizeIterator for Splice[T] {
     fn len(&self) -> usize { self.it.len - self.it.pos }
 }
+
+/// 要素を複製して作る（§13.10b 項目 3a）
+impl['a, T: Clone] std.convert.From[&'a []T] for Vec[T] {
+    fn from(s: &[]T) -> Vec[T] { s.to_vec() }
+}
+impl['a, T: Clone] std.convert.From[&'a mut []T] for Vec[T] {
+    fn from(s: &mut []T) -> Vec[T] { s.to_vec() }
+}
+impl['a, T: Clone, comptime N: usize] std.convert.From[&'a [N]T] for Vec[T] {
+    fn from(s: &[N]T) -> Vec[T] { s.as_slice().to_vec() }
+}
+

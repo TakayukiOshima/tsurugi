@@ -1,0 +1,31 @@
+// §13.10b 項目 3a：Vec・Vec[u8]・String への From 変換
+use std.collections.{VecDeque, BinaryHeap}
+fn main() {
+    let a = [1, 2, 3]
+    let v1 = Vec.from(&a[1..])
+    let v2: Vec[i32] = (&a[..2]).into()
+    let v3 = Vec.from(&a)
+    let mut m = [4, 5]
+    let v4 = Vec.from(&mut m[..])
+    println("{:?} {:?} {:?} {:?}", v1, v2, v3, v4)
+    let b1: Vec[u8] = Vec.from("ab")
+    let b2: Vec[u8] = String.from("cd").into()
+    println("{:?} {:?}", b1, b2)
+    let mut q = VecDeque.from([2, 3])
+    q.push_front(1)
+    let v5 = Vec.from(q)
+    let mut v6: Vec[i32] = Vec.from(BinaryHeap.from([3, 1, 2]))
+    v6.sort()
+    println("{:?} {:?}", v5, v6)
+    let s1: String = 'c'.into()
+    let s = String.from("x")
+    let s2 = String.from(&s)
+    let mut t = String.from("y")
+    let s3 = String.from(t.as_mut_str())
+    let s4 = String.from("lit")
+    let words = Vec.from([String.from("a")])
+    let s5: Vec[String] = words.iter().map(String.from).collect()
+    println("{} {} {} {} {} {:?}", s1, s2, s3, s4, s, s5)
+    let owned: Vec[String] = Vec.from(&[String.from("p")][..])
+    println("{:?}", owned)
+}
