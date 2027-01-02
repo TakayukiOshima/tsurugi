@@ -1093,6 +1093,27 @@ pub trait Try
 - `fn from_output(v: T) -> Option[T]`
 - `fn branch(self) -> Result[T, Option[T]]`
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum ControlFlow[B, C = ()]
+```
+反復や探索を続けるか、値を持って途中でやめるかを表す（§13.7 項目 8b）。`try_for_each`・`try_fold` の f が返せ、 `?` は `Continue(c)` から c を取り出し、`Break(b)` ならそのまま返す（戻り値も同じ B の ControlFlow であること）
+
+**`impl[B, C] ControlFlow[B, C]`**
+
+- `pub fn is_break(&self) -> bool`
+- `pub fn is_continue(&self) -> bool`
+- `pub fn break_value(self) -> Option[B]` — `Break(b)` なら Some(b)
+- `pub fn continue_value(self) -> Option[C]` — `Continue(c)` なら Some(c)
+- `pub fn map_break[T, F: FnOnce(B) -> T](self, f: F) -> ControlFlow[T, C]`
+- `pub fn map_continue[T, F: FnOnce(C) -> T](self, f: F) -> ControlFlow[B, T]`
+
+**`impl[B, C] Try for ControlFlow[B, C]`**
+
+- `type Output = C`
+- `fn from_output(v: C) -> ControlFlow[B, C]`
+- `fn branch(self) -> Result[C, ControlFlow[B, C]]`
+
 **`impl[T, E] Try for Result[T, E]`**
 
 - `type Output = T`

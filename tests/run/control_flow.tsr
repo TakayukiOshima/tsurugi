@@ -1,0 +1,40 @@
+// §13.7 項目 8b：std.ops.ControlFlow と try_for_each・try_fold・?
+use std.ops.ControlFlow
+
+// 木を深さ優先でたどり、条件に合う最初の値で止まる（? で Break を伝える）
+enum Tree { Leaf(i32), Node(Vec[Tree]) }
+
+fn find(t: &Tree, pred: &impl Fn(i32) -> bool) -> ControlFlow[i32] {
+    match t {
+        Tree.Leaf(v) => if pred(*v) { ControlFlow.Break(*v) } else { ControlFlow.Continue(()) }
+        Tree.Node(ks) => {
+            for k in ks { find(k, pred)? }
+            ControlFlow.Continue(())
+        }
+    }
+}
+
+fn step(n: i32) -> ControlFlow[String, i32] {
+    if n > 10 { ControlFlow.Break(format("stop at {}", n)) } else { ControlFlow.Continue(n * 3) }
+}
+
+fn chain(n: i32) -> ControlFlow[String, i32] {
+    let a = step(n)?
+    let b = step(a)?
+    ControlFlow.Continue(b + 1)
+}
+
+fn main() {
+    let r = [1, 2, 3, 4].iter().try_for_each(|x| if *x == 3 { ControlFlow.Break(*x) } else { ControlFlow.Continue(()) })
+    println("{:?} {:?}", r, r.break_value())
+    let s = (1..=5).try_fold(0, |acc, x| if acc + x > 6 { ControlFlow.Break(acc) } else { ControlFlow.Continue(acc + x) })
+    println("{:?}", s)
+    let t = Tree.Node(Vec.from([Tree.Leaf(1), Tree.Node(Vec.from([Tree.Leaf(4), Tree.Leaf(7)])), Tree.Leaf(9)]))
+    println("{:?} {:?}", find(&t, &|v| v > 3), find(&t, &|v| v > 100))
+    println("{:?} {:?} {:?}", chain(1), chain(2), chain(4))
+    let c: ControlFlow[i32, &str] = ControlFlow.Continue("go")
+    println("{} {} {:?} {:?}", c.is_continue(), c.is_break(), c.continue_value(), c.map_break(|b| b * 2))
+    let b: ControlFlow[i32, i32] = ControlFlow.Break(4)
+    let m = b.map_break(|b| b + 1).map_continue(|c| c.to_string())
+    println("{:?} {}", m, m == ControlFlow.Break(5))
+}

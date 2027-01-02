@@ -1,0 +1,8 @@
+// expect: error E2041
+// §9.2 条項 1a：ControlFlow の ? は中断の値を変換しない
+use std.ops.ControlFlow
+fn f(c: ControlFlow[i32]) -> ControlFlow[String] {
+    c?
+    ControlFlow.Continue(())
+}
+fn main() {}

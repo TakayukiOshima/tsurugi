@@ -45,6 +45,9 @@ pub struct ForInfo {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct TryInfo {
     pub is_option: bool,
+    /// `std.ops.ControlFlow` の `?`（Continue の値を取り出し、Break をそのまま返す。§13.7 項目 8b）
+    #[serde(default)]
+    pub is_cf: bool,
     /// エラー型の変換（From.from）
     pub from: Option<(DefId, Substs)>,
     pub ok_ty: Ty,
@@ -3757,7 +3760,7 @@ impl<'a> FnCtxt<'a> {
                                 }
                             }
                         };
-                        self.res.try_info.insert(e, TryInfo { is_option: false, from, ok_ty: ok.clone(), err_ty: err });
+                        self.res.try_info.insert(e, TryInfo { is_option: false, is_cf: false, from, ok_ty: ok.clone(), err_ty: err });
                         ok
                     }
                     TyKind::Error => ok,
@@ -3776,8 +3779,26 @@ impl<'a> FnCtxt<'a> {
                         self.err(Diagnostic::error("E2024", "typeck-try-wrong-return").arg("ty", self.ty_str(&rs)).span(span));
                     }
                 }
-                self.res.try_info.insert(e, TryInfo { is_option: true, from: None, ok_ty: some.clone(), err_ty: Ty::unit() });
+                self.res.try_info.insert(e, TryInfo { is_option: true, is_cf: false, from: None, ok_ty: some.clone(), err_ty: Ty::unit() });
                 some
+            }
+            // ControlFlow[B, C]：戻り値は同じ B の ControlFlow（B は変換しない）
+            TyKind::Adt(d, sub) if Some(*d) == self.tcx.lang("ControlFlow") => {
+                let (brk, cont) = (sub[0].ty(), sub[1].ty());
+                match rs.kind() {
+                    TyKind::Adt(rd, rsub) if rd == d => {
+                        let rb = rsub[0].ty();
+                        if self.inf.unify(&rb, &brk).is_err() {
+                            self.err(Diagnostic::error("E2041", "typeck-try-break-mismatch").arg("from", self.ty_str(&brk)).arg("to", self.ty_str(&rb)).span(span));
+                        }
+                    }
+                    TyKind::Error => {}
+                    _ => {
+                        self.err(Diagnostic::error("E2024", "typeck-try-wrong-return").arg("ty", self.ty_str(&rs)).span(span));
+                    }
+                }
+                self.res.try_info.insert(e, TryInfo { is_option: false, is_cf: true, from: None, ok_ty: cont.clone(), err_ty: brk });
+                cont
             }
             TyKind::Error => Ty::error(),
             _ => {
@@ -5109,6 +5130,7 @@ impl<'a> FnCtxt<'a> {
         for (k, t) in tries {
             let ti = TryInfo {
                 is_option: t.is_option,
+                is_cf: t.is_cf,
                 from: t.from.map(|(d, s)| (d, fix_substs(self, &s))),
                 ok_ty: self.final_ty(&t.ok_ty, Span::DUMMY),
                 err_ty: self.final_ty(&t.err_ty, Span::DUMMY),
