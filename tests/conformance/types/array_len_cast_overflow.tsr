@@ -1,0 +1,6 @@
+// expect: error E4005
+// §4.7：符号付きの型への as で最大値を越える長さは定数にならない
+fn main() {
+    let a = [0u8; u8.MAX as i8]
+    println("{}", a.len())
+}

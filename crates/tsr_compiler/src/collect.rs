@@ -576,6 +576,35 @@ impl Tcx {
                 _ => None,
             },
             ast::ExprKind::Block(b) if b.stmts.is_empty() => self.fold_const_usize(scope, b.tail.as_ref()?, depth + 1),
+            // 整数型への `as`（`u32.BITS as usize`。§4.7）。符号なしへは幅で切り詰め、符号付きへは最大値を越えれば定数にしない
+            ast::ExprKind::Cast(inner, ty) => {
+                let v = self.fold_const_usize(scope, inner, depth + 1)?;
+                let ast::TypeKind::Path(p) = &ty.kind else { return None };
+                if p.segments.len() != 1 || p.segments[0].args.is_some() {
+                    return None;
+                }
+                let bits: u32 = match p.segments[0].ident.name.as_str() {
+                    "u8" | "i8" => 8,
+                    "u16" | "i16" => 16,
+                    "u32" | "i32" => 32,
+                    "u64" | "i64" | "usize" | "isize" => 64,
+                    // 値は u64 に収まるので、128 ビットの型へはそのまま
+                    "u128" | "i128" => return Some(v),
+                    _ => return None,
+                };
+                if p.segments[0].ident.name.starts_with('i') {
+                    if bits < 64 && v >= 1u64 << (bits - 1) { None } else if v > i64::MAX as u64 { None } else { Some(v) }
+                } else if bits < 64 {
+                    Some(v & ((1u64 << bits) - 1))
+                } else {
+                    Some(v)
+                }
+            }
+            // 具体的な型の固有の関連定数（`u8.MAX`・`A.N`。§8.4.1）
+            ast::ExprKind::Field(base, name) => match self.lower_assoc_const_len(scope, base, name) {
+                Some(Const::Val(v)) => Some(v),
+                _ => None,
+            },
             _ => None,
         }
     }

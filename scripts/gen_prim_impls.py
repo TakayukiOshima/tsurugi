@@ -478,6 +478,8 @@ impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[{t}] {{
 impl {t} {{
     pub const MIN: {t} = {lo if lo >= 0 else f"-{-lo - 1} - 1"}
     pub const MAX: {t} = {hi}
+    /// 型の幅（ビット数。§4.2）
+    pub const BITS: u32 = {64 if t in ("isize", "usize") else int(t[1:])}
     pub fn min(self, other: {t}) -> {t} {{ if self < other {{ self }} else {{ other }} }}
     pub fn max(self, other: {t}) -> {t} {{ if self > other {{ self }} else {{ other }} }}
     pub fn pow(self, exp: u32) -> {t} {{

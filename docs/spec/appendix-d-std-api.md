@@ -7204,6 +7204,7 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 
 - `pub const MIN: i32 = -2147483647 - 1`
 - `pub const MAX: i32 = 2147483647`
+- `pub const BITS: u32 = 32` — 型の幅（ビット数。§4.2）
 - `pub fn min(self, other: i32) -> i32`
 - `pub fn max(self, other: i32) -> i32`
 - `pub fn pow(self, exp: u32) -> i32`
